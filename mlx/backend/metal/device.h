@@ -67,6 +67,13 @@ class MLX_API CommandEncoder {
   // completes (for cross-stream reads).
   void retain_output(const array& arr);
 
+  // Count new memory toward the commit limit.
+  void count_allocation_bytes(const array& a) {
+    if (a.data_shared_ptr()) {
+      buffer_sizes_ += a.buffer_size();
+    }
+  }
+
   void dispatch_threadgroups(MTL::Size grid_dims, MTL::Size group_dims);
   void dispatch_threads(MTL::Size grid_dims, MTL::Size group_dims);
   void maybeInsertBarrier();

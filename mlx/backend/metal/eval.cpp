@@ -1,4 +1,5 @@
 // Copyright © 2023-2024 Apple Inc.
+#include <algorithm>
 #include <memory>
 
 #include "mlx/backend/gpu/eval.h"
@@ -51,6 +52,15 @@ void eval(array& arr, bool needs_fence) {
   arr.set_status(array::Status::evaluated);
   for (auto& sib : arr.siblings()) {
     sib.set_status(array::Status::evaluated);
+  }
+  // Count only new memory: an output that shares an input's data adds none.
+  for (auto& out : outputs) {
+    auto shares_data = [&out](const array& in) {
+      return in.data_shared_ptr() == out.data_shared_ptr();
+    };
+    if (std::none_of(arr.inputs().begin(), arr.inputs().end(), shares_data)) {
+      encoder.count_allocation_bytes(out);
+    }
   }
 
   // Accumulate input/sibling retention into the encoder so one completion
