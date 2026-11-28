@@ -23,11 +23,11 @@ MLX_API std::vector<array> vmap_replace(
 // the graph.
 struct InTracing {
   explicit InTracing(bool dynamic = false, bool grad = false) {
-    grad_counter += grad;
+    grad_counter() += grad;
     trace_stack().push_back({dynamic, grad});
   }
   ~InTracing() {
-    grad_counter -= trace_stack().back().second;
+    grad_counter() -= trace_stack().back().second;
     trace_stack().pop_back();
   }
 
@@ -40,11 +40,11 @@ struct InTracing {
   }
 
   static bool in_grad_tracing() {
-    return grad_counter > 0;
+    return grad_counter() > 0;
   }
 
  private:
-  static thread_local int grad_counter;
+  static int& grad_counter();
   static std::vector<std::pair<char, char>>& trace_stack();
 };
 
@@ -66,18 +66,18 @@ struct InExportTracing {
 
 struct RetainGraph {
   RetainGraph() {
-    tracing_counter++;
+    tracing_counter()++;
   }
   ~RetainGraph() {
-    tracing_counter--;
+    tracing_counter()--;
   }
 
   static bool retain_graph() {
-    return tracing_counter > 0;
+    return tracing_counter() > 0;
   }
 
  private:
-  static thread_local int tracing_counter;
+  static int& tracing_counter();
 };
 
 /** Return true if we are currently performing a function transformation in

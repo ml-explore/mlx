@@ -127,12 +127,18 @@ std::vector<std::pair<char, char>>& detail::InTracing::trace_stack() {
   static thread_local std::vector<std::pair<char, char>> trace_stack_;
   return trace_stack_;
 }
-thread_local int detail::InTracing::grad_counter{0};
+int& detail::InTracing::grad_counter() {
+  static thread_local int grad_counter_{0};
+  return grad_counter_;
+}
 int& detail::InExportTracing::counter() {
   static thread_local int counter_;
   return counter_;
 }
-thread_local int detail::RetainGraph::tracing_counter{0};
+int& detail::RetainGraph::tracing_counter() {
+  static thread_local int tracing_counter_{0};
+  return tracing_counter_;
+}
 
 array eval_impl(std::vector<array> outputs, bool async) {
   std::deque<array> tape;
