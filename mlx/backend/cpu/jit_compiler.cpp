@@ -220,7 +220,7 @@ std::string JitCompiler::build_command(
     const std::string& source_file_name,
     const std::string& shared_lib_name) {
   auto& [use_include, include_dir, preamble] = get_preamble();
-#ifdef _MSC_VER
+#if defined(_MSC_VER)
   std::string compiler_flags;
   if (use_include) {
     compiler_flags += fmt::format(" /I \"{}\"", include_dir);
@@ -257,34 +257,34 @@ std::string JitCompiler::build_command(
       source_file_name,
       shared_lib_name,
       libpaths);
-#else
+#else // !defined(_MSC_VER)
   std::string extra_flags;
   if (use_include) {
     extra_flags = fmt::format("-I \"{}\"", include_dir);
   }
-#ifdef __AVX2__
+#if defined(__AVX2__)
   if (supports_avx2_target()) {
     if (!extra_flags.empty()) {
       extra_flags += " ";
     }
     extra_flags += "-mavx2 -mfma -mf16c";
   }
-#endif
-#ifdef __APPLE__
+#endif // defined(__AVX2__)
+#if defined(__APPLE__)
   // The default target of the compiler may differ from the running process
   // (e.g. Rosetta), so build for the architecture of this process.
-#ifdef __x86_64__
+#if defined(__x86_64__)
   extra_flags += " -arch x86_64";
 #elif defined(__arm64__)
   extra_flags += " -arch arm64";
-#endif
-#endif
+#endif // defined(__x86_64__)
+#endif // defined(__APPLE__)
   return fmt::format(
       "g++ -std=c++17 -O3 -Wall -fPIC -shared {} \"{}\" -o \"{}\" 2>&1",
       extra_flags,
       (dir / source_file_name).string(),
       (dir / shared_lib_name).string());
-#endif
+#endif // defined(_MSC_VER)
 }
 
 std::string JitCompiler::exec(const std::string& cmd) {

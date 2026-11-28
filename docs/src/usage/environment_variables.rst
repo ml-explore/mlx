@@ -231,7 +231,5 @@ CPU
 .. envvar:: MLX_CPU_CACHE_DIR
 
    Override the directory used to cache runtime-compiled CPU kernels. An unset
-   or empty value uses ``mlx/<version>/cpu`` under the system temporary
-   directory, which is the default. In both cases kernels are stored in a
-   subdirectory named after the architecture of the running process
-   (``arm64``, ``x86_64`` or ``unknown``).
+   or empty value uses ``mlx/<version>/cpu/<arch>`` under the system temporary
+   directory, which is the default.
