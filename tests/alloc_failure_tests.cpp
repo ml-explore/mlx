@@ -1,0 +1,302 @@
+// Copyright © 2026 Apple Inc.
+
+#define DOCTEST_CONFIG_IMPLEMENT_WITH_MAIN
+#include <dlfcn.h>
+#include <objc/runtime.h>
+
+#include <algorithm>
+#include <array>
+#include <cstdlib>
+#include <new>
+#include <span>
+#include <thread>
+#include <utility>
+
+#include "doctest/doctest.h"
+
+#include "mlx/backend/metal/device.h"
+#include "mlx/mlx.h"
+
+using namespace mlx::core;
+
+namespace {
+
+// Fail one allocation made by this binary or by MLX, which may be a shared
+// library.
+constinit thread_local long countdown = 0;
+constinit thread_local bool fired = false;
+
+const void* image_of(const void* address) {
+  Dl_info info{};
+  return dladdr(address, &info) ? info.dli_fbase : nullptr;
+}
+
+const void* const test_image =
+    image_of(reinterpret_cast<const void*>(&image_of));
+const void* const mlx_image = image_of(
+    reinterpret_cast<const void*>(
+        static_cast<void (*)(std::vector<array>)>(&async_eval)));
+
+bool from_test_or_mlx(const void* caller) {
+  auto image = image_of(caller);
+  return image && (image == test_image || image == mlx_image);
+}
+
+void* allocate(std::size_t n, const void* caller) {
+  if (countdown > 0 && from_test_or_mlx(caller) && --countdown == 0) {
+    fired = true;
+    throw std::bad_alloc();
+  }
+  if (auto* p = std::malloc(n ? n : 1)) {
+    return p;
+  }
+  throw std::bad_alloc();
+}
+
+} // namespace
+
+void* operator new(std::size_t n) {
+  return allocate(n, __builtin_return_address(0));
+}
+void* operator new[](std::size_t n) {
+  return allocate(n, __builtin_return_address(0));
+}
+void operator delete(void* p) noexcept {
+  std::free(p);
+}
+void operator delete[](void* p) noexcept {
+  std::free(p);
+}
+void operator delete(void* p, std::size_t) noexcept {
+  std::free(p);
+}
+void operator delete[](void* p, std::size_t) noexcept {
+  std::free(p);
+}
+
+namespace {
+
+array decode_step(array& cache, const array& w, int pos) {
+  auto kv = ones({1, 4, 1, 64});
+  cache = slice_update(cache, kv, {0, 0, pos, 0}, {1, 4, pos + 1, 64});
+  return matmul(cache, w);
+}
+
+} // namespace
+
+namespace {
+
+// Record fences each compute encoder waits on, without allocating.
+struct FenceWait {
+  id encoder;
+  id fence;
+};
+constinit thread_local std::array<FenceWait, 256> fence_waits{};
+constinit thread_local std::size_t n_fence_waits = 0;
+constinit thread_local int n_fence_updates = 0;
+constinit thread_local int n_waits_on_own_fence = 0;
+constinit IMP original_wait = nullptr;
+constinit IMP original_update = nullptr;
+constinit IMP original_end = nullptr;
+
+void recording_wait(id self, SEL sel, id fence) {
+  if (n_fence_waits < fence_waits.size()) {
+    fence_waits[n_fence_waits++] = {self, fence};
+  }
+  reinterpret_cast<void (*)(id, SEL, id)>(original_wait)(self, sel, fence);
+}
+
+void recording_update(id self, SEL sel, id fence) {
+  ++n_fence_updates;
+  auto waits = std::span(fence_waits.data(), n_fence_waits);
+  if (std::ranges::any_of(waits, [&](const FenceWait& w) {
+        return w.encoder == self && w.fence == fence;
+      })) {
+    ++n_waits_on_own_fence;
+  }
+  reinterpret_cast<void (*)(id, SEL, id)>(original_update)(self, sel, fence);
+}
+
+void recording_end(id self, SEL sel) {
+  auto removed = std::ranges::remove_if(
+      std::span(fence_waits.data(), n_fence_waits),
+      [self](const FenceWait& w) { return w.encoder == self; });
+  n_fence_waits -= removed.size();
+  reinterpret_cast<void (*)(id, SEL)>(original_end)(self, sel);
+}
+
+struct RecordingFences {
+  Method wait;
+  Method update;
+  Method end;
+  RecordingFences() {
+    auto queue = NS::TransferPtr(
+        metal::device(Device::gpu).mtl_device()->newCommandQueue());
+    auto* encoder = queue->commandBuffer()->computeCommandEncoder(
+        MTL::DispatchTypeConcurrent);
+    auto cls = object_getClass(reinterpret_cast<id>(encoder));
+    encoder->endEncoding();
+    // Find all methods before swapping any, so a failure leaves none swapped.
+    wait = find(cls, "waitForFence:");
+    update = find(cls, "updateFence:");
+    end = find(cls, "endEncoding");
+    original_wait =
+        method_setImplementation(wait, reinterpret_cast<IMP>(&recording_wait));
+    original_update = method_setImplementation(
+        update, reinterpret_cast<IMP>(&recording_update));
+    original_end =
+        method_setImplementation(end, reinterpret_cast<IMP>(&recording_end));
+  }
+  ~RecordingFences() {
+    method_setImplementation(wait, original_wait);
+    method_setImplementation(update, original_update);
+    method_setImplementation(end, original_end);
+  }
+  static Method find(Class cls, const char* name) {
+    auto method = class_getInstanceMethod(cls, sel_registerName(name));
+    REQUIRE(method);
+    return method;
+  }
+};
+
+} // namespace
+
+TEST_CASE("an allocation failure in async_eval leaves the stream usable") {
+  auto w = ones({64, 64});
+  RecordingFences recording;
+  for (long n = 1;; ++n) {
+    CAPTURE(n);
+    auto cache = zeros({1, 4, 16, 64});
+    eval(cache, w);
+    auto out = decode_step(cache, w, 1);
+
+    fired = false;
+    bool threw = false;
+    countdown = n;
+    try {
+      async_eval({out, cache});
+    } catch (const std::bad_alloc&) {
+      threw = true;
+    }
+    countdown = 0;
+    CHECK_EQ(threw, fired);
+    CHECK_EQ(sum(out).item<float>(), 4 * 64 * 64);
+
+    auto next = decode_step(cache, w, 2);
+    eval(next);
+    CHECK_EQ(sum(next).item<float>(), 2 * 4 * 64 * 64);
+    if (!fired) {
+      break;
+    }
+  }
+  CHECK_GT(n_fence_updates, 0);
+  // A retry must not wait on the fence it is about to update.
+  CHECK_EQ(n_waits_on_own_fence, 0);
+}
+
+namespace {
+
+// Make the next commandBufferWithUnretainedReferences fail once.
+enum class Failure { none, throws, returns_nil };
+constinit Failure next_buffer_failure = Failure::none;
+// Further calls that fail the same way.
+constinit int next_buffer_failure_repeats = 0;
+constinit IMP original_new_buffer = nullptr;
+
+id failing_new_buffer(id self, SEL sel) {
+  auto failure = next_buffer_failure;
+  if (next_buffer_failure_repeats > 0) {
+    --next_buffer_failure_repeats;
+  } else {
+    next_buffer_failure = Failure::none;
+  }
+  if (failure == Failure::throws) {
+    throw std::bad_alloc();
+  }
+  if (failure == Failure::returns_nil) {
+    return nil;
+  }
+  return reinterpret_cast<id (*)(id, SEL)>(original_new_buffer)(self, sel);
+}
+
+struct FailingNewBuffer {
+  Method method;
+  FailingNewBuffer() {
+    auto queue = NS::TransferPtr(
+        metal::device(Device::gpu).mtl_device()->newCommandQueue());
+    method = class_getInstanceMethod(
+        object_getClass(reinterpret_cast<id>(queue.get())),
+        sel_registerName("commandBufferWithUnretainedReferences"));
+    REQUIRE(method);
+    original_new_buffer = method_setImplementation(
+        method, reinterpret_cast<IMP>(&failing_new_buffer));
+  }
+  ~FailingNewBuffer() {
+    method_setImplementation(method, original_new_buffer);
+  }
+};
+
+} // namespace
+
+TEST_CASE("failing to make a command buffer leaves the stream usable") {
+  auto w = ones({64, 64});
+  eval(w);
+  FailingNewBuffer failing;
+
+  for (auto failure : {Failure::throws, Failure::returns_nil}) {
+    CAPTURE(static_cast<int>(failure));
+    auto cache = zeros({1, 4, 16, 64});
+    eval(cache);
+    auto out = decode_step(cache, w, 1);
+    next_buffer_failure = failure;
+    CHECK_THROWS(eval(out));
+    next_buffer_failure = Failure::none;
+
+    auto next = decode_step(cache, w, 2);
+    eval(next);
+    CHECK_EQ(sum(next).item<float>(), 2 * 4 * 64 * 64);
+  }
+}
+
+TEST_CASE("failing to make the first command buffer throws") {
+  FailingNewBuffer failing;
+  next_buffer_failure = Failure::returns_nil;
+  CHECK_THROWS(new_stream(Device::gpu));
+  CHECK(next_buffer_failure == Failure::none);
+}
+
+TEST_CASE("destroying an encoder whose last commit fails does not terminate") {
+  FailingNewBuffer failing;
+  // Encoders of other threads are destroyed by clear_streams on that thread.
+  std::thread([] {
+    auto s = new_stream(Device::gpu);
+    eval(exp(ones({16}, s)));
+    next_buffer_failure = Failure::throws;
+    clear_streams();
+  }).join();
+  CHECK(next_buffer_failure == Failure::none);
+  next_buffer_failure = Failure::none;
+}
+
+TEST_CASE("destroying an encoder runs its work without a next buffer") {
+  FailingNewBuffer failing;
+  bool threw = false;
+  bool available = false;
+  std::thread([&] {
+    auto s = new_stream(Device::gpu);
+    auto x = exp(ones({16}, s), s);
+    // Fail the commit in async_eval, then the one in the destructor.
+    next_buffer_failure = Failure::returns_nil;
+    next_buffer_failure_repeats = 1;
+    try {
+      async_eval(x);
+    } catch (const std::runtime_error&) {
+      threw = true;
+    }
+    clear_streams();
+    available = x.is_available();
+  }).join();
+  CHECK(threw);
+  CHECK(next_buffer_failure == Failure::none);
+  CHECK(available);
+}

@@ -362,11 +362,23 @@ CommandEncoder::CommandEncoder(
   residency_sets_.attach_new_sets(queue_.get(), sets_attached_);
   debug_set_stream_queue_label(queue_.get(), index);
   buffer_ = NS::RetainPtr(queue_->commandBufferWithUnretainedReferences());
+  if (!buffer_) {
+    throw std::runtime_error(
+        "[metal::CommandEncoder] Unable to make a command buffer.");
+  }
 }
 
 CommandEncoder::~CommandEncoder() {
   exiting_ = true;
-  synchronize();
+  try {
+    synchronize();
+  } catch (...) {
+    // No next buffer is needed here, so still run the encoded work.
+    if (!encoder_ && buffer_) {
+      buffer_->commit();
+      buffer_->waitUntilCompleted();
+    }
+  }
   auto pool = new_scoped_memory_pool();
   buffer_.reset();
   queue_.reset();
@@ -500,18 +512,32 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
     all_inputs_.erase(t.buffer().ptr());
   }
 
-  // Keep references to the fences we waited on and put them in the completion
-  // handler so they are not prematurely released.
-  SmallUnorderedSet<NS::SharedPtr<MTL::Fence>, 0> waiting_on;
+  struct Done {
+    NS::SharedPtr<MTL::Fence> fence;
+    std::vector<array> temporaries;
+    SmallUnorderedSet<const void*> all_outputs;
+    // Fences waited on, kept until completion so they are not released early.
+    SmallUnorderedSet<NS::SharedPtr<MTL::Fence>, 0> waiting_on;
+  };
+  // Allocate before encoding, so a retry can redo the work.
+  auto done = std::make_shared<Done>();
+  buffer_->addCompletedHandler([this, done](MTL::CommandBuffer*) {
+    std::lock_guard lk(outputs_mtx_);
+    for (auto& o : done->all_outputs) {
+      if (auto it = prev_ce_outputs_.find(o); it != prev_ce_outputs_.end()) {
+        if (it->second == done->fence) {
+          prev_ce_outputs_.erase(it);
+        }
+      }
+    }
+  });
   {
     std::lock_guard lk(outputs_mtx_);
+    // A failed earlier attempt may have mapped outputs to fence_ already.
     for (auto& in : all_inputs_) {
-      if (auto it = prev_ce_outputs_.find(in); it != prev_ce_outputs_.end()) {
-        // If we've already waited on a fence, don't wait on it again.
-        if (waiting_on.find(it->second) == waiting_on.end()) {
-          encoder_->waitForFence(it->second.get());
-          waiting_on.insert(it->second);
-        }
+      if (auto it = prev_ce_outputs_.find(in);
+          it != prev_ce_outputs_.end() && it->second != fence_) {
+        done->waiting_on.insert(it->second);
       }
     }
     // A spin wait must start after all earlier encoders, as it might block
@@ -519,8 +545,8 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
     // See https://github.com/ml-explore/mlx/pull/4689
     if (wait_in_flight) {
       for (auto& [_, fence] : prev_ce_outputs_) {
-        if (waiting_on.insert(fence).second) {
-          encoder_->waitForFence(fence.get());
+        if (fence != fence_) {
+          done->waiting_on.insert(fence);
         }
       }
     }
@@ -529,22 +555,13 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
     }
   }
 
+  for (auto& fence : done->waiting_on) {
+    encoder_->waitForFence(fence.get());
+  }
   encoder_->updateFence(fence_.get());
-  buffer_->addCompletedHandler([this,
-                                fence = std::move(fence_),
-                                temporaries = std::move(temporaries_),
-                                all_outputs = std::move(all_outputs_),
-                                waiting_on = std::move(waiting_on)](
-                                   MTL::CommandBuffer*) mutable {
-    std::lock_guard lk(outputs_mtx_);
-    for (auto& o : all_outputs) {
-      if (auto it = prev_ce_outputs_.find(o); it != prev_ce_outputs_.end()) {
-        if (it->second == fence) {
-          prev_ce_outputs_.erase(it);
-        }
-      }
-    }
-  });
+  done->fence = std::move(fence_);
+  done->temporaries = std::move(temporaries_);
+  done->all_outputs = std::move(all_outputs_);
 
   encoder_->endEncoding();
   encoder_.reset();
@@ -584,6 +601,12 @@ void CommandEncoder::commit(std::function<void()> completion) {
   // Metal locks a command buffer's residency at commit time, so attach any
   // sets created since the last commit first.
   residency_sets_.attach_new_sets(queue_.get(), sets_attached_);
+  // Make the next buffer first, so buffer_ never points at a committed one.
+  auto next = NS::RetainPtr(queue_->commandBufferWithUnretainedReferences());
+  if (!next) {
+    throw std::runtime_error(
+        "[metal::CommandEncoder] Unable to make a command buffer.");
+  }
   buffer_->addCompletedHandler(
       [&error_ = error_,
        wait_events = std::move(wait_events_),
@@ -623,7 +646,7 @@ void CommandEncoder::commit(std::function<void()> completion) {
         }
       });
   buffer_->commit();
-  buffer_ = NS::RetainPtr(queue_->commandBufferWithUnretainedReferences());
+  buffer_ = std::move(next);
   buffer_ops_ = 0;
   buffer_sizes_ = 0;
 }
