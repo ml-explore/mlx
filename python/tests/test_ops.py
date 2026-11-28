@@ -4571,6 +4571,21 @@ class TestOps(mlx_tests.MLXTestCase):
                     mx.eval(y_nd)
                     self.assertLess(mx.abs(y_cpu - y_nd).max().item(), 1e-5)
 
+    @unittest.skipIf(not mx.metal.is_available(), "Metal only")
+    def test_hadamard_half_precision(self):
+        if mx.default_device() == mx.cpu:
+            self.skipTest("requires GPU")
+
+        # A transform in one kernel must round only once, as float32 does
+        sizes = [2**k for k in range(1, 14)] + [12, 20, 28]
+        tests = product(sizes, (mx.float16, mx.bfloat16), (None, 0.25))
+        for n, dtype, scale in tests:
+            with self.subTest(n=n, dtype=dtype, scale=scale):
+                x = mx.random.normal((3, 5, n), key=mx.random.key(n)).astype(dtype)
+                y = mx.hadamard_transform(x, scale=scale)
+                y_f32 = mx.hadamard_transform(x.astype(mx.float32), scale=scale)
+                self.assertTrue(mx.array_equal(y, y_f32.astype(dtype)))
+
     def test_hadamard_grad_vmap(self):
         np.random.seed(4)
 

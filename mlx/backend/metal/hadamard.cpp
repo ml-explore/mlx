@@ -67,8 +67,6 @@ void hadamard_mn_contiguous(
     metal::Device& d,
     const Stream& s) {
   int n = n1 * n2;
-  int read_width_n1 = n1 == 2 ? 2 : 4;
-  int read_width_n2 = n2 == 2 ? 2 : 4;
   // The m stage strides by n / read_width_m, so cap the read width at n.
   int read_width_m = (n == 1) ? 1 : ((n == 2 || m == 28) ? 2 : 4);
   int max_radix_1 = std::min(n1, 16);
@@ -105,8 +103,7 @@ void hadamard_mn_contiguous(
           "hadamard_n",
           get_type_string(x.dtype()),
           n2,
-          max_radix_2,
-          read_width_n2);
+          max_radix_2);
     }
     if (n1 > 1) {
       kernel += get_template_definition(
@@ -115,7 +112,6 @@ void hadamard_mn_contiguous(
           get_type_string(x.dtype()),
           n1,
           max_radix_1,
-          read_width_n1,
           n2);
     }
     if (m > 1) {
