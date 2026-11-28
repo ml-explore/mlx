@@ -106,7 +106,6 @@ class TestLosses(mlx_tests.MLXTestCase):
                 self.assertEqualArray(loss, expected_loss, atol=0, rtol=1e-5)
                 self.assertEqualArray(grad, expected_grad, atol=0, rtol=1e-5)
 
-
     def test_binary_cross_entropy(self):
         def _test_logits_as_inputs():
             logits = mx.array([0.105361, 0.223144, 1.20397, 0.916291])
