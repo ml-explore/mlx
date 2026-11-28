@@ -270,6 +270,15 @@ std::string JitCompiler::build_command(
     extra_flags += "-mavx2 -mfma -mf16c";
   }
 #endif
+#ifdef __APPLE__
+  // The default target of the compiler may differ from the running process
+  // (e.g. Rosetta), so build for the architecture of this process.
+#ifdef __x86_64__
+  extra_flags += " -arch x86_64";
+#elif defined(__arm64__)
+  extra_flags += " -arch arm64";
+#endif
+#endif
   return fmt::format(
       "g++ -std=c++17 -O3 -Wall -fPIC -shared {} \"{}\" -o \"{}\" 2>&1",
       extra_flags,

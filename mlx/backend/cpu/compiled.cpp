@@ -99,11 +99,22 @@ void* compile(
     kernel_file_name = kernel_name;
   }
 
-  static const std::filesystem::path output_dir = [] {
+  // Kernels are compiled for the architecture of the running process, which
+  // can differ between runs on the same machine (e.g. Rosetta), so keep each
+  // architecture in its own directory.
+#if defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
+  constexpr auto arch = "arm64";
+#elif defined(__x86_64__) || defined(_M_X64)
+  constexpr auto arch = "x86_64";
+#else
+  constexpr auto arch = "unknown";
+#endif
+  static const std::filesystem::path output_dir = [&] {
     if (auto dir = std::getenv("MLX_CPU_CACHE_DIR"); dir && *dir) {
-      return std::filesystem::absolute(dir);
+      return std::filesystem::absolute(dir) / arch;
     }
-    return std::filesystem::temp_directory_path() / "mlx" / version() / "cpu";
+    return std::filesystem::temp_directory_path() / "mlx" / version() / "cpu" /
+        arch;
   }();
   std::filesystem::create_directories(output_dir);
 
