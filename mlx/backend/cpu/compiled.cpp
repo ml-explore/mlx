@@ -103,7 +103,15 @@ void* compile(
     if (auto dir = std::getenv("MLX_CPU_CACHE_DIR"); dir && *dir) {
       return std::filesystem::absolute(dir);
     }
-    return std::filesystem::temp_directory_path() / "mlx" / version() / "cpu";
+#if defined(__aarch64__) || defined(__arm64__) || defined(_M_ARM64)
+    const char* arch = "arm64";
+#elif defined(__x86_64__) || defined(_M_X64)
+    const char* arch = "x86_64";
+#else
+    const char* arch = "unknown";
+#endif
+    return std::filesystem::temp_directory_path() / "mlx" / version() / "cpu" /
+        arch;
   }();
   std::filesystem::create_directories(output_dir);
 
