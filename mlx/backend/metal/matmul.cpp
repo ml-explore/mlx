@@ -1437,7 +1437,7 @@ inline std::optional<GemvWideConfig> gemv_wide_config(
     return std::nullopt;
   }
 
-  if ((out.dtype() != float16) || (out.dtype() != bfloat16) ||
+  if ((out.dtype() != float16) && (out.dtype() != bfloat16) &&
       (out.dtype() != float32)) {
     return std::nullopt;
   }
