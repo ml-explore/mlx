@@ -52,7 +52,7 @@ struct VisualStudioInfo {
     std::string vs_path = JitCompiler::exec(
         fmt::format(
             "\"{0}\\Microsoft Visual Studio\\Installer\\vswhere.exe\""
-            " -latest -property installationPath 2>&1",
+            " -latest -products * -property installationPath 2>&1",
             pf86));
     if (vs_path.empty()) {
       throw std::runtime_error("Can not find Visual Studio.");
