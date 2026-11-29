@@ -722,6 +722,162 @@ void fp_qmm_dispatch_typed(
   }
 }
 
+// Block scaled fp8 ("fp8" mode): e4m3 elements with one floating point scale
+// per [tile, tile] block of the unpacked matrix, so the scale of element
+// (r, c) is scales[r / tile, c / tile]. Edge tiles may be partial.
+template <typename T>
+void fp8_block_qmm_t(
+    T* result,
+    const T* x,
+    const uint8_t* w,
+    const float* scales,
+    int M,
+    int N,
+    int K,
+    int tile) {
+  int scale_cols = (K + tile - 1) / tile;
+  for (int m = 0; m < M; m++) {
+    for (int n = 0; n < N; n++) {
+      const uint8_t* w_row = w + static_cast<size_t>(n) * K;
+      const float* scales_row =
+          scales + static_cast<size_t>(n / tile) * scale_cols;
+      float sum = 0.0f;
+      for (int k = 0; k < K; k += tile) {
+        int k_end = std::min(k + tile, K);
+        float gsum = 0.0f;
+        for (int kk = k; kk < k_end; kk++) {
+          gsum += static_cast<float>(x[kk]) *
+              static_cast<float>(detail::FromFP8{}(w_row[kk]));
+        }
+        sum += scales_row[k / tile] * gsum;
+      }
+      result[n] = static_cast<T>(sum);
+    }
+    result += N;
+    x += K;
+  }
+}
+
+template <typename T>
+void fp8_block_qmm(
+    T* result,
+    const T* x,
+    const uint8_t* w,
+    const float* scales,
+    int M,
+    int N,
+    int K,
+    int tile,
+    float* acc) {
+  int scale_cols = (N + tile - 1) / tile;
+  for (int m = 0; m < M; m++) {
+    std::fill(acc, acc + N, 0.0f);
+    for (int k = 0; k < K; k++) {
+      const uint8_t* w_row = w + static_cast<size_t>(k) * N;
+      const float* scales_row =
+          scales + static_cast<size_t>(k / tile) * scale_cols;
+      float xi = static_cast<float>(x[k]);
+      for (int n = 0; n < N; n++) {
+        acc[n] += xi * scales_row[n / tile] *
+            static_cast<float>(detail::FromFP8{}(w_row[n]));
+      }
+    }
+    for (int n = 0; n < N; n++) {
+      result[n] = static_cast<T>(acc[n]);
+    }
+    result += N;
+    x += K;
+  }
+}
+
+// Evaluates one (x, w) pair per entry of the index arrays. When the indices
+// are null the batches of x, w and scales are walked in order.
+template <typename T>
+void fp8_block_qmm_dispatch_typed(
+    array& out,
+    const array& x,
+    const array& w,
+    const array& scales,
+    const array* lhs_indices,
+    const array* rhs_indices,
+    int tile,
+    bool transposed_w,
+    array& acc) {
+  int K = x.shape(-1);
+  int M = x.ndim() > 1 ? x.shape(-2) : 1;
+  int N = out.shape(-1);
+  bool gather = lhs_indices != nullptr;
+  bool batched_w = gather || w.ndim() > 2;
+  size_t w_els = batched_w ? w.shape(-1) * w.shape(-2) : 0;
+  size_t g_els = batched_w ? scales.shape(-1) * scales.shape(-2) : 0;
+  size_t batch_size = gather ? lhs_indices->size() : x.size() / (K * M);
+
+  auto out_ptr = out.data<T>();
+  auto x_ptr = x.data<T>();
+  auto w_ptr = w.data<uint32_t>();
+  auto scales_ptr = scales.data<float>();
+  for (size_t i = 0; i < batch_size; i++) {
+    size_t x_idx = i;
+    size_t w_idx = i;
+    if (gather) {
+      x_idx = lhs_indices->data<uint32_t>()[elem_to_loc(
+          i, lhs_indices->shape(), lhs_indices->strides())];
+      w_idx = rhs_indices->data<uint32_t>()[elem_to_loc(
+          i, rhs_indices->shape(), rhs_indices->strides())];
+    }
+    auto x_i = x_ptr + elem_to_loc(x_idx * M * K, x.shape(), x.strides());
+    auto w_i = reinterpret_cast<const uint8_t*>(
+        w_ptr + elem_to_loc(w_idx * w_els, w.shape(), w.strides()));
+    auto scales_i = scales_ptr +
+        elem_to_loc(w_idx * g_els, scales.shape(), scales.strides());
+    if (transposed_w) {
+      fp8_block_qmm_t<T>(
+          out_ptr + i * M * N, x_i, w_i, scales_i, M, N, K, tile);
+    } else {
+      fp8_block_qmm<T>(
+          out_ptr + i * M * N,
+          x_i,
+          w_i,
+          scales_i,
+          M,
+          N,
+          K,
+          tile,
+          acc.data<float>());
+    }
+  }
+}
+
+void fp8_block_qmm_dispatch(
+    array& out,
+    const array& x,
+    const array& w,
+    const array& scales,
+    const array* lhs_indices,
+    const array* rhs_indices,
+    int tile,
+    bool transposed_w,
+    array& acc) {
+  auto dispatch = [&]<typename T>() {
+    fp8_block_qmm_dispatch_typed<T>(
+        out, x, w, scales, lhs_indices, rhs_indices, tile, transposed_w, acc);
+  };
+  switch (x.dtype()) {
+    case bfloat16:
+      dispatch.template operator()<bfloat16_t>();
+      break;
+    case float16:
+      dispatch.template operator()<float16_t>();
+      break;
+    case float32:
+      dispatch.template operator()<float>();
+      break;
+    default:
+      throw std::invalid_argument(
+          "[quantized_matmul] only floating types are supported");
+  }
+}
+
 void fp_qmm_dispatch(
     array& out,
     const array& x,
@@ -732,6 +888,12 @@ void fp_qmm_dispatch(
     bool transposed_w,
     array& acc,
     float inv_scale_enc = 1.0f) {
+  // Floating point scales mean block scaled fp8
+  if (scales.dtype() != uint8) {
+    fp8_block_qmm_dispatch(
+        out, x, w, scales, nullptr, nullptr, group_size, transposed_w, acc);
+    return;
+  }
   switch (x.dtype()) {
     case bfloat16:
       fp_qmm_dispatch_typed<bfloat16_t>(
@@ -964,6 +1126,20 @@ void fp_bs_qmm_dispatch(
     int bits,
     bool transposed_w,
     array& acc) {
+  // Floating point scales mean block scaled fp8
+  if (scales.dtype() != uint8) {
+    fp8_block_qmm_dispatch(
+        out,
+        x,
+        w,
+        scales,
+        &lhs_indices,
+        &rhs_indices,
+        group_size,
+        transposed_w,
+        acc);
+    return;
+  }
   switch (x.dtype()) {
     case float32:
       fp_bs_qmm_dispatch_typed<float>(
