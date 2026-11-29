@@ -182,8 +182,8 @@ __global__ void layer_norm_vjp(
     } else {
       for (int i = index * N_READS; i < axis_size; ++i) {
         float t = static_cast<float>(x[i]) - mean;
-        float wi = wn[i];
-        float gi = gn[i];
+        float wi = wn[i - index * N_READS];
+        float gi = gn[i - index * N_READS];
         float wg = wi * gi;
         factors = plus_f3(factors, {wg, wg * t, t * t});
       }
