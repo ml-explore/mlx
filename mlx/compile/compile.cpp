@@ -140,16 +140,9 @@ const char* Compiled::name() const {
 }
 
 std::vector<Shape> Compiled::output_shapes(const std::vector<array>& inputs) {
-  size_t nd = 0;
+  Shape out_shape;
   for (auto& in : inputs) {
-    nd = std::max(nd, in.ndim());
-  }
-  Shape out_shape(nd, 0);
-  for (auto& in : inputs) {
-    auto dd = nd - in.ndim();
-    for (auto i = dd; i < nd; ++i) {
-      out_shape[i] = std::max(out_shape[i], in.shape()[i - dd]);
-    }
+    out_shape = broadcast_shapes(out_shape, in.shape());
   }
   // All outputs have the same shape
   return std::vector<Shape>(outputs_.size(), out_shape);

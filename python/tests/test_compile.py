@@ -1413,6 +1413,21 @@ class TestCompile(mlx_tests.MLXTestCase):
         self.assertEqual(out[0].shape, (3, 1, 4, 2))
         self.assertEqual(out[1].shape, (2, 2, 5))
 
+        # Empty tensor broadcast and incompatible broadcast shapes in fused kernels
+        cfun = mx.compile(lambda x, y: (x + y) * 2.0, shapeless=True)
+        out = cfun(mx.ones((4, 8)), mx.ones((1, 8)))
+        mx.eval(out)
+        self.assertEqual(out.shape, (4, 8))
+
+        out_empty = cfun(mx.ones((0, 8)), mx.ones((1, 8)))
+        mx.eval(out_empty)
+        self.assertEqual(out_empty.shape, (0, 8))
+
+        with self.assertRaises(ValueError):
+            cfun(mx.ones((2, 8)), mx.ones((5, 8)))
+        with self.assertRaises(ValueError):
+            cfun(mx.ones((0, 8)), mx.ones((2, 8)))
+
     def test_shapeless_compile_reduce_after_gather(self):
         # Reductions over dimensions that happen to have size 1 at trace time
         # used to be elided from the graph, so replays with larger dynamic
