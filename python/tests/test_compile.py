@@ -708,6 +708,39 @@ class TestCompile(mlx_tests.MLXTestCase):
         cfun = mx.compile(fun, shapeless=True)
         self.assertTrue(mx.array_equal(fun(x2), cfun(x2)))
 
+        # Reduced axis becoming size 1 at runtime (including CPU backend,
+        # non-contiguous views, and dtype-changing reductions)
+        for dev in [mx.cpu, mx.default_device()]:
+            with mx.stream(dev):
+                csum0 = mx.compile(lambda x: x.sum(axis=0), shapeless=True)
+                mx.eval(csum0(mx.ones((4, 8))))
+                out1 = csum0(mx.arange(8, dtype=mx.float32).reshape(1, 8))
+                mx.eval(out1)
+                self.assertEqual(out1.shape, (8,))
+                self.assertTrue(mx.array_equal(out1, mx.arange(8, dtype=mx.float32)))
+
+                # Strided singleton input
+                s_in = mx.arange(16, dtype=mx.float32).reshape(1, 16)[:, ::2]
+                out_s = csum0(s_in)
+                mx.eval(out_s)
+                self.assertTrue(mx.array_equal(out_s, s_in.sum(axis=0)))
+
+                # Bool -> int32 sum and float (-0.0) -> bool all
+                mx.eval(csum0(mx.ones((3, 4), dtype=mx.bool_)))
+                b_in = mx.array([[True, False, True, False]])
+                out_b = csum0(b_in)
+                mx.eval(out_b)
+                self.assertEqual(out_b.dtype, mx.int32)
+                self.assertTrue(mx.array_equal(out_b, b_in.sum(axis=0)))
+
+                call0 = mx.compile(lambda x: mx.all(x, axis=0), shapeless=True)
+                mx.eval(call0(mx.ones((3, 2), dtype=mx.float32)))
+                nz = mx.array([[-0.0, 1.5]], dtype=mx.float32)
+                out_all = call0(nz)
+                mx.eval(out_all)
+                self.assertEqual(out_all.dtype, mx.bool_)
+                self.assertTrue(mx.array_equal(out_all, mx.array([False, True])))
+
     def test_shapeless_compile_scan(self):
         ops = (mx.cumsum, mx.cumprod, mx.cummin, mx.cummax, mx.logcumsumexp)
         for op, axis, reverse, inclusive in product(

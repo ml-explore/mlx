@@ -750,6 +750,52 @@ TEST_CASE("test shapeless compile") {
     out2 = cfun({array({1.0, 2.0}, {1, 2})})[0];
     CHECK_NE(out.inputs()[1].id(), out2.inputs()[1].id());
   }
+
+  // Shapeless reduction where reduced axes become size 1 at runtime
+  {
+    auto sum_axis0 = [](const std::vector<array>& inputs) {
+      return std::vector<array>{sum(inputs[0], 0)};
+    };
+    auto csum = compile(sum_axis0, /* shapeless */ true);
+    auto x4 = reshape(arange(32.0f), {4, 8});
+    CHECK(array_equal(csum({x4})[0], sum(x4, 0)).item<bool>());
+
+    // Contiguous singleton reduction axis
+    auto x1 = reshape(arange(8.0f), {1, 8});
+    auto y1 = csum({x1})[0];
+    eval(y1);
+    CHECK_EQ(y1.shape(), Shape{8});
+    CHECK(array_equal(y1, sum(x1, 0)).item<bool>());
+
+    // Non-contiguous (strided) singleton reduction axis
+    auto x1_strided =
+        slice(reshape(arange(16.0f), {1, 16}), {0, 0}, {1, 16}, {1, 2});
+    auto y1_strided = csum({x1_strided})[0];
+    eval(y1_strided);
+    CHECK_EQ(y1_strided.shape(), Shape{8});
+    CHECK(array_equal(y1_strided, sum(x1_strided, 0)).item<bool>());
+
+    // Dtype-changing reductions (bool -> int32 sum, float -0.0f -> bool all)
+    auto x_bool4 = ones({4, 4}, bool_);
+    auto x_bool1 = array({true, false, true, false}, {1, 4});
+    CHECK(array_equal(csum({x_bool4})[0], sum(x_bool4, 0)).item<bool>());
+    auto yb = csum({x_bool1})[0];
+    eval(yb);
+    CHECK_EQ(yb.dtype(), int32);
+    CHECK(array_equal(yb, array({1, 0, 1, 0}, int32)).item<bool>());
+
+    auto all_axis0 = [](const std::vector<array>& inputs) {
+      return std::vector<array>{all(inputs[0], 0)};
+    };
+    auto call = compile(all_axis0, /* shapeless */ true);
+    auto out_all3 = call({ones({3, 2}, float32)})[0];
+    CHECK(array_equal(out_all3, array({true, true})).item<bool>());
+    auto x_neg_zero = array({-0.0f, 2.0f}, {1, 2});
+    auto yall = call({x_neg_zero})[0];
+    eval(yall);
+    CHECK_EQ(yall.dtype(), bool_);
+    CHECK(array_equal(yall, array({false, true})).item<bool>());
+  }
 }
 
 auto compile_broadcast_add(const std::vector<array>& inputs) {
