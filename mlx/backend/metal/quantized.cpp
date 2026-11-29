@@ -86,10 +86,13 @@ inline array ensure_row_contiguous_matrix(
   return x_copy;
 }
 
-inline int get_qmv_batch_limit(int D, int O, metal::Device& d) {
+// The limits for gen 17 assume the NAX matrix kernels, so modes without them
+// (fp8) use the limits of the previous generation.
+inline int
+get_qmv_batch_limit(int D, int O, metal::Device& d, bool nax_qmm = true) {
   auto arch_size = d.get_architecture().back();
   auto arch_gen = d.get_architecture_gen();
-  if (arch_gen >= 17 && arch_size != 'd') {
+  if (arch_gen >= 17 && arch_size != 'd' && nax_qmm) {
     if (D <= 2048 && O <= 2048) {
       return 33;
     } else if (D <= 4096 && O <= 4096) {
@@ -2335,10 +2338,8 @@ void dispatch_qmv(
     const Stream& s,
     const std::string& mode) {
   // It is a qmv with a small inner dimension so route to qmv_quad kernel
-  // Block scaled fp8 has no qmv_quad kernel
-  bool general_only = mode == "fp8";
   if ((K == 128 || (K == 64 && bits >= 2)) && is_power_of_2(bits) &&
-      !global_scale && !general_only) {
+      !global_scale && mode != "fp8") {
     qmv_quad(x, w, scales, biases, out, group_size, bits, M, N, K, d, s, mode);
     return;
   }
@@ -2381,49 +2382,12 @@ void dispatch_qmm_t(
     metal::Device& d,
     const Stream& s,
     QuantizationMode qmode) {
-  int vector_limit = get_qmv_batch_limit(K, N, d);
+  int vector_limit =
+      get_qmv_batch_limit(K, N, d, qmode != QuantizationMode::Fp8);
   auto mode = quantization_mode_to_string(qmode);
 
-  // Block scaled fp8 only has the qmv, qmv_wide and qmm kernels
-  if (qmode == QuantizationMode::Fp8) {
-    if (M >= vector_limit) {
-      qmm(x,
-          w,
-          scales,
-          biases,
-          std::nullopt,
-          out,
-          true,
-          group_size,
-          bits,
-          M,
-          N,
-          K,
-          d,
-          s,
-          mode);
-    } else {
-      dispatch_qmv(
-          x,
-          w,
-          scales,
-          biases,
-          std::nullopt,
-          out,
-          group_size,
-          bits,
-          M,
-          N,
-          K,
-          d,
-          s,
-          mode);
-    }
-    return;
-  }
-
   // For few rows use qmv_mma when N/K is large enough.
-  if (non_batched && (M <= 16) &&
+  if (non_batched && (M <= 16) && qmode != QuantizationMode::Fp8 &&
       use_qmv_mma(x, w, scales, qmode, group_size, bits, M, N, K, d)) {
     qmv_mma(x, w, scales, biases, out, group_size, bits, M, N, K, d, s, mode);
     return;
@@ -2438,6 +2402,7 @@ void dispatch_qmm_t(
 
   // For mid rows use NAX qmm when output is large enough.
   if (non_batched && (M >= 8) && (M < vector_limit) && (M * N >= 16384) &&
+      qmode != QuantizationMode::Fp8 &&
       use_qmm_nax_splitk(x, M, N, K, group_size)) {
     qmm_splitk_nax(
         x, w, scales, biases, out, group_size, bits, M, N, K, d, s, mode);
@@ -2447,7 +2412,7 @@ void dispatch_qmm_t(
   // It is a matrix matrix product.
   if (M >= vector_limit) {
     // Use split-K qmm for small M (non-batched only)
-    if (out.size() / M / N == 1) {
+    if (out.size() / M / N == 1 && qmode != QuantizationMode::Fp8) {
       qmm_splitk(
           x, w, scales, biases, out, group_size, bits, M, N, K, d, s, mode);
       return;
@@ -2623,7 +2588,9 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   int N = out.shape(-1);
   int B = out.size() / M / N;
   int E = w.size() / w.shape(-1) / w.shape(-2);
-  int vector_limit = transpose_ ? get_qmv_batch_limit(K, N, d) : 4;
+  int vector_limit = transpose_
+      ? get_qmv_batch_limit(K, N, d, mode_ != QuantizationMode::Fp8)
+      : 4;
   auto mode = quantization_mode_to_string(mode_);
 
   // We are walking x in order and w is also in order so we can batch up the
