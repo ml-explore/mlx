@@ -428,8 +428,10 @@ endif()
 include(GNUInstallDirs)
 
 if(WIN32)
-  # Install DLLs to the same dir with extension file (core.pyd) on Windows.
-  set(CMAKE_INSTALL_BINDIR ".")
+  if(MLX_BUILD_PYTHON_BINDINGS)
+    # Install DLLs to the same dir with extension file (core.pyd) on Windows.
+    set(CMAKE_INSTALL_BINDIR ".")
+  endif()
   if(MLX_BUILD_CPU)
     # Install OpenBLAS.
     install(FILES ${OPENBLAS_DLL_FILE} TYPE BIN)
