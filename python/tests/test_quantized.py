@@ -3119,6 +3119,7 @@ class TestQuantized(mlx_tests.MLXTestCase):
             self.assertEqual(y_q.shape, y_hat.shape)
             self.assertLess((y_q - y_hat).abs().max(), tol)
 
+    @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
     def test_fp8_block_gpu_partial_column_tiles(self):
         mx.random.seed(0)
         if mx.default_device() != mx.gpu:
@@ -3164,7 +3165,15 @@ class TestQuantized(mlx_tests.MLXTestCase):
             mx.quantized_matmul(x, w_q, scales, scales, mode="fp8")
         with self.assertRaises(ValueError):
             mx.quantize(w, mode="fp8")
+        if mx.cuda.is_available():
+            with self.assertRaises(ValueError):
+                mx.quantized_matmul(x, w_q, scales, mode="fp8")
+            with self.assertRaises(ValueError):
+                mx.gather_qmm(
+                    x, w_q[None], scales[None], rhs_indices=mx.array([0]), mode="fp8"
+                )
 
+    @unittest.skipIf(mx.cuda.is_available(), "fp8 block quantization NYI on CUDA")
     def test_fp8_block_qmm(self):
         mx.random.seed(0)
         # (rows, cols) of w, including partial tiles in both directions.
@@ -3211,6 +3220,7 @@ class TestQuantized(mlx_tests.MLXTestCase):
                     (y_q.astype(mx.float32) - y_hat).abs().max().item(), tol
                 )
 
+    @unittest.skipIf(mx.cuda.is_available(), "fp8 block quantization NYI on CUDA")
     def test_fp8_block_qmm_batched(self):
         mx.random.seed(0)
         w = mx.random.normal(shape=(3, 256, 384))
@@ -3220,6 +3230,7 @@ class TestQuantized(mlx_tests.MLXTestCase):
         y_hat = x @ w_hat.swapaxes(-1, -2)
         self.assertLess((y_q - y_hat).abs().max().item(), 1e-4)
 
+    @unittest.skipIf(mx.cuda.is_available(), "fp8 block quantization NYI on CUDA")
     def test_fp8_block_gather_qmm(self):
         mx.random.seed(0)
         E = 4
@@ -3281,6 +3292,7 @@ class TestQuantized(mlx_tests.MLXTestCase):
             y_hat = x[lhs] @ w_ref[rhs]
             self.assertLess((y_q - y_hat).abs().max().item(), 1e-4)
 
+    @unittest.skipIf(mx.cuda.is_available(), "fp8 block quantization NYI on CUDA")
     def test_fp8_block_gather_qmm_sorted_many_tokens(self):
         mx.random.seed(0)
         # One row per (token, expert) pair, sorted by expert, with enough pairs
@@ -3314,6 +3326,7 @@ class TestQuantized(mlx_tests.MLXTestCase):
                     (y_q.astype(mx.float32) - y_hat).abs().max().item(), tol
                 )
 
+    @unittest.skipIf(mx.cuda.is_available(), "fp8 block quantization NYI on CUDA")
     def test_fp8_block_qmm_vjp(self):
         mx.random.seed(0)
         w = mx.random.normal(shape=(256, 384))

@@ -86,14 +86,16 @@ inline array ensure_row_contiguous_matrix(
   return x_copy;
 }
 
-// The limits for gen 17 assume the NAX matrix kernels, so modes without them
-// (fp8) use the limits of the previous generation.
+// The limits for gen 17 assume the NAX matrix kernels, modes without them
+// (fp8) switch to the matrix kernels earlier.
 inline int
 get_qmv_batch_limit(int D, int O, metal::Device& d, bool nax_qmm = true) {
   auto arch_size = d.get_architecture().back();
   auto arch_gen = d.get_architecture_gen();
-  if (arch_gen >= 17 && arch_size != 'd' && nax_qmm) {
-    if (D <= 2048 && O <= 2048) {
+  if (arch_gen >= 17 && arch_size != 'd') {
+    if (!nax_qmm) {
+      return 11;
+    } else if (D <= 2048 && O <= 2048) {
       return 33;
     } else if (D <= 4096 && O <= 4096) {
       return 25;

@@ -4999,6 +4999,11 @@ void validate_fp8_block_gpu(
   if (qmode != QuantizationMode::Fp8 || to_stream(s).device != Device::gpu) {
     return;
   }
+  if (cu::is_available()) {
+    std::ostringstream msg;
+    msg << "[" << tag << "] 'fp8' quantization is not supported on CUDA yet.";
+    throw std::invalid_argument(msg.str());
+  }
   int cols = w.shape(-1) * 32 / bits;
   if (cols % group_size != 0) {
     std::ostringstream msg;
