@@ -45,13 +45,13 @@ struct SDPAVJPTileParams {
   int causal;
 };
 
-template <typename T>
+template <typename T, typename DsT>
 [[kernel]] void sdpa_vjp_ds(
     const device float* S [[buffer(0)]], // [BH, bq, bk]
     const device T* dP [[buffer(1)]], // [BH, bq, bk]
     const device float* lse [[buffer(2)]], // [B, H, qL]
     const device float* odo [[buffer(3)]], // [B, H, qL]
-    device float* dS [[buffer(4)]], // [BH, bq, bk]
+    device DsT* dS [[buffer(4)]], // [BH, bq, bk]
     device T* P [[buffer(5)]], // [BH, bk, bq]
     const constant SDPAVJPTileParams& p [[buffer(6)]],
     uint3 gid [[thread_position_in_grid]]) {
@@ -79,7 +79,7 @@ template <typename T>
   }
   float dsv = pv * (static_cast<float>(dP[sbase + col]) - dlt) * p.scale;
 
-  dS[sbase + col] = dsv;
+  dS[sbase + col] = static_cast<DsT>(dsv);
   P[sbase + col] = static_cast<T>(pv);
 }
 
@@ -136,12 +136,13 @@ instantiate_odo_shapes(bfloat16_t);
 instantiate_odo_shapes(float16_t);
 instantiate_odo_shapes(float);
 
-#define instantiate_sdpa_vjp_ds(tname, type) \
-  instantiate_kernel("sdpa_vjp_ds_" #tname, sdpa_vjp_ds, type)
+// float16 writes dS in float32, because small dS values underflow in float16
+#define instantiate_sdpa_vjp_ds(tname, type, ds_type) \
+  instantiate_kernel("sdpa_vjp_ds_" #tname, sdpa_vjp_ds, type, ds_type)
 
-instantiate_sdpa_vjp_ds(float, float);
-instantiate_sdpa_vjp_ds(float16_t, float16_t);
-instantiate_sdpa_vjp_ds(bfloat16_t, bfloat16_t);
+instantiate_sdpa_vjp_ds(float, float, float);
+instantiate_sdpa_vjp_ds(float16_t, float16_t, float);
+instantiate_sdpa_vjp_ds(bfloat16_t, bfloat16_t, bfloat16_t);
 
 #define instantiate_sdpa_vjp_reduce(sname, stype, tname, type) \
   instantiate_kernel(                                          \
@@ -161,4 +162,3 @@ instantiate_sdpa_vjp_reduce(float, float, float, float);
 instantiate_sdpa_vjp_reduce(float16_t, float16_t, float16_t, float16_t);
 instantiate_sdpa_vjp_reduce(bfloat16_t, bfloat16_t, bfloat16_t, bfloat16_t);
 instantiate_sdpa_vjp_reduce(float, float, float16_t, float16_t);
-instantiate_sdpa_vjp_reduce(float, float, bfloat16_t, bfloat16_t);
