@@ -558,6 +558,37 @@ class TestFast(mlx_tests.MLXTestCase):
         self.assertLess(mx.abs(gx1 - gx2).max(), 1e-5)
         self.assertLess(mx.abs(gw1 - gw2).max() / mx.abs(gw1).mean(), 1e-5)
 
+    def test_norm_grad_shapeless_compile(self):
+        def cases(x, w, b):
+            return [
+                ("rms_norm", lambda x, w: mx.fast.rms_norm(x, w, 1e-5).sum(), (x, w)),
+                (
+                    "layer_norm",
+                    lambda x, w, b: mx.fast.layer_norm(x, w, b, 1e-5).sum(),
+                    (x, w, b),
+                ),
+                (
+                    "layer_norm_no_bias",
+                    lambda x, w: mx.fast.layer_norm(x, w, None, 1e-5).sum(),
+                    (x, w),
+                ),
+            ]
+
+        stages = [
+            ((4, 64), 64, False),
+            ((4, 64), 64, True),
+            # A shapeless compilation also evaluates at a new shape.
+            ((2, 3, 32), 32, True),
+        ]
+        for shape, D, shapeless in stages:
+            x = mx.ones(shape)
+            w = mx.ones((D,))
+            b = mx.ones((D,))
+            for name, fn, args in cases(x, w, b):
+                with self.subTest(name=name, shape=shape, shapeless=shapeless):
+                    grads = mx.compile(mx.grad(fn), shapeless=shapeless)(*args)
+                    mx.eval(grads)
+
     def test_cross_entropy(self):
         def cross_entropy_ref(logits, targets):
             score = mx.take_along_axis(logits, mx.expand_dims(targets, -1), -1).squeeze(
