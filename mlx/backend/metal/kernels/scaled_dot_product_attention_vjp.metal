@@ -51,7 +51,7 @@ template <typename T>
     const device T* dP [[buffer(1)]], // [BH, bq, bk]
     const device float* lse [[buffer(2)]], // [B, H, qL]
     const device float* odo [[buffer(3)]], // [B, H, qL]
-    device T* dS [[buffer(4)]], // [BH, bq, bk]
+    device float* dS [[buffer(4)]], // [BH, bq, bk]
     device T* P [[buffer(5)]], // [BH, bk, bq]
     const constant SDPAVJPTileParams& p [[buffer(6)]],
     uint3 gid [[thread_position_in_grid]]) {
@@ -79,13 +79,13 @@ template <typename T>
   }
   float dsv = pv * (static_cast<float>(dP[sbase + col]) - dlt) * p.scale;
 
-  dS[sbase + col] = static_cast<T>(dsv);
+  dS[sbase + col] = dsv;
   P[sbase + col] = static_cast<T>(pv);
 }
 
-template <typename T, bool Accum>
+template <typename SrcT, typename T, bool Accum>
 [[kernel]] void sdpa_vjp_reduce(
-    const device T* src [[buffer(0)]],
+    const device SrcT* src [[buffer(0)]],
     device float* acc [[buffer(1)]],
     device T* out [[buffer(2)]],
     const constant int& rows [[buffer(3)]],
@@ -143,12 +143,22 @@ instantiate_sdpa_vjp_ds(float, float);
 instantiate_sdpa_vjp_ds(float16_t, float16_t);
 instantiate_sdpa_vjp_ds(bfloat16_t, bfloat16_t);
 
-#define instantiate_sdpa_vjp_reduce(tname, type)                 \
-  instantiate_kernel(                                            \
-      "sdpa_vjp_reduce_add_" #tname, sdpa_vjp_reduce, type, true) \
-  instantiate_kernel(                                            \
-      "sdpa_vjp_reduce_set_" #tname, sdpa_vjp_reduce, type, false)
+#define instantiate_sdpa_vjp_reduce(sname, stype, tname, type) \
+  instantiate_kernel(                                          \
+      "sdpa_vjp_reduce_add_" #sname "_" #tname,                \
+      sdpa_vjp_reduce,                                         \
+      stype,                                                   \
+      type,                                                    \
+      true)                                                    \
+  instantiate_kernel(                                          \
+      "sdpa_vjp_reduce_set_" #sname "_" #tname,                \
+      sdpa_vjp_reduce,                                         \
+      stype,                                                   \
+      type,                                                    \
+      false)
 
-instantiate_sdpa_vjp_reduce(float, float);
-instantiate_sdpa_vjp_reduce(float16_t, float16_t);
-instantiate_sdpa_vjp_reduce(bfloat16_t, bfloat16_t);
+instantiate_sdpa_vjp_reduce(float, float, float, float);
+instantiate_sdpa_vjp_reduce(float16_t, float16_t, float16_t, float16_t);
+instantiate_sdpa_vjp_reduce(bfloat16_t, bfloat16_t, bfloat16_t, bfloat16_t);
+instantiate_sdpa_vjp_reduce(float, float, float16_t, float16_t);
+instantiate_sdpa_vjp_reduce(float, float, bfloat16_t, bfloat16_t);

@@ -1427,8 +1427,10 @@ void sdpa_vjp_blocked(
   std::string tname = get_type_string(ctype);
 
   auto ds_kernel = d.get_kernel("sdpa_vjp_ds_" + tname);
-  auto red_add = d.get_kernel("sdpa_vjp_reduce_add_" + tname);
-  auto red_set = d.get_kernel("sdpa_vjp_reduce_set_" + tname);
+  auto red_add = d.get_kernel("sdpa_vjp_reduce_add_" + tname + "_" + tname);
+  auto red_set = d.get_kernel("sdpa_vjp_reduce_set_" + tname + "_" + tname);
+  auto red_add_f32 = d.get_kernel("sdpa_vjp_reduce_add_float_" + tname);
+  auto red_set_f32 = d.get_kernel("sdpa_vjp_reduce_set_float_" + tname);
 
   // Temporary tiles. The scores S stay in float32 to keep precision.
   array s_buf = vjp_alloc({BH, BQ, BK}, float32, s);
@@ -1444,9 +1446,9 @@ void sdpa_vjp_blocked(
     k32_buf = vjp_alloc({B, Hk, BK, D}, float32, s);
   }
 
-  // Output of the gemms
-  array dq_tile = vjp_alloc({BH, BQ, D}, ctype, s);
-  array dk_tile = vjp_alloc({BH, BK, D}, ctype, s);
+  // Output of the gemms. dQ and dK come from dS, which stays in float32.
+  array dq_tile = vjp_alloc({BH, BQ, D}, float32, s);
+  array dk_tile = vjp_alloc({BH, BK, D}, float32, s);
   array dv_tile = vjp_alloc({BH, BK, Dv}, ctype, s);
 
   // Accumulators for the result
@@ -1456,7 +1458,8 @@ void sdpa_vjp_blocked(
 
   std::vector<array> copies;
 
-  auto run_reduce = [&](const array& src,
+  auto run_reduce = [&](bool f32_src,
+                        const array& src,
                         array& acc,
                         array& out,
                         int rows,
@@ -1466,7 +1469,12 @@ void sdpa_vjp_blocked(
                         int row_off,
                         int nbh,
                         bool accum) {
-    compute_encoder.set_compute_pipeline_state(accum ? red_add : red_set);
+    if (f32_src) {
+      compute_encoder.set_compute_pipeline_state(
+          accum ? red_add_f32 : red_set_f32);
+    } else {
+      compute_encoder.set_compute_pipeline_state(accum ? red_add : red_set);
+    }
     compute_encoder.set_input_array(src, 0);
     compute_encoder.set_input_array(acc, 1);
     compute_encoder.set_output_array(acc, 1);
@@ -1573,8 +1581,8 @@ void sdpa_vjp_blocked(
           o_bs,
           v_bs);
 
-      // dS overwrites dP; each element is read once and written once
-      array ds_v = vjp_view(dp_buf, {BH, bq_len, bk_len});
+      // dS overwrites S in float32; each element is read once and written once
+      array ds_v = vjp_view(s_buf, {BH, bq_len, bk_len});
       array p_v = vjp_view(p_buf, {BH, bq_len, bk_len});
 
       SDPAVJPTileParams params{
@@ -1601,7 +1609,7 @@ void sdpa_vjp_blocked(
           s,
           d,
           ds_v,
-          k_sl,
+          k_op,
           dq_v,
           bq_len,
           D,
@@ -1614,7 +1622,7 @@ void sdpa_vjp_blocked(
           copies,
           bshape,
           sc_bs,
-          k_bs);
+          k_op_bs);
 
       array dk_v = vjp_view(dk_tile, {BH, bk_len, D});
       // dK = dS.T @ Q
@@ -1622,7 +1630,7 @@ void sdpa_vjp_blocked(
           s,
           d,
           ds_v,
-          q_sl,
+          q_op,
           dk_v,
           bk_len,
           D,
@@ -1635,7 +1643,7 @@ void sdpa_vjp_blocked(
           copies,
           bshape,
           sc_bs,
-          q_bs);
+          q_op_bs);
 
       array dv_v = vjp_view(dv_tile, {BH, bk_len, Dv});
       // dV = P.T @ dO
@@ -1659,9 +1667,9 @@ void sdpa_vjp_blocked(
           o_bs);
 
       // dQ[i0] += dQ_tile, dK[j0] += sum_G dK_tile, dV[j0] += sum_G dV_tile
-      run_reduce(dq_v, dq_acc, dq, bq_len, D, 1, qL, i0, BH, j0 != 0);
-      run_reduce(dk_v, dk_acc, dk, bk_len, D, G, kL, j0, BHk, kv_accum);
-      run_reduce(dv_v, dv_acc, dv, bk_len, Dv, G, kL, j0, BHk, kv_accum);
+      run_reduce(true, dq_v, dq_acc, dq, bq_len, D, 1, qL, i0, BH, j0 != 0);
+      run_reduce(true, dk_v, dk_acc, dk, bk_len, D, G, kL, j0, BHk, kv_accum);
+      run_reduce(false, dv_v, dv_acc, dv, bk_len, Dv, G, kL, j0, BHk, kv_accum);
 
       kv_accum = true;
     }
