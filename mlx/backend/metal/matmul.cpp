@@ -1437,6 +1437,11 @@ inline std::optional<GemvWideConfig> gemv_wide_config(
     return std::nullopt;
   }
 
+  if ((out.dtype() != float16) || (out.dtype() != bfloat16) ||
+      (out.dtype() != float32)) {
+    return std::nullopt;
+  }
+
   auto all_aligned = [](const Strides& strides, int alignment) {
     return std::all_of(
         strides.begin(), strides.end(), [alignment](int64_t stride) {
@@ -1444,21 +1449,22 @@ inline std::optional<GemvWideConfig> gemv_wide_config(
         });
   };
 
-  bool vec4_aligned = mat_offset % 8 == 0 && vec_offset % 8 == 0 &&
-      mat_ld % 4 == 0 && vec_ld % 4 == 0 && all_aligned(mat_batch_stride, 4) &&
+  int vec4_bytes = 4 * out.itemsize();
+  bool vec4_aligned = (mat_offset % vec4_bytes == 0) &&
+      (vec_offset % vec4_bytes == 0) && (mat_ld % 4 == 0) &&
+      (vec_ld % 4 == 0) && all_aligned(mat_batch_stride, 4) &&
       all_aligned(vec_batch_stride, 4);
 
   // Wide amortizes one matrix stream over several vectors; M == 1 has
   // nothing to amortize and stays with gemv.
-  if (M <= 1 || N <= 1 || K % 4 != 0 ||
-      (out.dtype() != float16 && out.dtype() != bfloat16) || !vec4_aligned) {
+  if ((M <= 1) || (N <= 1) || (K % 4 != 0) || !vec4_aligned) {
     return std::nullopt;
   }
 
-  // A register tile holds at most five vectors (wider collapses occupancy);
-  // M balances across passes that each re-stream the matrix, and a fourth
-  // pass no longer pays.
-  int passes = (M + 4) / 5;
+  // A register tile holds at most 5 vectors for half types, and 4 for float32,
+  // wider would collapse occupancy.
+  int tile_cap = (out.dtype() == float32) ? 4 : 5;
+  int passes = ceildiv(M, tile_cap);
   if (passes > 3) {
     return std::nullopt;
   }
