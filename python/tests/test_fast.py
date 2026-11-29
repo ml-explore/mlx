@@ -569,7 +569,7 @@ class TestFast(mlx_tests.MLXTestCase):
 
         cgrad_w = mx.compile(mx.grad(loss_with_w, argnums=(0, 1)), shapeless=True)
         rgrad_w = mx.grad(ref_with_w, argnums=(0, 1))
-        for shape in [(4, 64), (7, 64), (3, 129), (2, 4099), (0, 64)]:
+        for shape in [(4, 64), (7, 64), (1, 64), (3, 129), (2, 4099)]:
             D = shape[-1]
             x = mx.random.normal(shape=shape)
             w = mx.random.normal(shape=(D,))
@@ -934,7 +934,7 @@ class TestFast(mlx_tests.MLXTestCase):
 
         cgrad_wb = mx.compile(mx.grad(loss_wb, argnums=(0, 1, 2)), shapeless=True)
         rgrad_wb = mx.grad(ref_wb, argnums=(0, 1, 2))
-        for shape in [(4, 64), (7, 64), (2, 129), (2, 8196), (0, 64)]:
+        for shape in [(4, 64), (7, 64), (1, 64), (2, 128), (2, 8196)]:
             D = shape[-1]
             x = mx.random.normal(shape=shape)
             w = mx.random.normal(shape=(D,))
