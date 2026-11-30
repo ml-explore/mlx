@@ -92,7 +92,10 @@ array split_one(
     const std::unordered_set<uintptr_t>& divider);
 
 // Recompute cheap forward values in the backward instead of keeping them
-void compile_recompute(std::vector<array>& tape, ParentsMap& parents_map);
+void compile_recompute(
+    std::vector<array>& tape,
+    ParentsMap& parents_map,
+    const std::vector<array>& outputs);
 
 // Fuse arrays into Compiled primitives
 void compile_fuse(

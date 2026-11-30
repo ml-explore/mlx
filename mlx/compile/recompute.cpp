@@ -129,7 +129,10 @@ class MaxFlow {
   std::vector<size_t> next_;
 };
 
-void compile_recompute(std::vector<array>& tape, ParentsMap& parents_map) {
+void compile_recompute(
+    std::vector<array>& tape,
+    ParentsMap& parents_map,
+    const std::vector<array>& outputs) {
   int n = tape.size();
   std::unordered_map<std::uintptr_t, int> position;
   for (int i = 0; i < n; ++i) {
@@ -267,6 +270,7 @@ void compile_recompute(std::vector<array>& tape, ParentsMap& parents_map) {
   // copy computed from kept values.
   std::unordered_map<int, array> copies;
   std::vector<array> new_nodes;
+  std::vector<bool> copied(n, false);
   std::function<array(const array&)> backward_value;
   backward_value = [&](const array& x) -> array {
     int j = position.at(x.id());
@@ -288,6 +292,7 @@ void compile_recompute(std::vector<array>& tape, ParentsMap& parents_map) {
     }
     copies.insert({j, c});
     new_nodes.push_back(c);
+    copied[j] = true;
     return c;
   };
 
@@ -322,6 +327,36 @@ void compile_recompute(std::vector<array>& tape, ParentsMap& parents_map) {
     return;
   }
 
+  // Remove the originals that only the backward read. Else compile_fuse counts
+  // them as readers of their inputs. Go in reverse order, so that the inputs of
+  // a removed node can also be removed.
+  std::unordered_set<std::uintptr_t> output_ids;
+  for (auto& o : outputs) {
+    output_ids.insert(o.id());
+  }
+  std::unordered_set<std::uintptr_t> removed;
+  for (int i = n - 1; i >= 0; --i) {
+    auto& a = tape[i];
+    auto it = parents_map.find(a.id());
+    if (!copied[i] || output_ids.count(a.id()) ||
+        (it != parents_map.end() && !it->second.empty())) {
+      continue;
+    }
+    if (it != parents_map.end()) {
+      parents_map.erase(it);
+    }
+    for (auto& in : a.inputs()) {
+      auto& pairs = parents_map[in.id()];
+      pairs.erase(
+          std::remove_if(
+              pairs.begin(),
+              pairs.end(),
+              [&](auto& p) { return p.first.id() == a.id(); }),
+          pairs.end());
+    }
+    removed.insert(a.id());
+  }
+
   // Put each copy in the tape before the first node that reads it.
   std::unordered_map<std::uintptr_t, array> copy_of_id;
   for (auto& c : new_nodes) {
@@ -341,6 +376,9 @@ void compile_recompute(std::vector<array>& tape, ParentsMap& parents_map) {
     }
   };
   for (auto& a : tape) {
+    if (removed.count(a.id())) {
+      continue;
+    }
     place_inputs(a);
     new_tape.push_back(a);
   }
