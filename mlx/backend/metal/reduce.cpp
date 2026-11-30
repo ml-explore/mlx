@@ -427,10 +427,10 @@ void row_reduce_small(
   if (large) {
     kname += "_large";
   }
-  concatenate(
+  concatenate_small_int(
       kname,
       "_",
-      std::to_string(n),
+      n,
       "_reduce_",
       op_name,
       type_to_name(in_type));
@@ -524,10 +524,10 @@ void row_reduce_looped(
   if (large) {
     kname += "_large";
   }
-  concatenate(
+  concatenate_small_int(
       kname,
       "_",
-      std::to_string(n),
+      n,
       "_reduce_",
       op_name,
       type_to_name(in_type));
@@ -608,10 +608,10 @@ void strided_reduce_small(
   if (large) {
     kname += "_large";
   }
-  concatenate(
+  concatenate_small_int(
       kname,
       "_",
-      std::to_string(n),
+      n,
       "_reduce_",
       op_name,
       type_to_name(in_type));
@@ -699,10 +699,10 @@ void strided_reduce_longcolumn(
   if (large) {
     kname += "_large";
   }
-  concatenate(
+  concatenate_small_int(
       kname,
       "_",
-      std::to_string(n),
+      n,
       "_reduce_",
       op_name,
       type_to_name(in_type));
@@ -792,14 +792,14 @@ void strided_reduce_looped(
   if (large) {
     kname += "_large";
   }
-  concatenate(
+  concatenate_small_int(
       kname,
       "_",
-      std::to_string(n),
+      n,
       "_",
-      std::to_string(BM),
+      BM,
       "_",
-      std::to_string(BN),
+      BN,
       "_reduce_",
       op_name,
       type_to_name(in_type));
@@ -870,14 +870,14 @@ void strided_reduce_2pass(
   if (large) {
     kname += "_large";
   }
-  concatenate(
+  concatenate_small_int(
       kname,
       "_",
-      std::to_string(n),
+      n,
       "_",
-      std::to_string(BM),
+      BM,
       "_",
-      std::to_string(BN),
+      BN,
       "_reduce_",
       op_name,
       type_to_name(in_type));

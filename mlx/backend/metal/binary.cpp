@@ -44,7 +44,7 @@ std::string get_kernel_name(
       if (ndim <= 3) {
         kname += std::to_string(ndim);
       } else {
-        concatenate(kname, "n", std::to_string(work_per_thread));
+        concatenate_small_int(kname, "n", work_per_thread);
       }
       if (large) {
         kname += "large";

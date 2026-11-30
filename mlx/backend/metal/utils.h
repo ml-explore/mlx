@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <charconv>
 #include <type_traits>
 
 #include "mlx/array.h"
@@ -76,8 +77,17 @@ constexpr bool is_numeric_except_char = std::is_arithmetic_v<T> &&
     !std::is_same_v<T, char> && !std::is_same_v<T, signed char> &&
     !std::is_same_v<T, unsigned char> && !std::is_same_v<T, wchar_t>;
 
+// For small int concat optimization
 template <typename T>
-void concatenate(std::string& acc, T first) {
+constexpr bool is_concatable_int = is_numeric_except_char<T> && 
+    std::is_integral_v<T> && !std::is_same_v<T, bool>;
+
+// Force inline macro
+#define MLX_MTL_INLINE __attribute__((always_inline)) inline
+
+// Base case for fold expression
+template <typename T>
+MLX_MTL_INLINE void concatenate_base(std::string& acc, const T& first) {
   if constexpr (is_numeric_except_char<T>) {
     acc += std::to_string(first);
   } else {
@@ -85,14 +95,43 @@ void concatenate(std::string& acc, T first) {
   }
 }
 
-template <typename T, typename... Args>
-void concatenate(std::string& acc, T first, Args... args) {
-  if constexpr (is_numeric_except_char<T>) {
+// Writing concatenate as fold expression
+template <typename... Args>
+MLX_MTL_INLINE void concatenate(std::string& acc, const Args&... args) {
+  (concatenate_base(acc, args), ...);
+}
+
+// Optimization for small integers (with less than 6 digits)
+template <typename T>
+MLX_MTL_INLINE void concatenate_small_base(std::string& acc, const T& first) {
+  if constexpr (is_concatable_int<T>) {
+    char buf[8];
+    auto res = std::to_chars(buf, buf + sizeof(buf), first);
+
+    // Error checking only in debug mode 
+#ifdef MLX_METAL_DEBUG
+    if(res.ec != std::errc()) {
+      std::ostringstream msg;
+      msg << "concatenate_small_int expects ints with <6 digits but got " 
+          << first << " instead.";
+      throw std::runtime_error(msg.str());
+    }
+#endif // MLX_METAL_DEBUG
+
+    acc.append(buf, res.ptr - buf);
+
+  } else if constexpr (is_numeric_except_char<T>) {
     acc += std::to_string(first);
   } else {
     acc += first;
   }
-  concatenate(acc, args...);
+}
+
+// Optimized concat for ints smaller than 6 digits only
+template <typename... Args>
+MLX_MTL_INLINE 
+void concatenate_small_int(std::string& acc, const Args&... args) {
+  (concatenate_small_base(acc, args), ...);
 }
 
 inline int get_work_per_thread(Dtype dtype) {

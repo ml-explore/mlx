@@ -315,7 +315,8 @@ void sdpa_full_self_attention_nax(
       {&window_size, MTL::DataType::DataTypeInt, 304}};
 
   std::string base_name;
-  concatenate(
+  base_name.reserve(128);
+  concatenate_small_int(
       base_name,
       split_d ? "steel_attention_dsplit_" : "steel_attention_",
       type_to_name(q),
@@ -335,6 +336,7 @@ void sdpa_full_self_attention_nax(
       type_to_name(has_mask ? *mask : q));
 
   std::string hash_name;
+  hash_name.reserve(192);
   concatenate(
       hash_name,
       base_name,
@@ -576,7 +578,8 @@ void sdpa_full_self_attention_metal(
       {&window_size, MTL::DataType::DataTypeInt, 304}};
 
   std::string base_name;
-  concatenate(
+  base_name.reserve(128);
+  concatenate_small_int(
       base_name,
       "steel_attention_",
       type_to_name(q),
@@ -596,6 +599,7 @@ void sdpa_full_self_attention_metal(
       type_to_name(has_mask ? *mask : q));
 
   std::string hash_name;
+  hash_name.reserve(192);
   concatenate(
       hash_name,
       base_name,
@@ -1072,8 +1076,9 @@ void sdpa_split(
       {&do_causal, MTL::DataType::DataTypeBool, 301}};
 
   std::string base_name;
+  base_name.reserve(128);
   if (nax) {
-    concatenate(
+    concatenate_small_int(
         base_name,
         "steel_attention_split_",
         type_to_name(q),
@@ -1084,7 +1089,7 @@ void sdpa_split(
         "_wn",
         wn);
   } else {
-    concatenate(
+    concatenate_small_int(
         base_name,
         "steel_attention_split_",
         type_to_name(q),
@@ -1100,6 +1105,7 @@ void sdpa_split(
         wn);
   }
   std::string hash_name;
+  hash_name.reserve(192);
   concatenate(
       hash_name,
       base_name,
@@ -1156,7 +1162,13 @@ void sdpa_split(
   compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
 
   std::string kname;
-  concatenate(kname, "sdpa_split_reduce_", get_type_string(q.dtype()), "_", bd);
+  kname.reserve(32);
+  concatenate_small_int(
+      kname,
+      "sdpa_split_reduce_",
+      get_type_string(q.dtype()),
+      "_",
+      bd);
   kernel = d.get_kernel(kname);
   compute_encoder.set_compute_pipeline_state(kernel);
 
@@ -2043,12 +2055,13 @@ void ScaledDotProductAttentionVJP::eval_gpu(
   compute_encoder.add_temporary(odo);
 
   std::string odo_name;
-  concatenate(
+  odo_name.reserve(32);
+  concatenate_small_int(
       odo_name,
       "sdpa_vjp_odo_",
       get_type_string(q.dtype()),
       "_",
-      std::to_string(Dv));
+      Dv);
 
   auto odo_kernel = d.get_kernel(odo_name);
 

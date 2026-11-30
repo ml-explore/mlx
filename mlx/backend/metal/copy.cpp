@@ -85,7 +85,7 @@ void copy_gpu_inplace(
       kernel_name += std::to_string(shape.size());
     } else {
       work_per_thread = large ? 4 : 2;
-      concatenate(kernel_name, "n", std::to_string(work_per_thread));
+      concatenate_small_int(kernel_name, "n", work_per_thread);
     }
     if (large) {
       kernel_name += "large";
