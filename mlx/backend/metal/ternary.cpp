@@ -53,7 +53,7 @@ void ternary_op_gpu_inplace(
     if (shape.size() <= 3) {
       kernel_name += std::to_string(shape.size());
     } else if (work_per_thread > 1) {
-      concatenate(kernel_name, "n", std::to_string(work_per_thread));
+      concatenate_small_int(kernel_name, "n", work_per_thread);
     }
     if (large) {
       kernel_name += "large";

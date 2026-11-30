@@ -1164,14 +1164,14 @@ void dot_product(
   constexpr int simd_groups = thread_group_size / 32;
   auto& compute_encoder = metal::get_command_encoder(s);
   std::string kname = "dot_product_" + type_to_name(a);
-  concatenate(
+
+  // clang-format off
+  concatenate_small_int(
       kname,
-      "_it",
-      items_per_thread,
-      "_tg",
-      thread_group_size,
-      "_sg",
-      simd_groups);
+      "_it", items_per_thread,
+      "_tg", thread_group_size,
+      "_sg", simd_groups); // clang-format on
+  
   auto kernel = d.get_kernel(kname);
 
   int n = K;
@@ -2337,24 +2337,15 @@ void gather_mm_rhs(
   // Define the kernel name
   std::string base_name;
   base_name.reserve(64);
-  concatenate(
+
+  // clang-format off
+  concatenate_small_int(
       base_name,
       "steel_gather_mm_rhs_n",
       transpose_b ? 't' : 'n',
-      '_',
-      type_to_name(a),
-      '_',
-      type_to_name(out),
-      "_bm",
-      bm,
-      "_bn",
-      bn,
-      "_bk",
-      bk,
-      "_wm",
-      wm,
-      "_wn",
-      wn);
+      '_', type_to_name(a), '_', type_to_name(out),
+      "_bm", bm, "_bn", bn, "_bk", bk,
+      "_wm", wm, "_wn", wn); // clang-format on
 
   metal::MTLFCList func_consts = {
       {&align_N, MTL::DataType::DataTypeBool, 201},
@@ -2364,13 +2355,13 @@ void gather_mm_rhs(
   // And the kernel hash that includes the function constants
   std::string hash_name;
   hash_name.reserve(128);
+
+  // clang-format off
   concatenate(
       hash_name,
       base_name,
-      "_align_N_",
-      align_N ? 't' : 'n',
-      "_align_K_",
-      align_K ? 't' : 'n');
+      "_align_N_", align_N ? 't' : 'n',
+      "_align_K_", align_K ? 't' : 'n'); // clang-format on
 
   array offsets = gather_mm_offsets(indices, num_groups, M, d, s);
 
@@ -2480,24 +2471,15 @@ void gather_mm_rhs_nax(
   // Define the kernel name
   std::string base_name;
   base_name.reserve(64);
-  concatenate(
+
+  // clang-format off
+  concatenate_small_int(
       base_name,
       "steel_gather_mm_rhs_nax_n",
       transpose_b ? 't' : 'n',
-      '_',
-      type_to_name(a),
-      '_',
-      type_to_name(out),
-      "_bm",
-      bm,
-      "_bn",
-      bn,
-      "_bk",
-      bk,
-      "_wm",
-      wm,
-      "_wn",
-      wn);
+      '_', type_to_name(a), '_', type_to_name(out),
+      "_bm", bm, "_bn", bn, "_bk", bk,
+      "_wm", wm, "_wn", wn); // clang-format on
 
   metal::MTLFCList func_consts = {
       {&align_N, MTL::DataType::DataTypeBool, 201},
@@ -2507,13 +2489,12 @@ void gather_mm_rhs_nax(
   // And the kernel hash that includes the function constants
   std::string hash_name;
   hash_name.reserve(128);
+  // clang-format off
   concatenate(
       hash_name,
       base_name,
-      "_align_N_",
-      align_N ? 't' : 'n',
-      "_align_K_",
-      align_K ? 't' : 'n');
+      "_align_N_", align_N ? 't' : 'n',
+      "_align_K_", align_K ? 't' : 'n'); // clang-format on
 
   array offsets = gather_mm_offsets(indices, num_groups, M, d, s);
 
@@ -2858,25 +2839,17 @@ void gather_mm(
   // Define the kernel name
   std::string base_name;
   base_name.reserve(128);
-  concatenate(
+
+  // clang-format off
+  concatenate_small_int(
       base_name,
       "steel_gather_mm_",
       transpose_a ? 't' : 'n',
       transpose_b ? 't' : 'n',
-      "_",
-      type_to_name(a),
-      "_",
-      type_to_name(out),
-      "_bm",
-      bm,
-      "_bn",
-      bn,
-      "_bk",
-      bk,
-      "_wm",
-      wm,
-      "_wn",
-      wn);
+      "_", type_to_name(a),
+      "_", type_to_name(out),
+      "_bm", bm, "_bn", bn, "_bk", bk,
+      "_wm", wm, "_wn", wn); // clang-format on
 
   metal::MTLFCList func_consts = {
       {&has_batch, MTL::DataType::DataTypeBool, 10},
@@ -2888,17 +2861,15 @@ void gather_mm(
   // And the kernel hash that includes the function constants
   std::string hash_name;
   hash_name.reserve(128);
+
+  // clang-format off
   concatenate(
       hash_name,
       base_name,
-      "_has_batch_",
-      has_batch ? 't' : 'n',
-      "_align_M_",
-      align_M ? 't' : 'n',
-      "_align_N_",
-      align_N ? 't' : 'n',
-      "_align_K_",
-      align_K ? 't' : 'n');
+      "_has_batch_", has_batch ? 't' : 'n',
+      "_align_M_", align_M ? 't' : 'n',
+      "_align_N_", align_N ? 't' : 'n',
+      "_align_K_", align_K ? 't' : 'n'); // clang-format on
 
   // Get and set the kernel
   auto kernel = get_steel_gemm_gather_kernel(
@@ -3099,24 +3070,15 @@ void segmented_mm(
     base_name += "nax_";
   }
 
-  concatenate(
+  // clang-format off
+  concatenate_small_int(
       base_name,
       transpose_a ? 't' : 'n',
       transpose_b ? 't' : 'n',
-      "_",
-      type_to_name(a),
-      "_",
-      type_to_name(out),
-      "_bm",
-      bm,
-      "_bn",
-      bn,
-      "_bk",
-      bk,
-      "_wm",
-      wm,
-      "_wn",
-      wn);
+      "_", type_to_name(a),
+      "_", type_to_name(out),
+      "_bm", bm, "_bn", bn, "_bk", bk,
+      "_wm", wm, "_wn", wn); // clang-format off
 
   std::string hash_name;
   hash_name.reserve(128);
