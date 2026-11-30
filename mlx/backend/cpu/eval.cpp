@@ -35,7 +35,10 @@ void eval(array& arr) {
     arr.primitive().eval_cpu(arr.inputs(), outputs);
   }
 
-  std::unordered_set<std::shared_ptr<array::Data>> buffers;
+  // Use a std::vector backed unordered_set, which is effient to insert/erase,
+  // and cheap to move.
+  SmallUnorderedSet<std::shared_ptr<array::Data>, 0> buffers;
+
   for (auto& in : arr.inputs()) {
     buffers.insert(in.data_shared_ptr());
   }

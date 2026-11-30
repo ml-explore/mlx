@@ -2,7 +2,6 @@
 
 #include <map>
 #include <unordered_map>
-#include <unordered_set>
 
 #include "mlx/compile_impl.h"
 #include "mlx/primitives.h"
@@ -176,7 +175,7 @@ void compile_simplify(
   }
 
   // Outputs were rewritten above, so output_map keys are no longer their ids.
-  std::unordered_set<uintptr_t> output_set;
+  SmallUnorderedSet<uintptr_t> output_set;
   for (auto& o : outputs) {
     output_set.insert(o.id());
   }

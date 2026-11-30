@@ -751,7 +751,7 @@ void FunctionExporter::export_with_callback(
 
   // Callback on the constants
   {
-    std::unordered_set<std::uintptr_t> input_set;
+    SmallUnorderedSet<std::uintptr_t> input_set;
     for (auto& in : inputs) {
       input_set.insert(in.id());
     }
@@ -864,7 +864,7 @@ void FunctionExporter::export_function(const Args& args, const Kwargs& kwargs) {
   serialize(os, trace_inputs);
   serialize(os, arrays_to_ids(trace_outputs));
 
-  std::unordered_set<std::uintptr_t> input_set(
+  SmallUnorderedSet<std::uintptr_t> input_set(
       trace_input_ids.begin(), trace_input_ids.end());
 
   // Tape

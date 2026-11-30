@@ -442,7 +442,6 @@ class SmallVector {
 
  private:
   // Grows the backing store by a factor of two, and at least to {min_capacity}.
-  // TODO: Move to private after removing external code using this method.
   MLX_NOINLINE void grow(size_t min_capacity = 0) {
     size_t new_capacity = std::max(min_capacity, 2 * capacity());
     // Round up to power of 2.

@@ -5,7 +5,6 @@
 #include <shared_mutex>
 #include <sstream>
 #include <unordered_map>
-#include <unordered_set>
 
 #include "mlx/backend/common/compiled.h"
 #include "mlx/compile.h"
@@ -26,7 +25,7 @@ Compiled::Compiled(
     std::vector<array> inputs,
     std::vector<array> outputs,
     std::vector<array> tape,
-    std::unordered_set<uintptr_t> constant_ids)
+    SmallUnorderedSet<uintptr_t> constant_ids)
     : Primitive(stream),
       inputs_(std::move(inputs)),
       outputs_(std::move(outputs)),
@@ -40,7 +39,7 @@ Compiled::Compiled(
   std::ostringstream os;
   std::ostringstream constant_hasher;
 
-  std::unordered_set<uintptr_t> output_ids;
+  SmallUnorderedSet<uintptr_t> output_ids;
   for (auto& o : outputs_) {
     output_ids.insert(o.id());
   }

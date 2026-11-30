@@ -7,13 +7,13 @@
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
-#include <unordered_set>
 
 #include "mlx/array.h"
 #include "mlx/backend/common/custom_kernel.h"
 #include "mlx/backend/metal/metal.h"
 #include "mlx/backend/metal/resident.h"
 #include "mlx/device.h"
+#include "mlx/small_unordered_set.h"
 
 namespace mlx::core::metal {
 
@@ -143,13 +143,13 @@ class MLX_API CommandEncoder {
   bool needs_barrier_{false};
   bool concurrent_{false};
   std::vector<array> temporaries_;
-  std::unordered_set<MTL::Resource*> prev_inputs_;
-  std::unordered_set<MTL::Resource*> prev_outputs_;
-  std::unordered_set<MTL::Resource*> next_inputs_;
-  std::unordered_set<MTL::Resource*> next_outputs_;
-  std::unordered_set<MTL::Resource*> concurrent_outputs_;
-  std::unordered_set<const void*> all_inputs_;
-  std::unordered_set<const void*> all_outputs_;
+  SmallUnorderedSet<MTL::Resource*> prev_inputs_;
+  SmallUnorderedSet<MTL::Resource*> prev_outputs_;
+  SmallUnorderedSet<MTL::Resource*> next_inputs_;
+  SmallUnorderedSet<MTL::Resource*> next_outputs_;
+  SmallUnorderedSet<MTL::Resource*> concurrent_outputs_;
+  SmallUnorderedSet<const void*> all_inputs_;
+  SmallUnorderedSet<const void*> all_outputs_;
 #ifndef NDEBUG
   std::vector<void*> registered_data_ptrs_;
 #endif

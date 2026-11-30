@@ -9,7 +9,6 @@
 #include <sstream>
 #include <stack>
 #include <unordered_map>
-#include <unordered_set>
 
 #include "mlx/backend/cpu/eval.h"
 #include "mlx/backend/gpu/eval.h"
@@ -507,8 +506,8 @@ std::pair<std::vector<array>, std::vector<array>> vjp(
 
   // Topologically sort the compute graph, add graph nodes
   // to the tape which need a gradient.
-  std::unordered_set<std::uintptr_t> cache;
-  std::unordered_set<std::uintptr_t> calc_grad;
+  SmallUnorderedSet<std::uintptr_t> cache;
+  SmallUnorderedSet<std::uintptr_t> calc_grad;
   for (int i = 0, j = 0; i < primals_.size(); ++i) {
     auto& primal = primals_[i];
     primal.set_tracer(false);
@@ -677,8 +676,8 @@ std::pair<std::vector<array>, std::vector<array>> jvp(
 
   // Topologically sort the compute graph, record outputs
   // in the tape if a gradient is needed.
-  std::unordered_set<std::uintptr_t> cache;
-  std::unordered_set<std::uintptr_t> calc_grad;
+  SmallUnorderedSet<std::uintptr_t> cache;
+  SmallUnorderedSet<std::uintptr_t> calc_grad;
   for (auto& primal : primals_) {
     primal.set_tracer(false);
     calc_grad.insert(primal.id());
@@ -899,8 +898,8 @@ std::vector<array> vmap_replace(
   }
 
   std::unordered_map<std::uintptr_t, std::pair<array, int>> tmap;
-  std::unordered_set<std::uintptr_t> needs_vmap;
-  std::unordered_set<std::uintptr_t> cache;
+  SmallUnorderedSet<std::uintptr_t> needs_vmap;
+  SmallUnorderedSet<std::uintptr_t> cache;
   for (int i = 0; i < s_inputs.size(); ++i) {
     auto in = s_inputs[i];
     if (in_axes[i] != -1) {
