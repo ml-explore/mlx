@@ -43,7 +43,7 @@ void scan_gpu_inplace(
       break;
   }
 
-  std::string kname; 
+  std::string kname;
   kname.reserve(64);
   concatenate(
       kname,

@@ -1209,7 +1209,7 @@ void dot_product(
       "_it", items_per_thread,
       "_tg", thread_group_size,
       "_sg", simd_groups); // clang-format on
-  
+
   auto kernel = d.get_kernel(kname);
 
   int n = K;
