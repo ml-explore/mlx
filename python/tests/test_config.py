@@ -13,6 +13,7 @@ class TestConfig(unittest.TestCase):
 
     def test_update(self):
         name = "MLX_TEST_CONFIG_UPDATE"
+        mx.config.get(name, 1)
         with mlx_tests.scoped_env(MLX_TEST_CONFIG_UPDATE="13"):
             self.assertIsNone(mx.config.update(name, 42))
             self.assertEqual(mx.config.get(name, 0), 42)
