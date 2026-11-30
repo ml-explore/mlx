@@ -671,6 +671,46 @@ class TestLinalg(mlx_tests.MLXTestCase):
         U = mx.triu(LU)
         self.assertTrue(mx.allclose(L @ U, a[perm, :]))
 
+    def test_lu_factor_vjp(self):
+        def fun(a, c):
+            return (c * mx.linalg.lu_factor(a)[0]).sum()
+
+        mx.random.seed(7)
+        with mx.stream(mx.cpu):
+            for shape in [(4, 4), (3, 5), (5, 3), (2, 4, 4)]:
+                a = mx.random.normal(shape).astype(mx.float64)
+                c = mx.random.normal(shape).astype(mx.float64)
+                grad = mx.grad(fun)(a, c)
+
+                # Central finite differences
+                expected = np.zeros(shape)
+                for idx in np.ndindex(*shape):
+                    e = np.zeros(shape)
+                    e[idx] = 1e-6
+                    e = mx.array(e, dtype=mx.float64)
+                    diff = fun(a + e, c) - fun(a - e, c)
+                    expected[idx] = diff.item() / 2e-6
+                self.assertTrue(np.allclose(grad, expected, atol=1e-6))
+
+            # Reconstructing a from the factors has an identity gradient
+            for shape in [(4, 4), (3, 5), (5, 3)]:
+                a = mx.random.normal(shape)
+                w = mx.random.normal(shape)
+
+                def fun(a):
+                    P, L, U = mx.linalg.lu(a)
+                    return (w * (L[mx.stop_gradient(P)] @ U)).sum()
+
+                self.assertTrue(mx.allclose(mx.grad(fun)(a), w, atol=1e-5))
+
+            # The det and slogdet of a large matrix use lu_factor
+            a = mx.random.normal((5, 5))
+            grad = mx.grad(mx.linalg.det)(a)
+            expected = mx.linalg.det(a) * mx.linalg.inv(a).T
+            self.assertTrue(mx.allclose(grad, expected, atol=1e-5))
+            grad = mx.grad(lambda a: mx.linalg.slogdet(a)[1])(a)
+            self.assertTrue(mx.allclose(grad, mx.linalg.inv(a).T, atol=1e-5))
+
     def test_solve(self):
         mx.random.seed(7)
 
