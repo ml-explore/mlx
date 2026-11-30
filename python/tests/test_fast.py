@@ -792,7 +792,16 @@ class TestFast(mlx_tests.MLXTestCase):
     def test_layer_norm_grad(self):
         eps = 1e-5
         tolerances = {mx.float32: 5e-5, mx.float16: 1e-2, mx.bfloat16: 8e-2}
-        shapes = [(8, 100, 32), (3, 128), (3, 1024), (3, 4096), (8, 100, 8192)]
+        shapes = [
+            (8, 100, 32),
+            (3, 33),
+            (3, 36),
+            (3, 128),
+            (3, 1024),
+            (3, 1025),
+            (3, 4096),
+            (8, 100, 8192),
+        ]
         for dtype, tol in tolerances.items():
             for shape in shapes:
                 with self.subTest(dtype=dtype, shape=shape):
