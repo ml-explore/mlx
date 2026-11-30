@@ -101,7 +101,7 @@ void RoPE::eval_gpu(
   bool single = in.flags().row_contiguous && T == 1 && offset.size() == 1;
 
   bool with_freqs = inputs.size() == 3;
-  std::string kname; 
+  std::string kname;
   kname.reserve(32);
   concatenate(
       kname,
@@ -110,7 +110,7 @@ void RoPE::eval_gpu(
       (with_freqs) ? "freqs_" : "",
       large ? "large_" : "",
       type_to_name(in));
-  std::string hash_name; 
+  std::string hash_name;
   hash_name.reserve(64);
   concatenate(
       hash_name,

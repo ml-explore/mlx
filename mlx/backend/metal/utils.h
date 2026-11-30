@@ -79,7 +79,7 @@ constexpr bool is_numeric_except_char = std::is_arithmetic_v<T> &&
 
 // For small int concat optimization
 template <typename T>
-constexpr bool is_concatable_int = is_numeric_except_char<T> && 
+constexpr bool is_concatable_int = is_numeric_except_char<T> &&
     std::is_integral_v<T> && !std::is_same_v<T, bool>;
 
 // Force inline macro
@@ -108,11 +108,11 @@ MLX_MTL_INLINE void concatenate_small_base(std::string& acc, const T& first) {
     char buf[8];
     auto res = std::to_chars(buf, buf + sizeof(buf), first);
 
-    // Error checking only in debug mode 
+    // Error checking only in debug mode
 #ifdef MLX_METAL_DEBUG
-    if(res.ec != std::errc()) {
+    if (res.ec != std::errc()) {
       std::ostringstream msg;
-      msg << "concatenate_small_int expects ints with <6 digits but got " 
+      msg << "concatenate_small_int expects ints with <6 digits but got "
           << first << " instead.";
       throw std::runtime_error(msg.str());
     }
@@ -129,8 +129,9 @@ MLX_MTL_INLINE void concatenate_small_base(std::string& acc, const T& first) {
 
 // Optimized concat for ints smaller than 6 digits only
 template <typename... Args>
-MLX_MTL_INLINE 
-void concatenate_small_int(std::string& acc, const Args&... args) {
+MLX_MTL_INLINE void concatenate_small_int(
+    std::string& acc,
+    const Args&... args) {
   (concatenate_small_base(acc, args), ...);
 }
 

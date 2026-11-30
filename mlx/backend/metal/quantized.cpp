@@ -280,7 +280,7 @@ void quantize_impl(
   auto type_string = dequantize ? get_type_string(out.dtype())
                                 : get_type_string(w_pre.dtype());
   auto mode_string = quantization_mode_to_string(mode);
-  std::string kname; 
+  std::string kname;
   kname.reserve(64);
   concatenate_small_int(
       kname,
@@ -1131,7 +1131,7 @@ std::pair<array, array> quantize_rows_int8(
   compute_encoder.add_temporaries({x_q, x_s});
 
   std::string type_string = get_type_string(x.dtype());
-  std::string kname; 
+  std::string kname;
   kname.reserve(64);
   concatenate_small_int(
       kname,
@@ -1191,7 +1191,7 @@ void qmm_int_nax(
 
   auto& compute_encoder = metal::get_command_encoder(s);
   std::string type_string = get_type_string(x.dtype());
-  std::string kname; 
+  std::string kname;
   kname.reserve(64);
   concatenate_small_int(
       kname,

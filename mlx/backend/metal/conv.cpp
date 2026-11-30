@@ -229,11 +229,11 @@ void explicit_gemm_conv_group_ND_gpu(
   // Prepare unfolding kernel
   std::string kname;
   kname.reserve(32);
-  
+
   // clang-format off
   concatenate_small_int(
       kname, "naive_unfold_transpose_nd_",
-      type_to_name(in), "_", N);// clang-format on
+      type_to_name(in), "_", N); // clang-format on
 
   auto& compute_encoder = metal::get_command_encoder(s);
   auto kernel = d.get_kernel(kname);
@@ -596,7 +596,7 @@ void implicit_gemm_conv_2D_general_gpu(
       type_to_name(out),
       "_bm", bm, "_bn", bn, "_bk", bk,
       "_wm", wm, "_wn", wn); // clang-format on
-  
+
   std::string hash_name;
   hash_name.reserve(64);
   concatenate_small_int(hash_name, kname, "_alC_", align_C);
@@ -1102,7 +1102,7 @@ void winograd_conv_2D_gpu(
         "winograd_conv_2d_weight_transform_",
         type_to_name(out),
         "_bc", bc); // clang-format on
-    
+
     auto& compute_encoder = metal::get_command_encoder(s);
     auto kernel = d.get_kernel(kname);
     compute_encoder.set_compute_pipeline_state(kernel);
@@ -1225,7 +1225,7 @@ void winograd_conv_2D_gpu(
           "winograd_conv_2d_input_transform_",
           type_to_name(out),
           "_bc", bc); // clang-format on
-      
+
       auto& compute_encoder = metal::get_command_encoder(s);
       auto kernel = d.get_kernel(kname);
       compute_encoder.set_compute_pipeline_state(kernel);
@@ -1289,7 +1289,7 @@ void winograd_conv_2D_gpu(
           "winograd_conv_2d_output_transform_",
           type_to_name(out),
           "_bo", bc); // clang-format on
-      
+
       auto& compute_encoder = metal::get_command_encoder(s);
       auto kernel = d.get_kernel(kname);
       compute_encoder.set_compute_pipeline_state(kernel);

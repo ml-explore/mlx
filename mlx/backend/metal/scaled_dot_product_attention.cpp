@@ -1194,11 +1194,7 @@ void sdpa_split(
   std::string kname;
   kname.reserve(32);
   concatenate_small_int(
-      kname,
-      "sdpa_split_reduce_",
-      get_type_string(q.dtype()),
-      "_",
-      bd);
+      kname, "sdpa_split_reduce_", get_type_string(q.dtype()), "_", bd);
   kernel = d.get_kernel(kname);
   compute_encoder.set_compute_pipeline_state(kernel);
 
@@ -2087,11 +2083,7 @@ void ScaledDotProductAttentionVJP::eval_gpu(
   std::string odo_name;
   odo_name.reserve(32);
   concatenate_small_int(
-      odo_name,
-      "sdpa_vjp_odo_",
-      get_type_string(q.dtype()),
-      "_",
-      Dv);
+      odo_name, "sdpa_vjp_odo_", get_type_string(q.dtype()), "_", Dv);
 
   auto odo_kernel = d.get_kernel(odo_name);
 
