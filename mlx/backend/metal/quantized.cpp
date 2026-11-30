@@ -280,7 +280,8 @@ void quantize_impl(
   auto type_string = dequantize ? get_type_string(out.dtype())
                                 : get_type_string(w_pre.dtype());
   auto mode_string = quantization_mode_to_string(mode);
-  std::string kname;
+  std::string kname; 
+  kname.reserve(64);
   concatenate_small_int(
       kname,
       mode_string + (dequantize ? "_dequantize" : "_quantize"),
@@ -354,7 +355,7 @@ void fp_quantize_dequantize(
   }
   compute_encoder.set_output_array(out, 2);
   auto type_string = get_type_string(in.dtype());
-  std::string kname;
+  std::string kname; // kname.reserve(64);
   concatenate_small_int(
       kname,
       mode + "_quantize_dequantize_",
@@ -1130,7 +1131,8 @@ std::pair<array, array> quantize_rows_int8(
   compute_encoder.add_temporaries({x_q, x_s});
 
   std::string type_string = get_type_string(x.dtype());
-  std::string kname;
+  std::string kname; 
+  kname.reserve(64);
   concatenate_small_int(
       kname,
       "affine_quantize_rows_",
@@ -1189,7 +1191,8 @@ void qmm_int_nax(
 
   auto& compute_encoder = metal::get_command_encoder(s);
   std::string type_string = get_type_string(x.dtype());
-  std::string kname;
+  std::string kname; 
+  kname.reserve(64);
   concatenate_small_int(
       kname,
       split_k > 1 ? "affine_qmm_t_int_nax_splitk_" : "affine_qmm_t_int_nax_",

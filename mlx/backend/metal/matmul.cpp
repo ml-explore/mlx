@@ -635,6 +635,7 @@ void steel_gemm_splitk_axpby(
   {
     const bool do_axpby = CHECK_AB && (alpha != 1.0f || beta != 0.0f);
 
+    // kernel_name.reserve(64);
     auto kernel_name = "steel_gemm_splitk_accum_" + type_to_name(out) + "_" +
         type_to_name(C_split);
 
@@ -849,6 +850,7 @@ void steel_gemm_splitk_axpby_nax(
   {
     const bool do_axpby = CHECK_AB && (alpha != 1.0f || beta != 0.0f);
 
+    // kernel_name.reserve(64);
     auto kernel_name = "steel_gemm_splitk_accum_" + type_to_name(out) + "_" +
         type_to_name(C_split);
 
@@ -1163,11 +1165,14 @@ void dot_product(
   constexpr int items_per_thread = 32;
   constexpr int simd_groups = thread_group_size / 32;
   auto& compute_encoder = metal::get_command_encoder(s);
-  std::string kname = "dot_product_" + type_to_name(a);
+  std::string kname;
+  kname.reserve(64);
 
   // clang-format off
   concatenate_small_int(
       kname,
+      "dot_product_",
+      type_to_name(a),
       "_it", items_per_thread,
       "_tg", thread_group_size,
       "_sg", simd_groups); // clang-format on
