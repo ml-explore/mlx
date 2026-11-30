@@ -131,16 +131,15 @@ class MaxFlow {
 
 void compile_recompute(std::vector<array>& tape, ParentsMap& parents_map) {
   int n = tape.size();
-  std::unordered_map<std::uintptr_t, int> vid;
+  std::unordered_map<std::uintptr_t, int> position;
   for (int i = 0; i < n; ++i) {
-    vid.insert({tape[i].id(), i});
+    position.insert({tape[i].id(), i});
     for (auto& s : tape[i].siblings()) {
-      vid.insert({s.id(), i});
+      position.insert({s.id(), i});
     }
   }
 
-  // Backward nodes are made by autodiff, or computed from such nodes, like an
-  // optimizer update.
+  // A node is backward if a vjp made it, or if it reads a backward node
   std::vector<bool> backward(n, false);
   bool has_backward = false;
   for (int i = 0; i < n; ++i) {
@@ -150,7 +149,7 @@ void compile_recompute(std::vector<array>& tape, ParentsMap& parents_map) {
     }
     bool b = a.is_backward();
     for (auto& in : a.inputs()) {
-      b = b || backward[vid.at(in.id())];
+      b = b || backward[position.at(in.id())];
     }
     backward[i] = b;
     has_backward |= b;
@@ -164,7 +163,7 @@ void compile_recompute(std::vector<array>& tape, ParentsMap& parents_map) {
     for (auto& o : tape[i].outputs()) {
       if (auto it = parents_map.find(o.id()); it != parents_map.end()) {
         for (auto& [p, _] : it->second) {
-          if (auto r = vid.find(p.id()); r != vid.end()) {
+          if (auto r = position.find(p.id()); r != position.end()) {
             rs.push_back(r->second);
           }
         }
@@ -237,18 +236,20 @@ void compile_recompute(std::vector<array>& tape, ParentsMap& parents_map) {
       continue;
     }
 
-    // Keeping a value costs its size. The cost doubles when a fused kernel
-    // would otherwise keep the value in registers.
-    bool in_registers =
-        fusable(i) && !rs.empty() && std::all_of(rs.begin(), rs.end(), fusable);
+    // how many extra bytes move to and from memory if we keep this value for
+    // the backward. For non-fusable ops like matmul we never recompute, but we
+    // need to keep it result. written_anyway = True if the node is not fusable
+    // (like matmul) but the result of the op is read in backward.
+    bool written_anyway = !fusable(i) || rs.empty() ||
+        !std::all_of(rs.begin(), rs.end(), fusable);
     int64_t bytes = 0;
     for (auto& o : a.outputs()) {
       bytes += o.nbytes();
     }
-    graph.add_edge(in, out, in_registers ? 2 * bytes : bytes);
+    graph.add_edge(in, out, written_anyway ? bytes : 2 * bytes);
 
     // Only cheap elementwise ops are recomputed, and only when the backward
-    // can fuse them. Other ops must run in the forward.
+    // can fuse them (otherwise no reason to recompute).
     bool recompute =
         fusable(i) && a.siblings().empty() && fuses_into_backward(i);
     if (!recompute) {
@@ -268,7 +269,7 @@ void compile_recompute(std::vector<array>& tape, ParentsMap& parents_map) {
   std::vector<array> new_nodes;
   std::function<array(const array&)> backward_value;
   backward_value = [&](const array& x) -> array {
-    int j = vid.at(x.id());
+    int j = position.at(x.id());
     if (backward[j] || source_side[2 * j]) {
       return x;
     }
@@ -306,7 +307,7 @@ void compile_recompute(std::vector<array>& tape, ParentsMap& parents_map) {
       auto& from = parents_map[x.id()];
       auto& to = parents_map[c.id()];
       for (auto it = from.begin(); it != from.end();) {
-        if (it->second == k && vid.at(it->first.id()) == i) {
+        if (it->second == k && position.at(it->first.id()) == i) {
           it->first.inputs()[k] = c;
           to.push_back(std::move(*it));
           it = from.erase(it);
