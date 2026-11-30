@@ -73,12 +73,13 @@ void sdpa_blocked_softmax(const Stream& s, metal::Device& d, array& scores) {
 
   int axis_size = scores.shape().back();
   int n_rows = scores.size() / axis_size;
-  std::string kernel_name =
-      axis_size > looped_limit ? "looped_softmax_" : "block_softmax_";
-  if (scores.dtype() != float32) {
-    kernel_name += "precise_";
-  }
-  kernel_name += type_to_name(scores);
+  std::string kernel_name;
+  kernel_name.reserve(32);
+  concatenate(
+      kernel_name,
+      axis_size > looped_limit ? "looped_softmax_" : "block_softmax_",
+      scores.dtype() != float32 ? "precise_" : "",
+      type_to_name(scores));
 
   auto kernel = get_softmax_kernel(d, kernel_name, true, scores);
   auto& compute_encoder = metal::get_command_encoder(s);
@@ -352,8 +353,12 @@ void sdpa_full_self_attention_nax(
       (has_sinks ? 't' : 'n'),
       "_save_lse_",
       (save_lse ? 't' : 'n'),
-      "_window_",
-      (window_size > 0 ? std::to_string(window_size) : "n"));
+      "_window_");
+  if (window_size > 0) {
+    concatenate(hash_name, window_size);
+  } else {
+    hash_name += 'n';
+  }
 
   auto& compute_encoder = metal::get_command_encoder(s);
 
@@ -615,8 +620,12 @@ void sdpa_full_self_attention_metal(
       (has_sinks ? 't' : 'n'),
       "_save_lse_",
       (save_lse ? 't' : 'n'),
-      "_window_",
-      ((window_size > 0) ? std::to_string(window_size) : "n"));
+      "_window_");
+  if (window_size > 0) {
+    concatenate(hash_name, window_size);
+  } else {
+    hash_name += 'n';
+  }
 
   auto& compute_encoder = metal::get_command_encoder(s);
 
@@ -721,12 +730,14 @@ bool sdpa_vector(
   // Set the kernel name
   std::string kname;
   kname.reserve(64);
-  kname += "sdpa_vector_";
-  kname += get_type_string(q.dtype());
-  kname += "_";
-  kname += std::to_string(q.shape(-1));
-  kname += "_";
-  kname += std::to_string(v.shape(-1));
+  concatenate_small_int(
+      kname,
+      "sdpa_vector_",
+      get_type_string(q.dtype()),
+      '_',
+      q.shape(-1),
+      '_',
+      v.shape(-1));
 
   // Compute the necessary sizes
   int gqa_factor = q.shape(1) / k.shape(1);
@@ -755,12 +766,18 @@ bool sdpa_vector(
   };
   std::string hash_name;
   hash_name.reserve(128);
-  hash_name += kname;
-  hash_name += has_mask ? (bool_mask ? "_boolmask" : "_floatmask") : "_nomask";
-  hash_name += query_transposed ? "_qt" : "_qnt";
-  hash_name += do_causal ? "_c" : "_nc";
-  hash_name += has_sinks ? "_sinks" : "_nosinks";
-  hash_name += window_size > 0 ? "_w" + std::to_string(window_size) : "_nw";
+  concatenate(
+      hash_name,
+      kname,
+      has_mask ? (bool_mask ? "_boolmask" : "_floatmask") : "_nomask",
+      query_transposed ? "_qt" : "_qnt",
+      do_causal ? "_c" : "_nc",
+      has_sinks ? "_sinks" : "_nosinks");
+  if (window_size > 0) {
+    concatenate(hash_name, "_w", window_size);
+  } else {
+    hash_name += "_nw";
+  }
 
   // Get the kernel
   auto& compute_encoder = metal::get_command_encoder(s);
@@ -828,15 +845,16 @@ void sdpa_vector_2pass(
   if (!mask && !sinks && window_size <= 0 && q.shape(2) == 1 &&
       q.shape(1) == gqa_factor * k.shape(1) && q.shape(-1) == v.shape(-1) &&
       gqa_dims && k.shape(2) >= 8192) {
-    kname += "_gqa_";
-    kname += std::to_string(gqa_factor);
+    concatenate_small_int(kname, "_gqa_", gqa_factor);
   }
-  kname += "_";
-  kname += get_type_string(q.dtype());
-  kname += "_";
-  kname += std::to_string(q.shape(-1));
-  kname += "_";
-  kname += std::to_string(v.shape(-1));
+  concatenate_small_int(
+      kname,
+      '_',
+      get_type_string(q.dtype()),
+      '_',
+      q.shape(-1),
+      '_',
+      v.shape(-1));
 
   // Compute the necessary sizes
   int n_simds = gqa_factor * q.shape(2);
@@ -925,13 +943,19 @@ void sdpa_vector_2pass(
   };
   std::string hash_name;
   hash_name.reserve(128);
-  hash_name += kname;
-  hash_name += has_mask ? (bool_mask ? "_boolmask" : "_floatmask") : "_nomask";
-  hash_name += query_transposed ? "_qt" : "_qnt";
-  hash_name += do_causal ? "_c" : "_nc";
-  hash_name += has_sinks ? "_sinks_" : "_nosinks_";
-  hash_name += std::to_string(blocks);
-  hash_name += window_size > 0 ? "_w" + std::to_string(window_size) : "_nw";
+  concatenate(
+      hash_name,
+      kname,
+      has_mask ? (bool_mask ? "_boolmask" : "_floatmask") : "_nomask",
+      query_transposed ? "_qt" : "_qnt",
+      do_causal ? "_c" : "_nc",
+      has_sinks ? "_sinks_" : "_nosinks_",
+      blocks);
+  if (window_size > 0) {
+    concatenate(hash_name, "_w", window_size);
+  } else {
+    hash_name += "_nw";
+  }
 
   // Get the kernel
   auto kernel = d.get_kernel(kname, hash_name, func_consts);
@@ -984,10 +1008,12 @@ void sdpa_vector_2pass(
 
   // Final pass
   kname.clear();
-  kname = "sdpa_vector_2pass_2_";
-  kname += get_type_string(q.dtype());
-  kname += "_";
-  kname += std::to_string(v.shape(-1));
+  concatenate_small_int(
+      kname,
+      "sdpa_vector_2pass_2_",
+      get_type_string(q.dtype()),
+      '_',
+      v.shape(-1));
 
   // Get the kernel
   kernel = d.get_kernel(kname);
