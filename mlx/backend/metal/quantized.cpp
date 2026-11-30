@@ -1273,8 +1273,14 @@ void qmm_int_nax(
   compute_encoder.dispatch_threadgroups(
       MTL::Size(N / 64, ceildiv(M, bm), split_k), group_dims);
 
-  auto accum_kname = "steel_gemm_splitk_accum_" + type_to_name(out) + "_" +
-      type_to_name(intermediate);
+  std::string accum_kname;
+  accum_kname.reserve(64);
+  concatenate(
+      accum_kname,
+      "steel_gemm_splitk_accum_",
+      type_to_name(out),
+      '_',
+      type_to_name(intermediate));
   auto accum_kernel = get_steel_gemm_splitk_accum_kernel(
       d, accum_kname, intermediate, out, false);
   compute_encoder.set_compute_pipeline_state(accum_kernel);
@@ -1683,8 +1689,14 @@ void qmm_splitk_nax(
       MTL::Size(N / bn, ceildiv(M, bm), split_k), group_dims);
 
   // Sum the partitions and cast to the output type.
-  auto accum_kname = "steel_gemm_splitk_accum_" + type_to_name(out) + "_" +
-      type_to_name(intermediate);
+  std::string accum_kname;
+  accum_kname.reserve(64);
+  concatenate(
+      accum_kname,
+      "steel_gemm_splitk_accum_",
+      type_to_name(out),
+      '_',
+      type_to_name(intermediate));
   auto accum_kernel = get_steel_gemm_splitk_accum_kernel(
       d, accum_kname, intermediate, out, false);
   compute_encoder.set_compute_pipeline_state(accum_kernel);
@@ -1833,8 +1845,14 @@ void qmm_splitk(
   compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
 
   // Sum the partitions and cast to the output type
-  auto accum_kname = "steel_gemm_splitk_accum_" + type_to_name(out) + "_" +
-      type_to_name(intermediate);
+  std::string accum_kname;
+  accum_kname.reserve(64);
+  concatenate(
+      accum_kname,
+      "steel_gemm_splitk_accum_",
+      type_to_name(out),
+      '_',
+      type_to_name(intermediate));
   auto accum_kernel = get_steel_gemm_splitk_accum_kernel(
       d, accum_kname, intermediate, out, false);
   compute_encoder.set_compute_pipeline_state(accum_kernel);
