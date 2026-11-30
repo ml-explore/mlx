@@ -89,6 +89,9 @@ class RMSNormVJP : public Custom {
 
   DEFINE_NAME(RMSNormVJP)
   bool is_equivalent(const Primitive& other) const override;
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    return {inputs[0].shape(), inputs[1].shape()};
+  }
   auto state() const {
     return std::make_pair(nullptr, eps_);
   }
@@ -209,6 +212,9 @@ class LayerNormVJP : public Custom {
 
   DEFINE_NAME(LayerNormVJP)
   bool is_equivalent(const Primitive& other) const override;
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override {
+    return {inputs[0].shape(), inputs[1].shape(), inputs[2].shape()};
+  }
   auto state() const {
     return std::make_pair(nullptr, eps_);
   }
