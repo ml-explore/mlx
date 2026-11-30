@@ -1123,3 +1123,180 @@ TEST_CASE("test compile horizontal fusion checks") {
     check_close(outs, many_siblings({x}));
   }
 }
+
+// Recompute tests.
+// A layer with silu. The backward reads sigmoid(h), which can be recomputed
+// from h.
+auto silu_layer_grad(const std::vector<array>& inputs) {
+  auto loss = [](const std::vector<array>& in) {
+    auto h = matmul(in[1], in[0]);
+    return sum(h * sigmoid(h));
+  };
+  auto [value, grads] = value_and_grad(loss)(inputs);
+  return std::vector<array>{value, grads[0]};
+}
+
+// A layer with a mask that gets no gradient. The backward reads the mask as
+// float32, which can be recomputed from the bool mask.
+auto masked_layer_grad(const std::vector<array>& inputs) {
+  auto loss = [](const std::vector<array>& in) {
+    auto h = matmul(in[1], in[0]);
+    auto y = h * stop_gradient(greater(h, array(0.0f)));
+    return sum(matmul(y, in[2]));
+  };
+  auto [value, grads] = value_and_grad(loss, {0, 2})(inputs);
+  return std::vector<array>{value, grads[0], grads[1]};
+}
+
+// A linear layer with a float32 weight cast to float16. The backward reads the
+// cast weight through a transpose.
+auto cast_linear_grad(const std::vector<array>& inputs) {
+  auto loss = [](const std::vector<array>& in) {
+    auto w = astype(in[0], float16);
+    return sum(astype(matmul(in[1], transpose(w)), float32));
+  };
+  auto [value, grads] = value_and_grad(loss, {0, 1})(inputs);
+  return std::vector<array>{value, grads[0], grads[1]};
+}
+
+// One step of gradient descent for two parameters. The learning rate is
+// computed from the step, and each update reads it through a broadcast.
+auto sgd_step(const std::vector<array>& inputs) {
+  auto loss = [](const std::vector<array>& in) {
+    return sum(sin(in[0])) + sum(cos(in[1]));
+  };
+  auto grads = grad(loss, {0, 1})(inputs);
+  auto lr = 0.1f * exp(-inputs[2]);
+  return std::vector<array>{
+      inputs[0] - lr * grads[0], inputs[1] - lr * grads[1]};
+}
+
+// One step of gradient descent for one parameter
+auto sgd_step_one(const std::vector<array>& inputs) {
+  auto loss = [](const std::vector<array>& in) { return sum(sin(in[0])); };
+  auto g = grad(loss)(inputs)[0];
+  auto lr = 0.1f * exp(-inputs[1]);
+  return std::vector<array>{inputs[0] - lr * g};
+}
+
+// The same graph at a different address, so that compile traces it again
+auto sgd_step_one_again(const std::vector<array>& inputs) {
+  return sgd_step_one(inputs);
+}
+
+// The arrays of the graph that computes `outs`
+std::vector<array> graph_arrays(const std::vector<array>& outs) {
+  std::vector<array> arrays;
+  std::unordered_set<std::uintptr_t> seen;
+  std::vector<array> stack = outs;
+  while (!stack.empty()) {
+    auto a = stack.back();
+    stack.pop_back();
+    if (!seen.insert(a.id()).second) {
+      continue;
+    }
+    arrays.push_back(a);
+    for (auto& in : a.inputs()) {
+      stack.push_back(in);
+    }
+  }
+  return arrays;
+}
+
+TEST_CASE("test compile recompute") {
+  auto scoped = config::scoped_update({{"MLX_COMPILE_RECOMPUTE", 1}});
+
+  // The forward and the backward fuse their own sigmoid(h), so no kernel
+  // writes it
+  {
+    auto w = full({4, 6}, 0.3f);
+    auto x = reshape(arange(8.0f), {2, 4}) / 8.0f;
+    eval(w, x);
+    auto outs = compile(silu_layer_grad)({w, x});
+    for (auto& a : graph_arrays(outs)) {
+      if (a.has_primitive()) {
+        auto& p = a.primitive();
+        CHECK_NE(typeid(p), typeid(Sigmoid));
+      }
+    }
+    check_close(outs, silu_layer_grad({w, x}));
+  }
+
+  // Keeping the bool mask costs 2 bytes for each element. Keeping the matmul
+  // output costs 4, and keeping the float32 mask costs 8. So a kernel writes
+  // the bool mask for the backward.
+  {
+    auto w1 = reshape(arange(24.0f), {4, 6}) / 24.0f - 0.5f;
+    auto x = reshape(arange(8.0f), {2, 4}) / 8.0f - 0.5f;
+    auto w2 = full({6, 3}, 0.2f);
+    eval(w1, x, w2);
+    auto outs = compile(masked_layer_grad)({w1, x, w2});
+    bool has_mask = false;
+    for (auto& a : graph_arrays(outs)) {
+      has_mask |= a.has_primitive() && a.dtype() == bool_;
+    }
+    CHECK(has_mask);
+    check_close(outs, masked_layer_grad({w1, x, w2}));
+  }
+
+  // A copy of the cast cannot fuse through the transpose. So the backward
+  // reads the forward cast, and only one cast reads w.
+  {
+    auto w = reshape(arange(24.0f), {6, 4}) / 24.0f;
+    auto x = astype(reshape(arange(8.0f), {2, 4}) / 8.0f, float16);
+    eval(w, x);
+    auto outs = compile(cast_linear_grad)({w, x});
+    int casts = 0;
+    for (auto& a : graph_arrays(outs)) {
+      if (a.has_primitive() && a.inputs().size() == 1 &&
+          a.inputs()[0].id() == w.id()) {
+        auto& p = a.primitive();
+        casts += (typeid(p) == typeid(AsType));
+      }
+    }
+    CHECK_EQ(casts, 1);
+    check_close(outs, cast_linear_grad({w, x}));
+  }
+
+  // A copy of the learning rate would run once for each element of each
+  // update. So the update kernels read the learning rate, not the step.
+  {
+    auto p1 = reshape(arange(8.0f), {2, 4}) / 8.0f;
+    auto p2 = array({0.1f, 0.2f, 0.3f});
+    auto step = array(3.0f);
+    eval(p1);
+    auto outs = compile(sgd_step)({p1, p2, step});
+    for (auto& o : outs) {
+      for (auto& in : o.inputs()) {
+        CHECK_NE(in.id(), step.id());
+      }
+    }
+    check_close(outs, sgd_step({p1, p2, step}));
+  }
+
+  // After the update reads a copy of broadcast(lr), nothing reads the original
+  // broadcast. It is removed, so the update kernel is the same as without
+  // recompute.
+  {
+    auto p = reshape(arange(8.0f), {2, 4}) / 8.0f;
+    auto step = array(3.0f);
+    eval(p);
+    array expected = p;
+    {
+      auto off = config::scoped_update({{"MLX_COMPILE_RECOMPUTE", 0}});
+      expected = compile(sgd_step_one_again)({p, step})[0];
+    }
+    auto out = compile(sgd_step_one)({p, step})[0];
+    auto reads_step = [&](const array& a) {
+      for (auto& in : a.inputs()) {
+        if (in.id() == step.id()) {
+          return true;
+        }
+      }
+      return false;
+    };
+    CHECK_EQ(out.inputs().size(), expected.inputs().size());
+    CHECK_EQ(reads_step(out), reads_step(expected));
+    check_close({out}, {expected});
+  }
+}

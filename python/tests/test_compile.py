@@ -1989,6 +1989,71 @@ class TestCompile(mlx_tests.MLXTestCase):
         for a, b in zip(out, expected):
             self.assertTrue(mx.allclose(a, b, atol=1e-5))
 
+    def test_compile_recompute(self):
+        # Values and gradients do not change when the backward recomputes
+        # forward values. tests/compile_tests.cpp checks what is recomputed.
+        def silu_mlp(w1, w2, x):
+            h = x @ w1
+            return ((h * mx.sigmoid(h)) @ w2).square().mean()
+
+        def masked(w1, w2, x):
+            h = x @ w1
+            return ((h * mx.stop_gradient(h > 0)) @ w2).sum()
+
+        def cast_weights(w1, w2, x):
+            h = x.astype(mx.float16) @ w1.astype(mx.float16)
+            return (h.astype(mx.float32) @ w2).sum()
+
+        def reshape_chain(w1, w2, x):
+            j = mx.sigmoid(x @ w1)
+            return mx.exp(j.reshape(4, 4, 4)).sum() + (w2 * w2).sum()
+
+        def rms_norm(w1, w2, x):
+            h = x @ w1
+            r = mx.rsqrt(mx.mean(h * h, axis=-1, keepdims=True) + 1e-5)
+            return ((h * r) @ w2).sum()
+
+        def second_order(w1, w2, x):
+            def inner(w1):
+                h = x @ w1
+                return (h * mx.sigmoid(h)).sum()
+
+            g = mx.grad(inner)(w1)
+            return (g * g).sum() + (w2 * w2).sum()
+
+        w1 = 0.1 * mx.random.normal((8, 16))
+        w2 = 0.1 * mx.random.normal((16, 8))
+        x = mx.random.normal((4, 8))
+        mx.eval(w1, w2, x)
+        funs = [silu_mlp, masked, cast_weights, reshape_chain, rms_norm, second_order]
+        for fun in funs:
+            with self.subTest(fun=fun.__name__):
+                grad_fn = mx.value_and_grad(fun, argnums=(0, 1))
+                value, grads = grad_fn(w1, w2, x)
+                with mx.config.scoped_update(MLX_COMPILE_RECOMPUTE=1):
+                    out_value, out_grads = mx.compile(lambda *args: grad_fn(*args))(
+                        w1, w2, x
+                    )
+                self.assertTrue(mx.allclose(out_value, value, atol=1e-5))
+                for a, b in zip(out_grads, grads):
+                    self.assertTrue(mx.allclose(a, b, atol=1e-5))
+
+        # Two updates that read one learning rate, computed from the step
+        def sgd_step(p1, p2, step):
+            def loss(p1, p2):
+                return mx.sin(p1).sum() + mx.cos(p2).sum()
+
+            g1, g2 = mx.grad(loss, argnums=(0, 1))(p1, p2)
+            lr = 0.1 * mx.exp(-step)
+            return p1 - lr * g1, p2 - lr * g2
+
+        step = mx.array(3.0)
+        expected = sgd_step(w1, x, step)
+        with mx.config.scoped_update(MLX_COMPILE_RECOMPUTE=1):
+            out = mx.compile(sgd_step)(w1, x, step)
+        for a, b in zip(out, expected):
+            self.assertTrue(mx.allclose(a, b, atol=1e-5))
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()
