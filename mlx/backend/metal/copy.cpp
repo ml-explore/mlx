@@ -65,7 +65,7 @@ void copy_gpu_inplace(
   bool dynamic = dynamic_i_offset || dynamic_o_offset;
   auto& d = metal::device(s.device);
   int work_per_thread = 1;
-  std::string kernel_name;
+  std::string kernel_name; // kernel_name.reserve(64);
   switch (ctype) {
     case CopyType::Scalar:
       kernel_name = large ? "s2" : "s";
@@ -187,6 +187,7 @@ void fill_gpu(const array& val, array& out, const Stream& s) {
   bool large = out.data_size() > UINT32_MAX;
   int work_per_thread = get_work_per_thread(out.dtype(), out.data_size());
   auto& d = metal::device(s.device);
+  // kernel_name.reserve(32);
   std::string kernel_name = large ? "s2" : (work_per_thread > 1 ? "sn" : "s");
   concatenate(kernel_name, "_copy", type_to_name(val), type_to_name(out));
   auto kernel = get_copy_kernel(d, kernel_name, val, out);

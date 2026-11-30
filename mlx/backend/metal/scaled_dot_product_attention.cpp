@@ -753,7 +753,9 @@ bool sdpa_vector(
       {&has_sinks, MTL::DataType::DataTypeBool, 25},
       {&window_size, MTL::DataType::DataTypeInt, 27},
   };
-  std::string hash_name = kname;
+  std::string hash_name;
+  hash_name.reserve(128);
+  hash_name += kname;
   hash_name += has_mask ? (bool_mask ? "_boolmask" : "_floatmask") : "_nomask";
   hash_name += query_transposed ? "_qt" : "_qnt";
   hash_name += do_causal ? "_c" : "_nc";
@@ -921,7 +923,9 @@ void sdpa_vector_2pass(
       {&blocks, MTL::DataType::DataTypeInt, 26},
       {&window_size, MTL::DataType::DataTypeInt, 27},
   };
-  std::string hash_name = kname;
+  std::string hash_name;
+  hash_name.reserve(128);
+  hash_name += kname;
   hash_name += has_mask ? (bool_mask ? "_boolmask" : "_floatmask") : "_nomask";
   hash_name += query_transposed ? "_qt" : "_qnt";
   hash_name += do_causal ? "_c" : "_nc";

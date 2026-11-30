@@ -25,7 +25,7 @@ std::string get_kernel_name(
     bool large,
     int ndim,
     int work_per_thread) {
-  std::string kname;
+  std::string kname; // kname.reserve(32);
   switch (bopt) {
     case BinaryOpType::ScalarScalar:
       kname = "ss";
