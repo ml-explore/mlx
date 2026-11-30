@@ -85,6 +85,7 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int C, int Ckpt>
   mlx::steel::NAXTile<float, 1, 1> QKt_tile;
   mlx::steel::NAXTile<float, 1, 1> out_tile;
   mlx::steel::NAXTile<float, 1, 1> Tinv_tile, P;
+  mlx::steel::NAXTile<float, 1, 1> E_tile, E2_tile;
 
   mlx::steel::NAXTile<float, 1, 1> KKtK_tile, KKt_tile;
 
@@ -151,12 +152,35 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int C, int Ckpt>
     KKtK_tile = KKt_tile;
 
     SCALE_TRIEQ_NAX1(KKtK_tile, beta_fm);
+
+    // Tinv = (I + A)^-1 with A = KKtK_tile, by masked Neumann series and
+    // residual correction (arXiv 2606.06034).
+    // T0 = I - A + A^2 - A^3, entries are zero where row - col > 3.
     SUB_NAX(Tinv_tile, I_tile, KKtK_tile);
     STEEL_PRAGMA_UNROLL
-    for (int step = 0; step < 15; step++) {
+    for (int step = 0; step < 2; step++) {
       MM16x16x16(TMP_tile, 0, KKtK_tile, false, 0, Tinv_tile, false, 0);
       SUB_NAX(Tinv_tile, I_tile, TMP_tile);
     }
+    STEEL_PRAGMA_UNROLL
+    for (short _i = 0; _i < decltype(Tinv_tile)::kElemsPerFrag; _i++) {
+      const short2 _c = mlx::steel::BaseNAXFrag::get_coord(_i); // {fn, fm}
+      const short _fn = _c.x;
+      const short _fm = _c.y;
+      if (_fm - _fn > 3) {
+        AT_NAX(Tinv_tile, _i) = 0.0f;
+      }
+    }
+
+    // Residual E = I - (I + A) T0
+    TMP_tile = Tinv_tile;
+    MMA16x16x16(TMP_tile, 0, KKtK_tile, false, 0, Tinv_tile, false, 0);
+    SUB_NAX(E_tile, I_tile, TMP_tile);
+    MM16x16x16(E2_tile, 0, E_tile, false, 0, E_tile, false, 0);
+    TMP_tile = Tinv_tile;
+    MMA16x16x16(TMP_tile, 0, Tinv_tile, false, 0, E_tile, false, 0);
+    Tinv_tile = TMP_tile;
+    MMA16x16x16(Tinv_tile, 0, TMP_tile, false, 0, E2_tile, false, 0);
 
     // Same as KKt_raw: cache the pre-decay inverse before it is overwritten
     // below by the gamma-scaled (TUinv) version.
