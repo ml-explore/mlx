@@ -618,6 +618,11 @@ TEST_CASE("test lu") {
   L = take_along_axis(out[1], expand_dims(out[0], -1), -2);
   expected = matmul(L, out[2]);
   CHECK(allclose(a, expected).item<bool>());
+
+  // data_size counts elements
+  auto [lu, pivots] = linalg::lu_factor(a, Device::cpu);
+  eval(lu);
+  CHECK_EQ(lu.data_size(), lu.size());
 }
 
 TEST_CASE("test solve") {
