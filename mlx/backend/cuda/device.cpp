@@ -202,8 +202,8 @@ std::pair<int, int> get_graph_limits(Device& d) {
       ops = 100;
       mb = 1000;
       break;
-    case 1210: // DGX Spark
-      ops = 20;
+    case 1210: // DGX/RTX Spark
+      ops = 100;
       mb = 25;
       break;
   }
