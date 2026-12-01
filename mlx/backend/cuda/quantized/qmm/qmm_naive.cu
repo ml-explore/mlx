@@ -44,7 +44,7 @@ void qmm_naive(
   bool has_k_residue = (k % cute::size<2>(cta_tiler)) != 0;
 
   std::string module_name = fmt::format(
-      "qmm_naive_batch_offset_t{}_{}_{}_m{}_b{}_g{}_{}",
+      "qmm_naive_t{}_{}_{}_m{}_b{}_g{}_{}",
       transpose ? "n" : "t",
       has_k_residue ? "residue" : "aligned",
       dtype_to_string(x.dtype()),

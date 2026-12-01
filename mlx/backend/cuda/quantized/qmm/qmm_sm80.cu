@@ -14,7 +14,7 @@
 
 namespace mlx::core {
 
-namespace {
+namespace cu {
 
 __device__ int first_row_of(const uint32_t* indices, int rows, uint32_t expert) {
   int lo = 0;
@@ -62,6 +62,10 @@ __global__ void gather_expert_tiles(
     __syncthreads();
   }
 }
+
+} // namespace cu
+
+namespace {
 
 inline auto make_cta_tiler(
     int m,
@@ -337,15 +341,16 @@ void gather_qmm_rhs_sm80(
     encoder.set_output_array(*starts);
     encoder.set_output_array(*prefix);
     encoder.add_kernel_node(
-        gather_expert_tiles,
+        &cu::gather_expert_tiles,
         1,
-        expert_tiles_block_dim,
+        cu::expert_tiles_block_dim,
         gpu_ptr<uint32_t>(rhs_indices),
         gpu_ptr<uint32_t>(*starts),
         gpu_ptr<uint32_t>(*prefix),
         m,
         group_count,
         int(cute::size<0>(cta_tiler)));
+
     encoder.set_input_array(*starts);
     encoder.set_input_array(*prefix);
     encoder.add_temporary(*starts);
@@ -400,24 +405,24 @@ void gather_qmm_rhs_sm80(
         n,
         k,
         group_count);
-    return;
+  } else {
+    encoder.add_kernel_node_ex(
+        kernel,
+        num_blocks,
+        block_dims,
+        {},
+        smem_bytes,
+        gpu_ptr<void>(x),
+        gpu_ptr<void>(w),
+        gpu_ptr<void>(scales),
+        biases ? gpu_ptr<void>(*biases) : nullptr,
+        gpu_ptr<void>(rhs_indices),
+        gpu_ptr<void>(out),
+        m,
+        n,
+        k,
+        group_count);
   }
-  encoder.add_kernel_node_ex(
-      kernel,
-      num_blocks,
-      block_dims,
-      {},
-      smem_bytes,
-      gpu_ptr<void>(x),
-      gpu_ptr<void>(w),
-      gpu_ptr<void>(scales),
-      biases ? gpu_ptr<void>(*biases) : nullptr,
-      gpu_ptr<void>(rhs_indices),
-      gpu_ptr<void>(out),
-      m,
-      n,
-      k,
-      group_count);
 }
 
 } // namespace mlx::core

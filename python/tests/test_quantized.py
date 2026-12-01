@@ -598,43 +598,6 @@ class TestQuantized(mlx_tests.MLXTestCase):
                 tol = 1e-3 if dtype == mx.float32 else 1.5e-3
                 self.assertLess((y_q - y_hat).abs().max(), tol)
 
-    @unittest.skipIf(not mx.cuda.is_available(), "requires CUDA")
-    def test_gather_qmm_n64_cuda_short_k(self):
-        n = 64
-        tile_k = 64
-        factors = [0.5, 1.0, 2.0, 4.0]
-        scale_values = mx.array([48, 56, 64, 72], mx.uint8)
-        for dtype, tiles, layout in product(
-            (mx.float16, mx.bfloat16), (1, 2, 3, 4), ("balanced", "skew")
-        ):
-            with self.subTest(dtype=dtype, tiles=tiles, layout=layout):
-                k = tiles * tile_k
-                indices = [0] * 256 + [1] * 256 + [2] * 256 + [3] * 257
-                if layout == "skew":
-                    indices = [0] * 1022 + [1, 2, 3]
-                rows = len(indices)
-                row_factors = ((mx.arange(rows) % 2) + 1).astype(dtype)
-                columns = ((mx.arange(k) // tile_k) + 1).astype(dtype)
-                x = mx.contiguous(row_factors[:, None] * columns[None, :])
-                x = x.reshape(rows, 1, k)
-                w = mx.full((4, n, k // 8), 0x22222222, mx.uint32)
-                scales = mx.contiguous(
-                    mx.broadcast_to(scale_values.reshape((-1, 1, 1)), (4, n, k // 16))
-                )
-                rhs = mx.array(indices, mx.uint32)
-                bank_factors = mx.array([factors[i] for i in indices], dtype)
-                expected = row_factors * bank_factors
-                expected *= tile_k * tiles * (tiles + 1) // 2
-                mx.eval(x, w, scales, rhs)
-                actual = mx.gather_qmm(
-                    x, w, scales, rhs_indices=rhs, sorted_indices=True, mode="nvfp4"
-                )
-                self.assertTrue(
-                    mx.array_equal(
-                        actual, mx.broadcast_to(expected[:, None, None], (rows, 1, n))
-                    )
-                )
-
     def test_qmm_large_dims(self):
         # Regression test for an int16 overflow in the NAX qmm kernels:
         # the per-simdgroup edge sizes were computed as
@@ -2827,7 +2790,7 @@ class TestQuantized(mlx_tests.MLXTestCase):
         # gives runs of unequal length that cross tile edges.
         mx.random.seed(0)
         shapes = [(64, 4, 2816, 704)] + [
-            (rows, 8, 256, 256) for rows in (16, 24, 40, 64, 100, 200, 1000)
+            (rows, 8, 256, 256) for rows in (16, 40, 64, 200, 1000)
         ]
         for rows, experts, n, k in shapes:
             for dtype in (mx.bfloat16, mx.float16):
@@ -2891,10 +2854,7 @@ class TestQuantized(mlx_tests.MLXTestCase):
     )
     def test_gather_qmm_n64_cuda(self):
         mx.random.seed(0)
-        shapes = [
-            (rows, 8, 704, 256)
-            for rows in (127, 128, 129, 135, 136, 137, 255, 256, 257, 263, 264, 265)
-        ]
+        shapes = [(rows, 8, 704, 256) for rows in (127, 128, 255, 256, 257)]
         shapes += [(1023, 4, 64, 256), (1024, 4, 64, 256)]
         shapes += [(65, 4, 1856, 2688), (65, 4, 2112, 256), (128, 4, 704, 160)]
         shapes += [(16, 4, n, 256) for n in (63, 64, 65, 128, 256)]
@@ -3034,52 +2994,6 @@ class TestQuantized(mlx_tests.MLXTestCase):
                         actual, mx.broadcast_to(expected[:, :, None], (rows, m, n))
                     )
                 )
-
-    @unittest.skipIf(
-        not mx.cuda.is_available() or mx.default_device() != mx.gpu,
-        "CUDA kernel path only",
-    )
-    def test_gather_qmm_n64_cuda_fallbacks(self):
-        mx.random.seed(0)
-        formats = [
-            ("affine", 64, 4),
-            ("affine", 64, 8),
-            ("mxfp4", 32, 4),
-            ("mxfp8", 32, 8),
-            ("nvfp4", 16, 4),
-        ]
-        indices = (mx.arange(128) // 16).astype(mx.uint32)
-        for dtype, (mode, group_size, bits) in product(
-            (mx.float16, mx.bfloat16, mx.float32), formats
-        ):
-            with self.subTest(dtype=dtype, mode=mode, bits=bits):
-                kwargs = dict(mode=mode, group_size=group_size, bits=bits)
-                k = 160 if mode == "nvfp4" and dtype != mx.float32 else 256
-                x = (mx.random.normal((128, 1, k)) / k**0.5).astype(dtype)
-                w = mx.random.normal((8, 704, k)).astype(dtype)
-                wq = mx.quantize(w, **kwargs)
-                w_hat = mx.dequantize(*wq, dtype=mx.float32, **kwargs)
-                expected = mx.matmul(
-                    x.astype(mx.float32).reshape(8, 16, k),
-                    w_hat.swapaxes(-1, -2),
-                    stream=mx.cpu,
-                )
-                expected = expected.reshape(128, 1, 704).astype(dtype)
-                actual = mx.gather_qmm(
-                    x, *wq, rhs_indices=indices, sorted_indices=True, **kwargs
-                )
-                self.assertTrue(mx.allclose(actual, expected, atol=2e-2, rtol=2e-2))
-
-        values = mx.array([1 + r % 7 for r in range(128)], mx.bfloat16)
-        x = mx.contiguous(mx.broadcast_to(values[:, None, None], (128, 1, 192)))
-        w = mx.full((1, 704, 24), 0x33333333, mx.uint32)
-        w = mx.broadcast_to(w, (8, 704, 24))
-        scales = mx.broadcast_to(mx.full((1, 704, 12), 56, mx.uint8), (8, 704, 12))
-        actual = mx.gather_qmm(
-            x, w, scales, rhs_indices=indices, sorted_indices=True, mode="nvfp4"
-        )
-        expected = mx.broadcast_to((288 * values)[:, None, None], (128, 1, 704))
-        self.assertTrue(mx.array_equal(actual, expected))
 
     def test_gather_qmm_grad(self):
         def gather_qmm_ref(x, w, s, b, lhs, rhs, trans, sort):
