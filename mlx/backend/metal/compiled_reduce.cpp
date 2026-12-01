@@ -278,8 +278,8 @@ void write_setup(
       os += fmt::format("  {0} tmp_{1} = {1}[0];\n", type_str, xname);
     } else {
       if (col) {
-        os += fmt::format(
-            "  int64_t rs_{0} = reduce_strides[{1}];\n", xname, j);
+        os +=
+            fmt::format("  int64_t rs_{0} = reduce_strides[{1}];\n", xname, j);
       }
       os += fmt::format(
           "  {0} += elem_to_loc(row, shape, strides + {1} * ndim, ndim)",
