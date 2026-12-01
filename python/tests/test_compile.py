@@ -1894,8 +1894,7 @@ class TestCompile(mlx_tests.MLXTestCase):
         self.assertTrue(mx.array_equal(mx.compile(fun)(x), mx.array([False, True])))
 
     def test_compile_fused_reduce(self):
-        def is_fused(fun, *args):
-            out = mx.compile(fun)(*args)
+        def is_fused(out):
             s = StringIO()
             mx.export_to_dot(s, out)
             return any(
@@ -1911,13 +1910,13 @@ class TestCompile(mlx_tests.MLXTestCase):
             mx.eval(args)
             expected = fun(*args)
             out = mx.compile(fun)(*args)
+            if fusion:
+                self.assertEqual(is_fused(out), fused)
             self.assertEqual(out.shape, expected.shape)
             self.assertEqual(out.dtype, expected.dtype)
             self.assertTrue(
                 mx.allclose(out, expected, atol=atol, rtol=rtol, equal_nan=True)
             )
-            if fusion:
-                self.assertEqual(is_fused(fun, *args), fused)
 
         x = mx.random.normal((33, 47, 65))
         y = mx.random.normal((33, 47, 65))
@@ -1972,6 +1971,16 @@ class TestCompile(mlx_tests.MLXTestCase):
         # Non-contiguous inputs which are still fused
         check(lambda a, b: mx.sum(a * b), x.T, y.T)
         check(lambda a, b: mx.sum(a * b, axis=-1), x[:, 3:40, 5:], y[:, 3:40, 5:])
+
+        # Full reduction over broadcast views and non-0D captured constants
+        check(
+            lambda a: mx.sum(a * 2.0),
+            mx.broadcast_to(mx.array([1.0, 2.0]), (100, 2)),
+        )
+        check(lambda a: mx.sum(a * 2.0), mx.broadcast_to(mx.array(1.0), (1000,)))
+        c = mx.array([2.0])
+        mx.eval(c)
+        check(lambda a: mx.sum(a + c), x.T)
 
         # Types
         for t in [mx.float16, mx.bfloat16, mx.int32, mx.uint8, mx.bool_]:
@@ -2056,15 +2065,20 @@ class TestCompile(mlx_tests.MLXTestCase):
             for o, e in zip(out, expected):
                 self.assertTrue(mx.allclose(o, e, atol=1e-4, rtol=1e-4))
 
+        if fusion:
+            with mx.config.scoped_update(MLX_DISABLE_REDUCE_FUSION=1):
+                out = mx.compile(lambda a, b: mx.sum(a * b, axis=-1))(x, y)
+                self.assertFalse(is_fused(out))
+            with mx.config.scoped_update(MLX_DISABLE_REDUCE_FUSION=0):
+                out = mx.compile(lambda a, b: mx.sum(a * b, axis=-1))(x, y)
+                self.assertTrue(is_fused(out))
+
     def test_compile_fused_reduce_shapeless(self):
         def fun(a, b):
             return mx.sum(mx.exp(a) * b, axis=-1)
 
         cfun = mx.compile(fun, shapeless=True)
-        shapes = [(4, 8), (16, 3), (2, 1000)]
-        if mx.default_device() == mx.gpu:
-            shapes.append((1, 1))
-        for shape in shapes:
+        for shape in [(4, 8), (16, 3), (2, 1000), (1, 1)]:
             a = mx.random.normal(shape)
             b = mx.random.normal(shape)
             out = cfun(a, b)

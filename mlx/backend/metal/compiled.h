@@ -2,7 +2,6 @@
 
 #pragma once
 
-#include <functional>
 #include <string>
 #include <unordered_set>
 
@@ -24,7 +23,6 @@ void compiled_reduce(
     const std::vector<array>& trace_inputs,
     const std::vector<array>& tape,
     const std::unordered_set<uintptr_t>& constant_ids,
-    const std::function<bool(size_t)>& is_constant,
     const std::vector<array>& inputs,
     array& out);
 

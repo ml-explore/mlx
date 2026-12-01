@@ -1,7 +1,6 @@
 // Copyright © 2023-2024 Apple Inc.
 
 #include <algorithm>
-#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <map>
@@ -74,14 +73,8 @@ bool is_reduce(const Primitive& p) {
 
 // A reduction that can end a fused graph. Only the Metal backend supports it.
 bool is_fusable_reduce(const array& a) {
-  if (std::getenv("MLX_DISABLE_REDUCE_FUSION")) {
-    return false;
-  }
-  if (!a.has_primitive() || !is_reduce(a.primitive())) {
-    return false;
-  }
-  return a.primitive().stream().device == Device::gpu &&
-      metal::is_available() && !issubdtype(a.dtype(), complexfloating) &&
+  return is_reduce(a.primitive()) &&
+      a.primitive().stream().device == Device::gpu &&
       !issubdtype(a.inputs()[0].dtype(), complexfloating);
 }
 
@@ -289,14 +282,9 @@ bool is_fusable_group(
     const std::unordered_map<uintptr_t, array>& output_map) {
   // All outputs have the same shape. Do not write out a broadcast.
   std::vector<array> outputs;
-  const array* reduce = nullptr;
+  const array* reduce =
+      groups.is_reduce_group(g) ? &groups.members[g][0] : nullptr;
   for (auto& a : groups.members[g]) {
-    if (is_reduce(a.primitive())) {
-      if (reduce != nullptr) {
-        return false;
-      }
-      reduce = &a;
-    }
     if (!is_read_outside(a, groups, parents_map, output_map)) {
       continue;
     }
@@ -309,19 +297,9 @@ bool is_fusable_group(
     }
     outputs.push_back(a);
   }
-
   // A reduction must be the only output of its group
-  if (reduce) {
-    if (outputs.size() != 1 || outputs[0].id() != reduce->id()) {
-      return false;
-    }
-    if (auto it = parents_map.find(reduce->id()); it != parents_map.end()) {
-      for (auto& [p, idx] : it->second) {
-        if (groups.find(p) == g) {
-          return false;
-        }
-      }
-    }
+  if (reduce && (outputs.size() != 1 || outputs[0].id() != reduce->id())) {
+    return false;
   }
 
   // Count the inputs and find the longest chain of arrays in the group
@@ -669,13 +647,15 @@ void compile_fuse(
   }
 
   // Start with one group for each fusable array
+  bool fuse_reduce =
+      metal::is_available() && !config::get("MLX_DISABLE_REDUCE_FUSION", 0);
   Groups groups;
   std::unordered_map<uintptr_t, int> position;
   for (int i = 0; i < tape.size(); ++i) {
     auto& a = tape[i];
     position.insert({a.id(), i});
     if (a.has_primitive() &&
-        (is_fusable(a.primitive()) || is_fusable_reduce(a)) &&
+        (is_fusable(a.primitive()) || (fuse_reduce && is_fusable_reduce(a))) &&
         input_ids.find(a.id()) == input_ids.end()) {
       groups.make_group(a);
     }

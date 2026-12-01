@@ -1,6 +1,7 @@
 // Copyright © 2026 Apple Inc.
 
 #include <algorithm>
+#include <functional>
 
 #include <fmt/format.h>
 #include <sstream>
@@ -36,30 +37,6 @@ constexpr int col_threads = 256;
 // Column kernel: minimum number of reduced rows per thread for one split.
 constexpr int64_t col_min_rows = 32;
 
-inline int64_t ceil_div(int64_t n, int64_t m) {
-  return (n + m - 1) / m;
-}
-
-std::string reduce_op_name(const array& reduce) {
-  auto type = static_cast<const Reduce&>(reduce.primitive()).state().first;
-  bool is_bool = reduce.dtype() == bool_;
-  switch (type) {
-    case Reduce::And:
-      return "and";
-    case Reduce::Or:
-      return "or";
-    case Reduce::Sum:
-      return "sum";
-    case Reduce::Prod:
-      return "prod";
-    case Reduce::Min:
-      return is_bool ? "and" : "min";
-    case Reduce::Max:
-      return is_bool ? "or" : "max";
-  }
-  return "";
-}
-
 // The space before the reduction as kept x reduced, with each dimension
 // collapsed.
 // - Row: the reduced axes make one row with stride 1 or 0 for each strided
@@ -87,33 +64,44 @@ ReduceLayout get_reduce_layout(
     const std::vector<int>& axes) {
   ReduceLayout layout;
 
-  // Broadcast the strides of the strided inputs to the full shape
-  std::vector<Strides> strides;
+  // Collect the non-scalar, non-constant inputs
+  std::vector<const array*> strided;
   for (size_t i = 0; i < inputs.size(); ++i) {
-    auto& x = inputs[i];
-    if (is_constant(i) || is_scalar(x)) {
-      continue;
+    if (!is_constant(i) && !is_scalar(inputs[i])) {
+      strided.push_back(&inputs[i]);
     }
-    Strides xstrides(shape.size(), 0);
-    int offset = shape.size() - x.ndim();
-    for (int j = 0; j < x.ndim(); ++j) {
-      if (x.shape(j) != 1) {
-        xstrides[offset + j] = x.strides()[j];
-      }
-    }
-    strides.push_back(std::move(xstrides));
   }
-  if (strides.empty()) {
+  if (strided.empty()) {
     return layout;
   }
 
   // A full reduction can read contiguous inputs in memory order
   if (axes.size() == shape.size()) {
-    auto [contiguous, negative_strides] =
-        compiled_check_contiguity(inputs, shape);
-    if (contiguous && !negative_strides) {
+    bool contiguous = false;
+    if (strided.size() == 1) {
+      auto& x = *strided[0];
+      bool neg = false;
+      for (int j = 0; j < x.ndim(); ++j) {
+        if (x.shape(j) > 1 && x.strides()[j] < 0) {
+          neg = true;
+          break;
+        }
+      }
+      contiguous = x.shape() == shape && x.flags().contiguous &&
+          x.data_size() == x.size() && !neg;
+    } else {
+      bool all_row = true;
+      bool all_col = true;
+      for (auto* x : strided) {
+        bool shape_eq = x->shape() == shape;
+        all_row &= shape_eq && x->flags().row_contiguous;
+        all_col &= shape_eq && x->flags().col_contiguous;
+      }
+      contiguous = all_row || all_col;
+    }
+    if (contiguous) {
       layout.type = ReduceLayout::Row;
-      layout.pattern = std::string(strides.size(), 'c');
+      layout.pattern = std::string(strided.size(), 'c');
       for (auto s : shape) {
         layout.reduce_size *= s;
       }
@@ -128,12 +116,15 @@ ReduceLayout get_reduce_layout(
   }
   Shape keep_shape;
   Shape red_shape;
-  std::vector<Strides> keep_strides(strides.size());
-  std::vector<Strides> red_strides(strides.size());
-  for (int d = 0; d < shape.size(); ++d) {
+  std::vector<Strides> keep_strides(strided.size());
+  std::vector<Strides> red_strides(strided.size());
+  for (int d = 0; d < int(shape.size()); ++d) {
     (reduced[d] ? red_shape : keep_shape).push_back(shape[d]);
-    for (int i = 0; i < strides.size(); ++i) {
-      (reduced[d] ? red_strides : keep_strides)[i].push_back(strides[i][d]);
+    for (size_t i = 0; i < strided.size(); ++i) {
+      auto& x = *strided[i];
+      int j = d - int(shape.size() - x.ndim());
+      int64_t s = (j >= 0 && x.shape(j) != 1) ? x.strides()[j] : 0;
+      (reduced[d] ? red_strides : keep_strides)[i].push_back(s);
     }
   }
   std::tie(red_shape, red_strides) =
@@ -143,13 +134,13 @@ ReduceLayout get_reduce_layout(
   if (red_shape.size() > 1) {
     return layout;
   }
-  layout.reduce_size = red_shape.empty() ? 1 : red_shape[0];
+  layout.reduce_size = red_shape[0];
 
-  // The pattern of stride 1 ('c') or 0 ('b') of a dimension
-  auto get_pattern = [&](const std::vector<Strides>& st, int dim) {
+  // The pattern of stride 1 ('c') or 0 ('b') of the last dimension
+  auto get_pattern = [](const std::vector<Strides>& st) {
     std::string pattern;
     for (auto& s : st) {
-      auto stride = dim < 0 ? 0 : s[dim];
+      auto stride = s.back();
       if (stride != 0 && stride != 1) {
         return std::string();
       }
@@ -158,19 +149,18 @@ ReduceLayout get_reduce_layout(
     return pattern;
   };
 
-  int keep_ndim = keep_shape.size();
-  layout.pattern = get_pattern(red_strides, int(red_shape.size()) - 1);
+  layout.pattern = get_pattern(red_strides);
   if (!layout.pattern.empty()) {
     layout.type = ReduceLayout::Row;
-  } else if (keep_ndim > 0) {
-    layout.pattern = get_pattern(keep_strides, keep_ndim - 1);
+  } else if (!keep_shape.empty()) {
+    layout.pattern = get_pattern(keep_strides);
     if (layout.pattern.empty()) {
       return layout;
     }
     layout.type = ReduceLayout::Col;
     layout.cols = keep_shape.back();
     keep_shape.pop_back();
-    for (int i = 0; i < keep_strides.size(); ++i) {
+    for (size_t i = 0; i < keep_strides.size(); ++i) {
       keep_strides[i].pop_back();
       layout.reduce_strides.push_back(red_strides[i][0]);
     }
@@ -204,18 +194,22 @@ struct ReduceSource {
 };
 
 // Sums and products of 16 bit floats accumulate in float32.
-Dtype accumulate_type(const array& reduce) {
-  auto op = reduce_op_name(reduce);
-  bool half = reduce.dtype() == float16 || reduce.dtype() == bfloat16;
-  return (half && (op == "sum" || op == "prod")) ? float32 : reduce.dtype();
+Dtype accumulate_type(Reduce::ReduceType type, Dtype dtype) {
+  bool half = dtype == float16 || dtype == bfloat16;
+  if (half && (type == Reduce::Sum || type == Reduce::Prod)) {
+    return float32;
+  }
+  return dtype;
 }
 
 ReduceSource reduce_source(const std::vector<array>& tape, Dtype out_type) {
   ReduceSource src;
   auto& reduce = tape.back();
+  auto reduce_type =
+      static_cast<const Reduce&>(reduce.primitive()).state().first;
   src.out_t = get_type_string(out_type);
-  src.acc_t = get_type_string(accumulate_type(reduce));
-  auto op = reduce_op_name(reduce);
+  src.acc_t = get_type_string(accumulate_type(reduce_type, reduce.dtype()));
+  auto op = reduce_op_name(reduce_type, reduce.dtype());
   op[0] = std::toupper(op[0]);
   src.op = op + "<" + src.acc_t + ">";
   return src;
@@ -258,20 +252,15 @@ int write_arguments(
   return cnt + 6;
 }
 
-// Move the strided inputs to the start of their block. `start` is the offset
-// of the block for inputs with pattern 'c' and `offset(j)` for all strided
-// inputs. Load the constants and scalars.
+// Move the strided inputs to the start of their block and load constants and
+// scalars.
 void write_setup(
     std::string& os,
     ReduceSource& src,
     const std::vector<array>& inputs,
     const std::function<bool(size_t)>& is_constant,
     const std::string& pattern,
-    const std::string& start,
-    const std::function<std::string(int)>& offset) {
-  std::string loc_init;
-  std::string loc_update;
-  std::string loads;
+    bool col) {
   int j = 0;
   for (size_t i = 0; i < inputs.size(); ++i) {
     auto& x = inputs[i];
@@ -280,60 +269,52 @@ void write_setup(
     if (is_constant(i)) {
       std::ostringstream ss;
       print_constant(ss, x);
-      loads += fmt::format(
+      os += fmt::format(
           "  auto tmp_{0} = static_cast<{1}>({2});\n",
           xname,
           type_str,
           ss.str());
     } else if (is_scalar(x)) {
-      loads += fmt::format("  {0} tmp_{1} = {1}[0];\n", type_str, xname);
+      os += fmt::format("  {0} tmp_{1} = {1}[0];\n", type_str, xname);
     } else {
-      loc_init += fmt::format("  int64_t loc_{0} = {1};\n", xname, offset(j));
-      loc_update += fmt::format(
-          "    loc_{0} += l * strides[{1} * ndim + d];\n", xname, j);
+      if (col) {
+        os += fmt::format(
+            "  int64_t rs_{0} = reduce_strides[{1}];\n", xname, j);
+      }
+      os += fmt::format(
+          "  {0} += elem_to_loc(row, shape, strides + {1} * ndim, ndim)",
+          xname,
+          j);
+      if (col) {
+        os += fmt::format(" + k0 * rs_{0}", xname);
+      }
       if (pattern[j] == 'c') {
-        loads += fmt::format("  {0} += loc_{0} + {1};\n", xname, start);
+        os += col ? " + m0;\n" : " + k0;\n";
         src.elem_inputs.push_back(x);
       } else {
-        loads += fmt::format("  {0} += loc_{0};\n", xname);
+        os += ";\n";
         src.fixed_inputs.push_back(x);
       }
       j++;
     }
   }
-  os += loc_init;
-  os += "  int64_t r = row;\n";
-  os += "  for (int d = ndim - 1; d >= 0; --d) {\n";
-  os += "    int64_t l = r % shape[d];\n";
-  os += loc_update;
-  os += "    r /= shape[d];\n  }\n";
-  os += loads;
 }
 
-// The body for one element. `elem` and `fixed` give the index into inputs
-// with pattern 'c' and 'b'.
+// The body for one element. `elem` gives the index into inputs with pattern
+// 'c'.
 std::string reduce_body(
     ReduceSource& src,
     const std::vector<array>& tape,
     const std::string& total,
-    const std::function<std::string(const std::string&)>& elem,
-    const std::function<std::string(const std::string&)>& fixed) {
+    const std::function<std::string(const std::string&)>& elem) {
   std::string body;
-  auto load = [&](const array& x, const std::string& idx) {
+  for (auto& x : src.elem_inputs) {
+    auto& name = src.namer.get_name(x);
     body += fmt::format(
         "  {0} tmp_{1} = {1}[{2}];\n",
         get_type_string(x.dtype()),
-        src.namer.get_name(x),
-        idx);
-  };
-  for (auto& x : src.elem_inputs) {
-    load(x, elem(src.namer.get_name(x)));
-  }
-  for (auto& x : src.fixed_inputs) {
-    auto idx = fixed(src.namer.get_name(x));
-    if (!idx.empty()) {
-      load(x, idx);
-    }
+        name,
+        elem(name));
   }
   build_tape(body, std::vector<array>(tape.begin(), tape.end() - 1), src.namer);
   body += fmt::format(
@@ -382,8 +363,7 @@ std::string build_row_kernel(
   }
   os += fmt::format(
       "  constexpr int N_READS = {0};\n  {1} op;\n", n_reads, src.op);
-  write_setup(
-      os, src, inputs, is_constant, pattern, "k0", [](int) { return "0"; });
+  write_setup(os, src, inputs, is_constant, pattern, /* col = */ false);
   for (auto& x : src.fixed_inputs) {
     os += fmt::format(
         "  {0} tmp_{1} = {1}[0];\n",
@@ -392,12 +372,7 @@ std::string build_row_kernel(
   }
 
   // Each thread reduces N_READS consecutive elements at a time
-  auto body = reduce_body(
-      src,
-      tape,
-      "total",
-      [](auto&) { return "k + i"; },
-      [](auto&) { return ""; });
+  auto body = reduce_body(src, tape, "total", [](auto&) { return "k + i"; });
   os += fmt::format("  {0} total = {1}::init;\n", src.acc_t, src.op);
   if (small) {
     os += "  for (int k = 0; k < n; k += N_READS) {\n";
@@ -474,26 +449,12 @@ std::string build_col_kernel(
       col_threads,
       src.op,
       src.acc_t);
-  write_setup(os, src, inputs, is_constant, pattern, "m0", [](int j) {
-    return fmt::format("k0 * reduce_strides[{0}]", j);
-  });
-  int j = 0;
-  for (size_t i = 0; i < inputs.size(); ++i) {
-    if (!is_constant(i) && !is_scalar(inputs[i])) {
-      os += fmt::format(
-          "  int64_t rs_{0} = reduce_strides[{1}];\n",
-          src.namer.get_name(inputs[i]),
-          j++);
-    }
-  }
+  write_setup(os, src, inputs, is_constant, pattern, /* col = */ true);
 
   // Loop over the rows of the block
-  auto body = reduce_body(
-      src,
-      tape,
-      "totals[i]",
-      [](auto& name) { return fmt::format("k * rs_{0} + i", name); },
-      [](auto&) { return ""; });
+  auto body = reduce_body(src, tape, "totals[i]", [](auto& name) {
+    return fmt::format("k * rs_{0} + i", name);
+  });
   std::string fixed_loads;
   for (auto& x : src.fixed_inputs) {
     auto& name = src.namer.get_name(x);
@@ -597,18 +558,20 @@ void compiled_reduce(
     const std::vector<array>& trace_inputs,
     const std::vector<array>& tape,
     const std::unordered_set<uintptr_t>& constant_ids,
-    const std::function<bool(size_t)>& is_constant,
     const std::vector<array>& inputs,
     array& out) {
+  auto is_constant = [&](size_t i) {
+    return constant_ids.find(trace_inputs[i].id()) != constant_ids.end();
+  };
   Shape shape;
   for (auto& in : inputs) {
     shape = broadcast_shapes(shape, in.shape());
   }
-  auto axes =
-      static_cast<const Reduce&>(tape.back().primitive()).state().second;
+  auto [reduce_type, axes] =
+      static_cast<const Reduce&>(tape.back().primitive()).state();
   bool empty_in =
       std::any_of(shape.begin(), shape.end(), [](auto d) { return d == 0; });
-  if (empty_in && out.size() > 0) {
+  if (empty_in) {
     return compiled_reduce_fallback(
         s, trace_inputs, tape, constant_ids, inputs, shape, out);
   }
@@ -623,7 +586,7 @@ void compiled_reduce(
   // per thread and step
   int max_itemsize = 1;
   int n_buffers = row ? 6 : 8;
-  for (int i = 0, j = 0; i < inputs.size(); ++i) {
+  for (size_t i = 0, j = 0; i < inputs.size(); ++i) {
     if (is_constant(i)) {
       continue;
     }
@@ -637,21 +600,10 @@ void compiled_reduce(
 
   // Narrow columns use fewer threads along the columns and more along the
   // reduction
-  int64_t col_lanes = next_power_of_2(ceil_div(layout.cols, n_reads));
-  col_lanes = std::clamp<int64_t>(col_lanes, 1, 32);
+  int64_t col_lanes =
+      next_power_of_2(std::min<size_t>(ceildiv(layout.cols, n_reads), 32));
   int64_t col_bm = col_threads / col_lanes;
-  int64_t col_groups = ceil_div(layout.cols, col_lanes * n_reads);
-
-  // Metal has 31 buffer slots and grid dimensions below 2^32 threads
-  if (n_buffers > 31 || (!row && layout.outer * col_bm > int64_t(UINT32_MAX))) {
-    return compiled_reduce_fallback(
-        s, trace_inputs, tape, constant_ids, inputs, shape, out);
-  }
-
-  out.set_data(allocator::malloc(std::max(out.nbytes(), size_t(4))));
-  if (out.size() == 0) {
-    return;
-  }
+  int64_t col_groups = ceildiv(layout.cols, col_lanes * n_reads);
 
   int64_t outer = layout.outer;
   int64_t size = layout.reduce_size;
@@ -664,14 +616,25 @@ void compiled_reduce(
   int64_t n_splits = 1;
   if (!small && groups < target_groups) {
     n_splits =
-        std::min(ceil_div(size, min_block), ceil_div(target_groups, groups));
+        std::min(ceildiv(size, min_block), ceildiv(target_groups, groups));
   }
-  n_splits = std::max(n_splits, ceil_div(size, int64_t(1) << 30));
-  int64_t block_size = ceil_div(size, std::max(n_splits, int64_t(1)));
-  n_splits = block_size > 0 ? ceil_div(size, block_size) : 1;
+  n_splits = std::max<int64_t>(n_splits, ceildiv(size, int64_t(1) << 30));
+  int64_t block_size = ceildiv(size, n_splits);
+  n_splits = ceildiv(size, block_size);
+
+  // Metal has 31 buffer slots and grid dimensions below 2^32 threads; partial
+  // shapes use signed 32-bit dims
+  if (n_buffers > 31 || (!row && layout.outer * col_bm > int64_t(UINT32_MAX)) ||
+      (n_splits > 1 && out.size() > size_t(INT32_MAX))) {
+    return compiled_reduce_fallback(
+        s, trace_inputs, tape, constant_ids, inputs, shape, out);
+  }
+
+  out.set_data(allocator::malloc(std::max(out.nbytes(), size_t(4))));
 
   // Partial results keep the accumulation type
-  Dtype out_type = n_splits > 1 ? accumulate_type(tape.back()) : out.dtype();
+  Dtype out_type =
+      n_splits > 1 ? accumulate_type(reduce_type, out.dtype()) : out.dtype();
 
   auto& d = metal::device(s.device);
   auto kernel_name = fmt::format(
@@ -745,11 +708,9 @@ void compiled_reduce(
         MTL::Size(outer, 1, 1), MTL::Size(std::min(outer, max_threads), 1, 1));
   } else if (row) {
     int64_t max_threads = kernel->maxTotalThreadsPerThreadgroup() / 32 * 32;
-    int64_t threads = ceil_div(block_size, n_reads);
-    threads = std::clamp(
-        ceil_div(threads, 32) * 32,
-        int64_t(32),
-        std::min(max_threads, row_max_threads));
+    int64_t threads = ceildiv(block_size, n_reads);
+    threads = std::clamp<int64_t>(
+        ceildiv(threads, 32) * 32, 32, std::min(max_threads, row_max_threads));
     compute_encoder.dispatch_threadgroups(
         MTL::Size(n_splits, outer, 1), MTL::Size(threads, 1, 1));
   } else {
@@ -775,7 +736,7 @@ void compiled_reduce(
   }
   array flat({int(out.size())}, out_type, nullptr, {});
   flat.copy_shared_buffer(result, {1}, result.flags(), result.size());
-  auto op_name = reduce_op_name(tape.back());
+  auto op_name = reduce_op_name(reduce_type, out.dtype());
   if (row && outer == 1) {
     all_reduce_dispatch(partial, flat, op_name, compute_encoder, d, s);
   } else {

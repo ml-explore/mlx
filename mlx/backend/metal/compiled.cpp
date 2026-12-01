@@ -280,7 +280,6 @@ void Compiled::eval_gpu(
         inputs_,
         tape_,
         constant_ids_,
-        is_constant_,
         inputs,
         outputs[0]);
   }

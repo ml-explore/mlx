@@ -4,11 +4,30 @@
 
 #include "mlx/backend/common/reduce.h"
 #include "mlx/backend/metal/device.h"
+#include "mlx/primitives.h"
 #include "mlx/stream.h"
 
 namespace mlx::core {
 
 using metal::CommandEncoder;
+
+inline std::string reduce_op_name(Reduce::ReduceType type, Dtype dtype) {
+  switch (type) {
+    case Reduce::And:
+      return "and";
+    case Reduce::Or:
+      return "or";
+    case Reduce::Sum:
+      return "sum";
+    case Reduce::Prod:
+      return "prod";
+    case Reduce::Min:
+      return dtype == bool_ ? "and" : "min";
+    case Reduce::Max:
+      return dtype == bool_ ? "or" : "max";
+  }
+  return "";
+}
 
 void all_reduce_dispatch(
     const array& in,
