@@ -2995,6 +2995,50 @@ class TestQuantized(mlx_tests.MLXTestCase):
         not mx.cuda.is_available() or mx.default_device() != mx.gpu,
         "CUDA kernel path only",
     )
+    def test_gather_qmm_cuda_large_batch_fallback(self):
+        k = 64
+        max_grid_z = 65535
+        lhs_count = 19
+        cases = [
+            (max_grid_z, 1, 64),
+            (max_grid_z + 1, 1, 64),
+            (2 * max_grid_z + 1, 2, 65),
+        ]
+        for dtype, (rows, m, n) in product((mx.float16, mx.bfloat16), cases):
+            with self.subTest(dtype=dtype, rows=rows, m=m, n=n):
+                factors = (mx.arange(lhs_count * m).reshape(lhs_count, m) % 7) + 1
+                factors = factors.astype(dtype)
+                x = mx.contiguous(
+                    mx.broadcast_to(factors[:, :, None], (lhs_count, m, k))
+                )
+                packed = mx.array([0x22222222, 0x44444444], mx.uint32)
+                w = mx.contiguous(
+                    mx.broadcast_to(packed[:, None, None], (2, n, k // 8))
+                )
+                scales = mx.full((2, n, k // 16), 56, mx.uint8)
+                row = mx.arange(rows)
+                lhs = ((row * 5 + 3) % lhs_count).astype(mx.uint32)
+                rhs = ((row // 4) % 2).astype(mx.uint32)
+                actual = mx.gather_qmm(
+                    x,
+                    w,
+                    scales,
+                    lhs_indices=lhs,
+                    rhs_indices=rhs,
+                    sorted_indices=False,
+                    mode="nvfp4",
+                )
+                expected = factors[lhs] * (rhs[:, None] + 1).astype(dtype) * k
+                self.assertTrue(
+                    mx.array_equal(
+                        actual, mx.broadcast_to(expected[:, :, None], (rows, m, n))
+                    )
+                )
+
+    @unittest.skipIf(
+        not mx.cuda.is_available() or mx.default_device() != mx.gpu,
+        "CUDA kernel path only",
+    )
     def test_gather_qmm_n64_cuda_fallbacks(self):
         mx.random.seed(0)
         formats = [
