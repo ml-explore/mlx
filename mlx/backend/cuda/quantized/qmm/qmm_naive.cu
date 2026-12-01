@@ -70,52 +70,58 @@ void qmm_naive(
         false, jit_source_qmm_naive, std::vector{kernel_name});
   });
 
-  encoder.set_input_array(x);
-  encoder.set_input_array(w);
-  encoder.set_input_array(scales);
-  if (biases) {
-    encoder.set_input_array(*biases);
-  }
-  if (global_scale) {
-    encoder.set_input_array(*global_scale);
-  }
-  if (lhs_indices) {
-    encoder.set_input_array(*lhs_indices);
-  }
-  if (rhs_indices) {
-    encoder.set_input_array(*rhs_indices);
-  }
-  encoder.set_output_array(out);
-
   dim3 num_blocks{
       uint32_t(cute::ceil_div(m, cute::size<0>(cta_tiler))),
-      uint32_t(cute::ceil_div(n, cute::size<1>(cta_tiler))),
-      uint32_t(l)};
+      uint32_t(cute::ceil_div(n, cute::size<1>(cta_tiler)))};
   dim3 block_dims{uint32_t(cute::size(cu::make_tiled_mma(cta_tiler)))};
 
   auto [sA_layout, sB_layout] = cu::make_smem_layouts(cta_tiler);
   size_t smem_bytes =
       x.itemsize() * (cute::cosize(sA_layout) + cute::cosize(sB_layout));
 
-  encoder.add_kernel_node_ex(
-      mod.get_kernel(kernel_name),
-      num_blocks,
-      block_dims,
-      {},
-      smem_bytes,
-      gpu_ptr<void>(x),
-      gpu_ptr<void>(w),
-      gpu_ptr<void>(scales),
-      biases ? gpu_ptr<void>(*biases) : nullptr,
-      global_scale ? gpu_ptr<void>(*global_scale) : nullptr,
-      lhs_indices ? gpu_ptr<void>(*lhs_indices) : nullptr,
-      rhs_indices ? gpu_ptr<void>(*rhs_indices) : nullptr,
-      gpu_ptr<void>(out),
-      m,
-      n,
-      k,
-      l,
-      broadcast_b);
+  constexpr int max_grid_z = 65535;
+  auto kernel = mod.get_kernel(kernel_name);
+  for (int batch_offset = 0; batch_offset < l;) {
+    int batch_size = std::min(l - batch_offset, max_grid_z);
+    num_blocks.z = batch_size;
+    encoder.set_input_array(x);
+    encoder.set_input_array(w);
+    encoder.set_input_array(scales);
+    if (biases) {
+      encoder.set_input_array(*biases);
+    }
+    if (global_scale) {
+      encoder.set_input_array(*global_scale);
+    }
+    if (lhs_indices) {
+      encoder.set_input_array(*lhs_indices);
+    }
+    if (rhs_indices) {
+      encoder.set_input_array(*rhs_indices);
+    }
+    encoder.set_output_array(out);
+    encoder.add_kernel_node_ex(
+        kernel,
+        num_blocks,
+        block_dims,
+        {},
+        smem_bytes,
+        gpu_ptr<void>(x),
+        gpu_ptr<void>(w),
+        gpu_ptr<void>(scales),
+        biases ? gpu_ptr<void>(*biases) : nullptr,
+        global_scale ? gpu_ptr<void>(*global_scale) : nullptr,
+        lhs_indices ? gpu_ptr<void>(*lhs_indices) : nullptr,
+        rhs_indices ? gpu_ptr<void>(*rhs_indices) : nullptr,
+        gpu_ptr<void>(out),
+        m,
+        n,
+        k,
+        l,
+        batch_offset,
+        broadcast_b);
+    batch_offset += batch_size;
+  }
 }
 
 } // namespace mlx::core
