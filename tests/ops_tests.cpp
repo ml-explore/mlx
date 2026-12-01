@@ -2395,6 +2395,20 @@ TEST_CASE("test gather") {
   CHECK_EQ(out.item<int>(), 2);
 }
 
+TEST_CASE("test gather partial rows") {
+  auto x = reshape(arange(12), {3, 4});
+  auto out = gather(x, array({0, -2}), 0, {2, 2});
+  CHECK_EQ(out.shape(), Shape{2, 2, 2});
+  CHECK(array_equal(out, array({0, 1, 4, 5, 4, 5, 8, 9}, {2, 2, 2}))
+            .item<bool>());
+
+  x = reshape(arange(24), {3, 2, 4});
+  out = gather(x, array({1}), 0, {2, 1, 4});
+  CHECK_EQ(out.shape(), Shape{1, 2, 1, 4});
+  CHECK(array_equal(out, array({8, 9, 10, 11, 16, 17, 18, 19}, {1, 2, 1, 4}))
+            .item<bool>());
+}
+
 TEST_CASE("test take") {
   // Empty takes
   auto empty = astype(array({}), int32);

@@ -95,7 +95,8 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
   std::string idx_type_name = nidx ? type_to_name(inputs[1]) : "";
 
   if (src.flags().row_contiguous && nidx == 1 && axes_[0] == 0 &&
-      inputs[1].flags().row_contiguous && slice_size == src.strides()[0]) {
+      slice_sizes_[0] == 1 && inputs[1].flags().row_contiguous &&
+      slice_size == src.strides()[0]) {
     int work_per_thread = (slice_size > 8 && src.dtype().size() < 4) ? 2 : 1;
     auto& indices = inputs[1];
     std::string kernel_name = fmt::format(
