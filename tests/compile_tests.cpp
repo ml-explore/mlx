@@ -323,6 +323,8 @@ TEST_CASE("test compile unary fused") {
   }
 
   {
+    // Reductions fuse on the GPU, so use the CPU to keep the Reduce
+    StreamContext ctx(Device::cpu);
     auto cfun = compile(unary_fused_2);
     auto x = array({1.0, 2.0});
     auto out = cfun({x});
@@ -333,6 +335,7 @@ TEST_CASE("test compile unary fused") {
     // it if we change compile conditions
     CHECK_EQ(typeid(p), typeid(Reduce));
     auto cout = out[0].inputs()[0];
+    REQUIRE(cout.has_primitive());
     auto& cp = cout.primitive();
     CHECK_EQ(typeid(cp), typeid(Compiled));
     CHECK_EQ(cout.inputs()[0].id(), x.id());
@@ -347,6 +350,7 @@ TEST_CASE("test compile unary fused") {
     CHECK_EQ(typeid(p), typeid(Compiled));
     auto sout = out[0].inputs()[0];
     CHECK_EQ(out[0].inputs().size(), 1);
+    REQUIRE(sout.has_primitive());
     auto& sp = sout.primitive();
     CHECK_EQ(typeid(sp), typeid(Reduce));
     CHECK_EQ(sout.inputs()[0].id(), x.id());
@@ -423,6 +427,8 @@ TEST_CASE("test compile binary fused") {
   }
 
   {
+    // Reductions fuse on the GPU, so use the CPU to keep the Reduce
+    StreamContext ctx(Device::cpu);
     auto cfun = compile(binary_fused_3);
     auto x = array({1.0, 2.0});
     auto y = array({1.0, 2.0});
@@ -432,6 +438,7 @@ TEST_CASE("test compile binary fused") {
     CHECK_EQ(typeid(p), typeid(Reduce));
 
     auto cout = out.inputs()[0];
+    REQUIRE(cout.has_primitive());
     auto& cp = cout.primitive();
     CHECK_EQ(typeid(cp), typeid(Compiled));
     CHECK_EQ(cout.inputs()[0].id(), x.id());
@@ -1077,6 +1084,8 @@ TEST_CASE("test compile horizontal fusion checks") {
     CHECK_NE(&outs[0].primitive(), &outs[1].primitive());
     check_close(outs, norm_with_rstd({x}));
 
+    // Reductions fuse on the GPU, so use the CPU to keep the Reduce
+    StreamContext ctx(Device::cpu);
     auto out = compile(norm_without_rstd)({x})[0];
     auto& p = out.primitive();
     CHECK_EQ(typeid(p), typeid(Compiled));
@@ -1121,5 +1130,37 @@ TEST_CASE("test compile horizontal fusion checks") {
     CHECK_GT(kernels.size(), 1);
     CHECK_LT(kernels.size(), 30);
     check_close(outs, many_siblings({x}));
+  }
+}
+
+auto reduce_and_siblings(const std::vector<array>& inputs) {
+  auto s = sigmoid(inputs[0]);
+  return std::vector<array>{
+      sum(inputs[0] * s, -1), inputs[1] * s, inputs[2] * s};
+}
+
+auto path_through_reduce(const std::vector<array>& inputs) {
+  auto x = inputs[0];
+  return std::vector<array>{x + exp(sum(tanh(x) * x, -1, true))};
+}
+
+TEST_CASE("test compile reduce with horizontal fusion") {
+  // Siblings merge with each other, not with the reduction
+  {
+    auto x = reshape(arange(12.0f), {3, 4}) / 12.0f;
+    auto y = reshape(arange(12.0f), {3, 4}) / 6.0f;
+    auto z = reshape(arange(12.0f), {3, 4}) / 4.0f;
+    auto outs = compile(reduce_and_siblings)({x, y, z});
+    CHECK_EQ(&outs[1].primitive(), &outs[2].primitive());
+    CHECK_NE(&outs[0].primitive(), &outs[1].primitive());
+    check_close(outs, reduce_and_siblings({x, y, z}));
+  }
+
+  // A path through a fused reduction prevents a cycle
+  {
+    auto x = reshape(arange(8.0f), {2, 4}) / 8.0f;
+    auto scoped = config::scoped_update({{"MLX_MAX_FUSE_DISTANCE", 100}});
+    auto out = compile(path_through_reduce)({x});
+    check_close(out, path_through_reduce({x}));
   }
 }

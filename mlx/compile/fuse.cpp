@@ -1,15 +1,18 @@
 // Copyright © 2023-2024 Apple Inc.
 
 #include <algorithm>
+#include <cstdlib>
 #include <functional>
 #include <limits>
 #include <map>
 #include <unordered_map>
 #include <unordered_set>
 
+#include "mlx/backend/metal/metal.h"
 #include "mlx/compile_impl.h"
 #include "mlx/config.h"
 #include "mlx/primitives.h"
+#include "mlx/utils.h"
 
 namespace mlx::core::detail {
 
@@ -64,6 +67,23 @@ bool is_broadcast(const Primitive& p) {
 }
 
 namespace {
+
+bool is_reduce(const Primitive& p) {
+  return typeid(p) == typeid(Reduce);
+}
+
+// A reduction that can end a fused graph. Only the Metal backend supports it.
+bool is_fusable_reduce(const array& a) {
+  if (std::getenv("MLX_DISABLE_REDUCE_FUSION")) {
+    return false;
+  }
+  if (!a.has_primitive() || !is_reduce(a.primitive())) {
+    return false;
+  }
+  return a.primitive().stream().device == Device::gpu &&
+      metal::is_available() && !issubdtype(a.dtype(), complexfloating) &&
+      !issubdtype(a.inputs()[0].dtype(), complexfloating);
+}
 
 // Any parent in the divider will continue to refer to `x` but any parent not
 // in the divider will refer to a copy of the operation.
@@ -126,6 +146,10 @@ struct Groups {
       add(members[dst][i], src);
     }
     members[dst].erase(members[dst].begin() + n, members[dst].end());
+  }
+
+  bool is_reduce_group(int g) const {
+    return !members[g].empty() && is_reduce(members[g][0].primitive());
   }
 };
 
@@ -265,7 +289,14 @@ bool is_fusable_group(
     const std::unordered_map<uintptr_t, array>& output_map) {
   // All outputs have the same shape. Do not write out a broadcast.
   std::vector<array> outputs;
+  const array* reduce = nullptr;
   for (auto& a : groups.members[g]) {
+    if (is_reduce(a.primitive())) {
+      if (reduce != nullptr) {
+        return false;
+      }
+      reduce = &a;
+    }
     if (!is_read_outside(a, groups, parents_map, output_map)) {
       continue;
     }
@@ -279,13 +310,30 @@ bool is_fusable_group(
     outputs.push_back(a);
   }
 
+  // A reduction must be the only output of its group
+  if (reduce) {
+    if (outputs.size() != 1 || outputs[0].id() != reduce->id()) {
+      return false;
+    }
+    if (auto it = parents_map.find(reduce->id()); it != parents_map.end()) {
+      for (auto& [p, idx] : it->second) {
+        if (groups.find(p) == g) {
+          return false;
+        }
+      }
+    }
+  }
+
   // Count the inputs and find the longest chain of arrays in the group
   std::unordered_set<uintptr_t> inputs;
+  Shape in_shape;
   std::unordered_map<uintptr_t, int> depths;
   std::function<int(const array&)> recurse;
   recurse = [&](const array& a) -> int {
     if (groups.find(a) != g) {
-      inputs.insert(a.id());
+      if (inputs.insert(a.id()).second && reduce) {
+        in_shape = broadcast_shapes(in_shape, a.shape());
+      }
       return 0;
     }
     if (auto it = depths.find(a.id()); it != depths.end()) {
@@ -301,6 +349,10 @@ bool is_fusable_group(
   int depth = 0;
   for (auto& a : groups.members[g]) {
     depth = std::max(depth, recurse(a));
+  }
+  // The backend infers the shape before the reduction from the inputs
+  if (reduce && in_shape != reduce->inputs()[0].shape()) {
+    return false;
   }
   return depth <= max_compile_depth &&
       inputs.size() + outputs.size() <= max_compile_arrays;
@@ -356,7 +408,7 @@ bool merge_vertical(
   for (int i = tape.size() - 1; i >= 0; --i) {
     auto& a = tape[i];
     int src = groups.find(a);
-    if (src < 0) {
+    if (src < 0 || groups.is_reduce_group(src)) {
       continue;
     }
 
@@ -480,7 +532,7 @@ std::map<std::pair<int, int>, size_t> score_pairs(
     std::vector<int> readers;
     for (auto& [p, idx] : it->second) {
       int g = groups.find(p);
-      if (g >= 0 && g != groups.find(x) &&
+      if (g >= 0 && !groups.is_reduce_group(g) && g != groups.find(x) &&
           std::find(readers.begin(), readers.end(), g) == readers.end()) {
         readers.push_back(g);
       }
@@ -622,7 +674,8 @@ void compile_fuse(
   for (int i = 0; i < tape.size(); ++i) {
     auto& a = tape[i];
     position.insert({a.id(), i});
-    if (a.has_primitive() && is_fusable(a.primitive()) &&
+    if (a.has_primitive() &&
+        (is_fusable(a.primitive()) || is_fusable_reduce(a)) &&
         input_ids.find(a.id()) == input_ids.end()) {
       groups.make_group(a);
     }
