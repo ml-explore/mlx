@@ -415,6 +415,25 @@ struct PrimitiveFactory {
       SERIALIZE_PRIMITIVE(Partition),
       SERIALIZE_PRIMITIVE(Power),
       SERIALIZE_PRIMITIVE(QuantizedMatmul),
+      {"QuantizedMatmulQmv",
+       {serialize_primitive<QuantizedMatmul>,
+        [](Reader& is, Stream s) -> std::shared_ptr<Primitive> {
+          auto [group_size, bits, mode, transpose] =
+              deserialize<decltype(std::declval<QuantizedMatmul>().state())>(is);
+          return std::make_shared<QuantizedMatmul>(
+              s,
+              group_size,
+              bits,
+              mode,
+              transpose,
+              QuantizedMatmulKernel::Qmv);
+        },
+        [](const Primitive& p) -> std::vector<StateT> {
+          auto st = primitive_state<QuantizedMatmul>(p);
+          st.emplace_back(std::string("qmv"));
+          return st;
+        },
+        {}}},
       SERIALIZE_PRIMITIVE(GatherQMM),
       SERIALIZE_PRIMITIVE(RandomBits),
       SERIALIZE_PRIMITIVE(Real),
@@ -485,6 +504,11 @@ struct PrimitiveFactory {
     if (auto it = name_remap.find(name); it != name_remap.end()) {
       name = it->second;
     }
+    if (name == "QuantizedMatmul" &&
+        static_cast<const QuantizedMatmul&>(*p).kernel() ==
+            QuantizedMatmulKernel::Qmv) {
+      name = "QuantizedMatmulQmv";
+    }
     serialize(os, name);
     if (auto it = factory.find(name); it != factory.end()) {
       it->second.serialize(os, *p);
@@ -530,6 +554,12 @@ struct PrimitiveFactory {
       name = it->second;
     }
 
+    if (name == "QuantizedMatmul" &&
+        static_cast<const QuantizedMatmul&>(*p).kernel() ==
+            QuantizedMatmulKernel::Qmv) {
+      auto state = factory.at("QuantizedMatmulQmv").extract_state(*p);
+      return {name, state};
+    }
     if (auto it = factory.find(name); it != factory.end()) {
       auto state = it->second.extract_state(*p);
       return {name, state};

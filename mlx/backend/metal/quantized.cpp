@@ -1,5 +1,7 @@
 // Copyright © 2023-2026 Apple Inc.
 
+#include <limits>
+
 #include "mlx/backend/common/quantized.h"
 #include "mlx/backend/common/broadcasting.h"
 #include "mlx/backend/common/compiled.h"
@@ -539,6 +541,39 @@ void qmv(
   add_strides_and_shapes(compute_encoder, B <= 1, x, w, scales, biases, c);
 
   compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
+}
+
+void qmv_fast_pair(
+    const array& x,
+    const array& w,
+    const array& scales,
+    const array& biases,
+    array& out,
+    int M,
+    int N,
+    int K,
+    metal::Device& d,
+    const Stream& s) {
+  bool aligned_m = M % 2 == 0;
+  auto type = get_type_string(x.dtype());
+  std::string name =
+      "affine_qmv_fast_pair_" + type + (aligned_m ? "_alM_1" : "_alM_0");
+  auto template_def =
+      get_template_definition(name, "affine_qmv_fast_pair", type, aligned_m);
+  auto kernel = get_quantized_kernel(d, name, template_def, "affine");
+
+  auto& compute_encoder = metal::get_command_encoder(s);
+  compute_encoder.set_compute_pipeline_state(kernel);
+  compute_encoder.set_input_array(w, 0);
+  compute_encoder.set_input_array(scales, 1);
+  compute_encoder.set_input_array(biases, 2);
+  compute_encoder.set_input_array(x, 3);
+  compute_encoder.set_output_array(out, 4);
+  compute_encoder.set_bytes(K, 5);
+  compute_encoder.set_bytes(N, 6);
+  compute_encoder.set_bytes(M, 7);
+  compute_encoder.dispatch_threadgroups(
+      MTL::Size(ceildiv(M, 2), N / 8, 1), MTL::Size(32, 2, 1));
 }
 
 // affine qmv_wide only beats qmv on gen-15+; fp benefits on every gen.
@@ -2332,7 +2367,8 @@ void dispatch_qmv(
     int K,
     metal::Device& d,
     const Stream& s,
-    const std::string& mode) {
+    const std::string& mode,
+    bool allow_wide = true) {
   // It is a qmv with a small inner dimension so route to qmv_quad kernel
   if ((K == 128 || (K == 64 && bits >= 2)) && is_power_of_2(bits) &&
       !global_scale) {
@@ -2342,7 +2378,7 @@ void dispatch_qmv(
 
   // Small batch so route to qmv_wide, which reuses each weight group across the
   // M vectors.
-  if (M >= 2 && use_qmv_wide(mode, d) && !global_scale) {
+  if (allow_wide && M >= 2 && use_qmv_wide(mode, d) && !global_scale) {
     qmv_wide(x, w, scales, biases, out, group_size, bits, M, N, K, d, s, mode);
     return;
   }
@@ -2481,6 +2517,35 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   int N = out.shape(-1);
 
   if (transpose_) {
+    if (M > 1 && kernel_ == QuantizedMatmulKernel::Qmv) {
+      // The paired kernel uses 32-bit element offsets.
+      constexpr int64_t max_offset = std::numeric_limits<int>::max();
+      if (non_batched && M >= 4 && N >= 4096 && N % 8 == 0 && bits_ == 4 &&
+          group_size_ == 64 && K % qmv_fast_k_alignment(bits_) == 0 &&
+          (x.dtype() == bfloat16 || x.dtype() == float16) &&
+          int64_t(K) * N <= max_offset &&
+          int64_t(M) * std::max(K, N) <= max_offset) {
+        qmv_fast_pair(x, w, scales, *biases, out, M, N, K, d, s);
+        return;
+      }
+      dispatch_qmv(
+          x,
+          w,
+          scales,
+          biases,
+          std::nullopt,
+          out,
+          group_size_,
+          bits_,
+          M,
+          N,
+          K,
+          d,
+          s,
+          quantization_mode_to_string(mode_),
+          /*allow_wide=*/false);
+      return;
+    }
     dispatch_qmm_t(
         x,
         w,

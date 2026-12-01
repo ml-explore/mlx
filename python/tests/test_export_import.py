@@ -847,5 +847,47 @@ class TestExportImport(mlx_tests.MLXTestCase):
             mx.export_function(lambda x: None, fun, x, metadata=metadata)
 
 
+
+    def test_export_quantized_matmul_kernel_qmv_roundtrip(self):
+        mx.random.seed(4819)
+        x = mx.random.normal((8, 256)).astype(mx.float16)
+        w_fp = mx.random.normal((128, 256)).astype(mx.float16)
+        w, scales, biases = mx.quantize(w_fp, group_size=64, bits=4, mode="affine")
+        mx.eval(x, w, scales, biases)
+
+        def fn_auto(inp, qw, qs, qb):
+            return mx.quantized_matmul(
+                inp, qw, qs, qb, transpose=True, group_size=64, bits=4, mode="affine", kernel=None
+            )
+
+        def fn_qmv(inp, qw, qs, qb):
+            return mx.quantized_matmul(
+                inp, qw, qs, qb, transpose=True, group_size=64, bits=4, mode="affine", kernel="qmv"
+            )
+
+        path_auto = os.path.join(self.test_dir, "qmm_auto.mlxfn")
+        path_qmv = os.path.join(self.test_dir, "qmm_qmv.mlxfn")
+        mx.export_function(path_auto, fn_auto, x, w, scales, biases)
+        mx.export_function(path_qmv, fn_qmv, x, w, scales, biases)
+
+        with open(path_auto, "rb") as f:
+            raw_auto = f.read()
+        with open(path_qmv, "rb") as f:
+            raw_qmv = f.read()
+        self.assertIn(b"QuantizedMatmul", raw_auto)
+        self.assertNotIn(b"QuantizedMatmulQmv", raw_auto)
+        self.assertIn(b"QuantizedMatmulQmv", raw_qmv)
+        self.assertEqual(len(raw_qmv) - len(raw_auto), 3)
+
+        imp_auto = mx.import_function(path_auto)
+        imp_qmv = mx.import_function(path_qmv)
+
+        prims_auto, prims_qmv = [], []
+        mx.export_function(lambda d: prims_auto.append(d) if d["type"] == "primitive" else None, imp_auto, x, w, scales, biases)
+        mx.export_function(lambda d: prims_qmv.append(d) if d["type"] == "primitive" else None, imp_qmv, x, w, scales, biases)
+        self.assertEqual(prims_auto[0]["arguments"], [64, 4, 0, True])
+        self.assertEqual(prims_qmv[0]["arguments"], [64, 4, 0, True, "qmv"])
+
+
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()

@@ -159,6 +159,15 @@ QuantizationMode string_to_quantization_mode(
     const std::string& mode,
     std::string_view error_tag = "");
 
+// Kernel selection for QuantizedMatmul. Auto lets the backend choose. Qmv
+// computes every row of x as the single-row matrix-vector path would.
+enum class QuantizedMatmulKernel { Auto, Qmv };
+
+QuantizedMatmulKernel quantized_matmul_kernel_from_string(
+    const std::optional<std::string>& kernel);
+std::optional<std::string> quantized_matmul_kernel_to_string(
+    QuantizedMatmulKernel kernel);
+
 class Abs : public UnaryPrimitive {
  public:
   explicit Abs(Stream stream) : UnaryPrimitive(stream) {}
@@ -1655,12 +1664,14 @@ class QuantizedMatmul : public UnaryPrimitive {
       int group_size,
       int bits,
       QuantizationMode mode,
-      bool transpose)
+      bool transpose,
+      QuantizedMatmulKernel kernel = QuantizedMatmulKernel::Auto)
       : UnaryPrimitive(stream),
         group_size_(group_size),
         bits_(bits),
         mode_(mode),
-        transpose_(transpose) {}
+        transpose_(transpose),
+        kernel_(kernel) {}
 
   void eval_cpu(const std::vector<array>& inputs, array& out) override;
   void eval_gpu(const std::vector<array>& inputs, array& out) override;
@@ -1673,12 +1684,19 @@ class QuantizedMatmul : public UnaryPrimitive {
   auto state() const {
     return std::make_tuple(group_size_, bits_, mode_, transpose_);
   }
+  QuantizedMatmulKernel kernel() const {
+    return kernel_;
+  }
 
  private:
   int group_size_;
   int bits_;
   QuantizationMode mode_;
   bool transpose_;
+  // Default Auto exports as "QuantizedMatmul" with the unchanged 4-tuple state
+  // so existing .mlxfn files stay wire-compatible; Qmv exports as
+  // "QuantizedMatmulQmv" in export.cpp.
+  QuantizedMatmulKernel kernel_;
 };
 
 class QQMatmul : public UnaryPrimitive {
