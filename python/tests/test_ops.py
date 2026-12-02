@@ -4544,6 +4544,14 @@ class TestOps(mlx_tests.MLXTestCase):
                         y_bf16.astype(mx.float16), y, atol=atol * 2
                     )
 
+    def test_hadamard_cpu_accumulation(self):
+        for dtype in (mx.float16, mx.bfloat16):
+            with self.subTest(dtype=dtype):
+                x = mx.array([2048, 1, 2048] + [0] * 21, dtype)
+                y = mx.hadamard_transform(x, scale=1, stream=mx.cpu)
+                # The first output is (2048 + 1) - (2048 + 0).
+                self.assertEqual(y[0].item(), 1)
+
     @unittest.skipIf(not mx.metal.is_available(), "Metal only")
     def test_hadamard_m_only(self):
         if mx.default_device() == mx.cpu:
