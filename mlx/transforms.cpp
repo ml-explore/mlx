@@ -139,6 +139,10 @@ int& detail::RetainGraph::tracing_counter() {
   static thread_local int tracing_counter_{0};
   return tracing_counter_;
 }
+int& detail::InBackward::counter() {
+  static thread_local int counter_{0};
+  return counter_;
+}
 
 array eval_impl(std::vector<array> outputs, bool async) {
   std::deque<array> tape;
@@ -555,6 +559,7 @@ std::pair<std::vector<array>, std::vector<array>> vjp(
 
   // Run the tape backwards, computing vector-jacobian
   // products for each primitive
+  detail::InBackward in_backward;
   std::unordered_map<std::uintptr_t, array> cotan_map;
   for (auto [out_idx, cotan_idx] : output_cotan_pairs) {
     auto& o = outputs[out_idx];

@@ -1123,3 +1123,59 @@ TEST_CASE("test compile horizontal fusion checks") {
     check_close(outs, many_siblings({x}));
   }
 }
+
+// One training step of a two layer MLP with silu. The learning rate is
+// computed from the step.
+auto mlp_train_step(const std::vector<array>& inputs) {
+  auto loss = [](const std::vector<array>& in) {
+    auto h = matmul(in[2], in[0]);
+    return mean(square(matmul(h * sigmoid(h), in[1])));
+  };
+  auto [value, grads] = value_and_grad(loss, {0, 1})(inputs);
+  auto lr = 0.1f * exp(-inputs[3]);
+  return std::vector<array>{
+      value, inputs[0] - lr * grads[0], inputs[1] - lr * grads[1]};
+}
+
+TEST_CASE("test compile recompute") {
+  auto w1 = reshape(arange(24.0f), {4, 6}) / 24.0f - 0.5f;
+  auto w2 = full({6, 3}, 0.2f);
+  auto x = reshape(arange(8.0f), {2, 4}) / 8.0f - 0.5f;
+  auto step = array(3.0f);
+  eval(w1, w2, x);
+
+  std::vector<array> outs;
+  {
+    auto scoped = config::scoped_update({{"MLX_COMPILE_RECOMPUTE", 1}});
+    outs = compile(mlp_train_step)({w1, w2, x, step});
+  }
+
+  // The backward recomputes sigmoid(h) from h. The forward and the backward
+  // fuse their own copy, so no kernel writes sigmoid(h).
+  std::vector<array> stack = outs;
+  std::unordered_set<std::uintptr_t> seen;
+  while (!stack.empty()) {
+    auto a = stack.back();
+    stack.pop_back();
+    if (!seen.insert(a.id()).second) {
+      continue;
+    }
+    if (a.has_primitive()) {
+      CHECK_NE(std::string(a.primitive().name()), "Sigmoid");
+    }
+    for (auto& in : a.inputs()) {
+      stack.push_back(in);
+    }
+  }
+
+  // The updates read the learning rate through a broadcast. A copy would run
+  // once for each element, so the learning rate is kept and no update kernel
+  // reads the step.
+  for (int i = 1; i < outs.size(); ++i) {
+    for (auto& in : outs[i].inputs()) {
+      CHECK_NE(in.id(), step.id());
+    }
+  }
+
+  check_close(outs, mlp_train_step({w1, w2, x, step}));
+}

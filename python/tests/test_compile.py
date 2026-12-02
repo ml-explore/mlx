@@ -1989,6 +1989,28 @@ class TestCompile(mlx_tests.MLXTestCase):
         for a, b in zip(out, expected):
             self.assertTrue(mx.allclose(a, b, atol=1e-5))
 
+    def test_compile_recompute(self):
+        # A training step gives the same results when the backward recomputes
+        # forward values. tests/compile_tests.cpp checks what is recomputed.
+        def train_step(w1, w2, x, step):
+            def loss(w1, w2):
+                h = x @ w1
+                return ((h * mx.sigmoid(h)) @ w2).square().mean()
+
+            value, (g1, g2) = mx.value_and_grad(loss, argnums=(0, 1))(w1, w2)
+            lr = 0.1 * mx.exp(-step)
+            return value, w1 - lr * g1, w2 - lr * g2
+
+        w1 = 0.1 * mx.random.normal((8, 16))
+        w2 = 0.1 * mx.random.normal((16, 8))
+        x = mx.random.normal((4, 8))
+        step = mx.array(3.0)
+        expected = train_step(w1, w2, x, step)
+        with mx.config.scoped_update(MLX_COMPILE_RECOMPUTE=1):
+            out = mx.compile(train_step)(w1, w2, x, step)
+        for a, b in zip(out, expected):
+            self.assertTrue(mx.allclose(a, b, atol=1e-5))
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()
