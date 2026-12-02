@@ -288,22 +288,52 @@ inline U qdot(
   }
 
   else if (bits == 5) {
-    for (int i = 0; i < (values_per_thread / 8); i++) {
-      x_thread += 8 * i;
-      w += 5 * i;
-
-      accum += (w[0] & 0x1f) * x_thread[0];
-      accum += (w[0] & 0xe0) * x_thread[1];
-      accum += (w[1] & 0x3) * (x_thread[1] * 256.0f);
-      accum += (w[1] & 0x7c) * x_thread[2];
-      accum += (w[1] & 0x80) * x_thread[3];
-      accum += (w[2] & 0xf) * (x_thread[3] * 256.0f);
-      accum += (w[2] & 0xf0) * x_thread[4];
-      accum += (w[3] & 0x1) * (x_thread[4] * 256.0f);
-      accum += (w[3] & 0x3e) * x_thread[5];
-      accum += (w[3] & 0xc0) * x_thread[6];
-      accum += (w[4] & 0x7) * (x_thread[6] * 256.0f);
-      accum += (w[4] & 0xf8) * x_thread[7];
+    if constexpr (values_per_thread == 16) {
+      // 10 bytes per lane, 2B-aligned (simd_lid * 10): 5 x uint16_t loads
+      // halves device loads vs 10 x uint8_t with identical FMA order.
+      const device uint16_t* w16 = (const device uint16_t*)w;
+      const uint h0 = w16[0], h1 = w16[1], h2 = w16[2], h3 = w16[3], h4 = w16[4];
+      accum += (h0 & 0x1fu) * x_thread[0];
+      accum += (h0 & 0xe0u) * x_thread[1];
+      accum += ((h0 >> 8) & 0x03u) * (x_thread[1] * 256.0f);
+      accum += ((h0 >> 8) & 0x7cu) * x_thread[2];
+      accum += ((h0 >> 8) & 0x80u) * x_thread[3];
+      accum += (h1 & 0x0fu) * (x_thread[3] * 256.0f);
+      accum += (h1 & 0xf0u) * x_thread[4];
+      accum += ((h1 >> 8) & 0x01u) * (x_thread[4] * 256.0f);
+      accum += ((h1 >> 8) & 0x3eu) * x_thread[5];
+      accum += ((h1 >> 8) & 0xc0u) * x_thread[6];
+      accum += (h2 & 0x07u) * (x_thread[6] * 256.0f);
+      accum += (h2 & 0xf8u) * x_thread[7];
+      accum += ((h2 >> 8) & 0x1fu) * x_thread[8];
+      accum += ((h2 >> 8) & 0xe0u) * x_thread[9];
+      accum += (h3 & 0x03u) * (x_thread[9] * 256.0f);
+      accum += (h3 & 0x7cu) * x_thread[10];
+      accum += (h3 & 0x80u) * x_thread[11];
+      accum += ((h3 >> 8) & 0x0fu) * (x_thread[11] * 256.0f);
+      accum += ((h3 >> 8) & 0xf0u) * x_thread[12];
+      accum += (h4 & 0x01u) * (x_thread[12] * 256.0f);
+      accum += (h4 & 0x3eu) * x_thread[13];
+      accum += (h4 & 0xc0u) * x_thread[14];
+      accum += ((h4 >> 8) & 0x07u) * (x_thread[14] * 256.0f);
+      accum += ((h4 >> 8) & 0xf8u) * x_thread[15];
+    } else {
+      for (int i = 0; i < (values_per_thread / 8); i++) {
+        x_thread += 8 * i;
+        w += 5 * i;
+        accum += (w[0] & 0x1f) * x_thread[0];
+        accum += (w[0] & 0xe0) * x_thread[1];
+        accum += (w[1] & 0x3) * (x_thread[1] * 256.0f);
+        accum += (w[1] & 0x7c) * x_thread[2];
+        accum += (w[1] & 0x80) * x_thread[3];
+        accum += (w[2] & 0xf) * (x_thread[3] * 256.0f);
+        accum += (w[2] & 0xf0) * x_thread[4];
+        accum += (w[3] & 0x1) * (x_thread[4] * 256.0f);
+        accum += (w[3] & 0x3e) * x_thread[5];
+        accum += (w[3] & 0xc0) * x_thread[6];
+        accum += (w[4] & 0x7) * (x_thread[6] * 256.0f);
+        accum += (w[4] & 0xf8) * x_thread[7];
+      }
     }
   }
 
@@ -1171,21 +1201,127 @@ METAL_FUNC void qmv_wide_impl(
   for (int g = k_lane; g < in_vec_size_g; g += k_lanes) {
     U scale = srow[g];
     U bias = brow[g];
+    if constexpr (bits == 5 && group_size % 64 == 0) {
+      const float s = float(scale), b = float(bias);
+      for (int blk = 0; blk < group_size / 64; blk++) {
+        const int kb = g * group_size + blk * 64;
+        const device uint2* p2 =
+            (const device uint2*)(wrow + size_t(kb) * 5 / 8);
+        const uint2 q0 = p2[0], q1 = p2[1], q2 = p2[2], q3 = p2[3], q4 = p2[4];
+        const uint32_t u0 = q0.x, u1 = q0.y, u2 = q1.x, u3 = q1.y, u4 = q2.x;
+        const uint32_t u5 = q2.y, u6 = q3.x, u7 = q3.y, u8 = q4.x, u9 = q4.y;
+        const uint32_t lo[8] = {
+            u0,
+            (u1 >> 8) | (u2 << 24),
+            (u2 >> 16) | (u3 << 16),
+            (u3 >> 24) | (u4 << 8),
+            u5,
+            (u6 >> 8) | (u7 << 24),
+            (u7 >> 16) | (u8 << 16),
+            (u8 >> 24) | (u9 << 8)};
+        const uint32_t hi[8] = {
+            u1 & 0xffu,
+            (u2 >> 8) & 0xffu,
+            (u3 >> 16) & 0xffu,
+            (u4 >> 24) & 0xffu,
+            u6 & 0xffu,
+            (u7 >> 8) & 0xffu,
+            (u8 >> 16) & 0xffu,
+            (u9 >> 24) & 0xffu};
 #pragma unroll
-    for (int sc = 0; sc < group_size / sub; sc++) {
-      const int k0 = g * group_size + sc * sub;
-      const device uint8_t* wc = wrow + k0 * bits / 8;
-      U w_dq[sub];
-      dequantize<U, sub, bits>(wc, scale, bias, w_dq);
+        for (int sc = 0; sc < 8; sc++) {
+          const int k0 = kb + sc * 8;
+          const uint32_t wl = lo[sc], wh = hi[sc];
+          U w_dq[8] = {
+              static_cast<U>(metal::extract_bits(wl, 0u, 5u) * s + b),
+              static_cast<U>(metal::extract_bits(wl, 5u, 5u) * s + b),
+              static_cast<U>(metal::extract_bits(wl, 10u, 5u) * s + b),
+              static_cast<U>(metal::extract_bits(wl, 15u, 5u) * s + b),
+              static_cast<U>(metal::extract_bits(wl, 20u, 5u) * s + b),
+              static_cast<U>(metal::extract_bits(wl, 25u, 5u) * s + b),
+              static_cast<U>(((wl >> 30) | ((wh & 7u) << 2)) * s + b),
+              static_cast<U>((wh >> 3) * s + b)};
 #pragma unroll
-      for (int v = 0; v < vecs_per_tg; v++) {
-        const device T* xc = xv[v] + k0;
-        U acc = 0;
-#pragma unroll
-        for (int i = 0; i < sub; i++) {
-          acc += static_cast<U>(xc[i]) * w_dq[i];
+          for (int v = 0; v < vecs_per_tg; v++) {
+            const vec<T, 4> x0 = *(const device vec<T, 4>*)(xv[v] + k0);
+            const vec<T, 4> x1 = *(const device vec<T, 4>*)(xv[v] + k0 + 4);
+            U acc = 0;
+            acc += static_cast<U>(x0[0]) * w_dq[0];
+            acc += static_cast<U>(x0[1]) * w_dq[1];
+            acc += static_cast<U>(x0[2]) * w_dq[2];
+            acc += static_cast<U>(x0[3]) * w_dq[3];
+            acc += static_cast<U>(x1[0]) * w_dq[4];
+            acc += static_cast<U>(x1[1]) * w_dq[5];
+            acc += static_cast<U>(x1[2]) * w_dq[6];
+            acc += static_cast<U>(x1[3]) * w_dq[7];
+            result[v] += acc;
+          }
         }
-        result[v] += acc;
+      }
+    } else if constexpr (bits == 6 && group_size == 64) {
+      const float s = float(scale), b = float(bias);
+      const int kb = g * 64;
+      const device uint4* p4 = (const device uint4*)(wrow + size_t(kb) * 6 / 8);
+      const uint4 v0 = p4[0], v1 = p4[1], v2 = p4[2];
+      const uint32_t u[12] = {
+          v0.x, v0.y, v0.z, v0.w,
+          v1.x, v1.y, v1.z, v1.w,
+          v2.x, v2.y, v2.z, v2.w};
+#pragma unroll
+      for (int grp = 0; grp < 4; grp++) {
+        const uint32_t x0w = u[3 * grp], x1w = u[3 * grp + 1], x2w = u[3 * grp + 2];
+        const uint32_t cw[4] = {
+            x0w,
+            (x0w >> 24) | (x1w << 8),
+            (x1w >> 16) | (x2w << 16),
+            x2w >> 8};
+#pragma unroll
+        for (int hf = 0; hf < 2; hf++) {
+          const int k0 = kb + (grp * 2 + hf) * 8;
+          const uint32_t ca = cw[2 * hf], cb = cw[2 * hf + 1];
+          U w_dq[8] = {
+              static_cast<U>(metal::extract_bits(ca, 0u, 6u) * s + b),
+              static_cast<U>(metal::extract_bits(ca, 6u, 6u) * s + b),
+              static_cast<U>(metal::extract_bits(ca, 12u, 6u) * s + b),
+              static_cast<U>(metal::extract_bits(ca, 18u, 6u) * s + b),
+              static_cast<U>(metal::extract_bits(cb, 0u, 6u) * s + b),
+              static_cast<U>(metal::extract_bits(cb, 6u, 6u) * s + b),
+              static_cast<U>(metal::extract_bits(cb, 12u, 6u) * s + b),
+              static_cast<U>(metal::extract_bits(cb, 18u, 6u) * s + b)};
+#pragma unroll
+          for (int v = 0; v < vecs_per_tg; v++) {
+            const vec<T, 4> x0 = *(const device vec<T, 4>*)(xv[v] + k0);
+            const vec<T, 4> x1 = *(const device vec<T, 4>*)(xv[v] + k0 + 4);
+            U acc = 0;
+            acc += static_cast<U>(x0[0]) * w_dq[0];
+            acc += static_cast<U>(x0[1]) * w_dq[1];
+            acc += static_cast<U>(x0[2]) * w_dq[2];
+            acc += static_cast<U>(x0[3]) * w_dq[3];
+            acc += static_cast<U>(x1[0]) * w_dq[4];
+            acc += static_cast<U>(x1[1]) * w_dq[5];
+            acc += static_cast<U>(x1[2]) * w_dq[6];
+            acc += static_cast<U>(x1[3]) * w_dq[7];
+            result[v] += acc;
+          }
+        }
+      }
+    } else {
+#pragma unroll
+      for (int sc = 0; sc < group_size / sub; sc++) {
+        const int k0 = g * group_size + sc * sub;
+        const device uint8_t* wc = wrow + k0 * bits / 8;
+        U w_dq[sub];
+        dequantize<U, sub, bits>(wc, scale, bias, w_dq);
+#pragma unroll
+        for (int v = 0; v < vecs_per_tg; v++) {
+          const device T* xc = xv[v] + k0;
+          U acc = 0;
+#pragma unroll
+          for (int i = 0; i < sub; i++) {
+            acc += static_cast<U>(xc[i]) * w_dq[i];
+          }
+          result[v] += acc;
+        }
       }
     }
   }
