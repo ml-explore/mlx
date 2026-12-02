@@ -13,7 +13,6 @@
 
 #include "mlx/backend/cpu/eval.h"
 #include "mlx/backend/gpu/eval.h"
-#include "mlx/distributed/primitives.h"
 #include "mlx/fence.h"
 #include "mlx/memory.h"
 #include "mlx/ops.h"
@@ -100,147 +99,6 @@ auto get_inputs(auto& a) {
     }
   }
   return std::views::take(a.inputs(), count);
-}
-
-// Schedule ReduceScatter and its exclusive inputs right after their producers.
-void reorder_reduce_scatters(std::deque<array>& tape) {
-  int num_ops = static_cast<int>(tape.size()) - 1;
-  if (num_ops <= 1) {
-    return;
-  }
-  bool has_reduce_scatter =
-      std::any_of(tape.begin() + 1, tape.end(), [](const array& a) {
-        auto& prim = a.primitive();
-        return typeid(prim) == typeid(distributed::ReduceScatter);
-      });
-  if (!has_reduce_scatter || !config::get("MLX_HOIST_REDUCE_SCATTER", 1)) {
-    return;
-  }
-
-  std::vector<array> exec;
-  exec.reserve(num_ops);
-  for (int i = num_ops; i >= 1; --i) {
-    exec.push_back(std::move(tape[i]));
-  }
-
-  std::unordered_map<std::uintptr_t, int> id_to_idx;
-  id_to_idx.reserve(num_ops * 2);
-  std::vector<int> rs_indices;
-  for (int idx = 0; idx < num_ops; ++idx) {
-    id_to_idx.emplace(exec[idx].id(), idx);
-    for (const auto& s : exec[idx].siblings()) {
-      id_to_idx.emplace(s.id(), idx);
-    }
-    auto& prim = exec[idx].primitive();
-    if (typeid(prim) == typeid(distributed::ReduceScatter)) {
-      rs_indices.push_back(idx);
-    }
-  }
-
-  std::vector<int> total_consumers(num_ops, 0);
-  for (int idx = 0; idx < num_ops; ++idx) {
-    for (const auto& in : exec[idx].inputs()) {
-      if (auto it = id_to_idx.find(in.id()); it != id_to_idx.end()) {
-        total_consumers[it->second]++;
-      }
-    }
-  }
-  for (const auto& in : tape[0].inputs()) {
-    if (auto it = id_to_idx.find(in.id()); it != id_to_idx.end()) {
-      total_consumers[it->second]++;
-    }
-  }
-
-  std::vector<int> rem_consumers = total_consumers;
-  std::vector<int> eff_slot(num_ops);
-  std::iota(eff_slot.begin(), eff_slot.end(), 0);
-  std::vector<bool> claimed(num_ops, false);
-  std::vector<bool> in_cone(num_ops, false);
-  std::vector<std::vector<int>> cones(rs_indices.size());
-  std::vector<std::vector<int>> waiting_on(num_ops);
-  std::vector<int> stack;
-  std::vector<int> touched;
-
-  for (size_t k = 0; k < rs_indices.size(); ++k) {
-    int rs_idx = rs_indices[k];
-    in_cone[rs_idx] = true;
-    stack.push_back(rs_idx);
-    std::vector<int> cone_nodes = {rs_idx};
-
-    while (!stack.empty()) {
-      int cur = stack.back();
-      stack.pop_back();
-      for (const auto& in : exec[cur].inputs()) {
-        auto it = id_to_idx.find(in.id());
-        if (it == id_to_idx.end()) {
-          continue;
-        }
-        int p = it->second;
-        if (claimed[p] || in_cone[p]) {
-          continue;
-        }
-        if (dynamic_cast<const distributed::DistPrimitive*>(
-                &exec[p].primitive()) != nullptr) {
-          continue;
-        }
-        if (rem_consumers[p] == total_consumers[p]) {
-          touched.push_back(p);
-        }
-        if (--rem_consumers[p] == 0) {
-          in_cone[p] = true;
-          cone_nodes.push_back(p);
-          stack.push_back(p);
-        }
-      }
-    }
-
-    for (int p : touched) {
-      rem_consumers[p] = total_consumers[p];
-    }
-    touched.clear();
-
-    int anchor = -1;
-    for (int u : cone_nodes) {
-      for (const auto& in : exec[u].inputs()) {
-        auto it = id_to_idx.find(in.id());
-        if (it != id_to_idx.end() && !in_cone[it->second]) {
-          anchor = std::max(anchor, eff_slot[it->second]);
-        }
-      }
-    }
-
-    for (int u : cone_nodes) {
-      in_cone[u] = false;
-    }
-    if (anchor < 0) {
-      continue;
-    }
-
-    std::sort(cone_nodes.begin(), cone_nodes.end());
-    for (int u : cone_nodes) {
-      claimed[u] = true;
-      eff_slot[u] = anchor;
-    }
-    cones[k] = std::move(cone_nodes);
-    waiting_on[anchor].push_back(static_cast<int>(k));
-  }
-
-  std::vector<array> reordered;
-  reordered.reserve(num_ops);
-  for (int idx = 0; idx < num_ops; ++idx) {
-    if (!claimed[idx]) {
-      reordered.push_back(std::move(exec[idx]));
-    }
-    for (int k : waiting_on[idx]) {
-      for (int c_idx : cones[k]) {
-        reordered.push_back(std::move(exec[c_idx]));
-      }
-    }
-  }
-
-  for (int idx = 0; idx < num_ops; ++idx) {
-    tape[num_ops - idx] = std::move(reordered[idx]);
-  }
 }
 
 } // namespace
@@ -438,8 +296,6 @@ array eval_impl(std::vector<array> outputs, bool async) {
       }
     }
   }
-
-  reorder_reduce_scatters(tape);
 
   std::set<Stream> open_streams;
   try {
