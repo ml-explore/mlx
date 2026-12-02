@@ -326,3 +326,31 @@ TEST_CASE("freeing a buffer when the cache cannot grow does not terminate") {
   }
   CHECK_EQ(sum(x).item<float>(), 1023.0f * 1024 / 2);
 }
+
+TEST_CASE("an allocation failure in eval keeps Metal events alive") {
+  // Commit after every operation, so eval signals and commits often.
+  auto ops = config::scoped_update({{"MLX_MAX_OPS_PER_BUFFER", 1}});
+  auto x = ones({256});
+  eval(x);
+  auto step = [&x] { return exp(negative(add(x, x))); };
+
+  for (long n = 1;; ++n) {
+    CAPTURE(n);
+    auto y = step();
+    fired = false;
+    countdown = n;
+    try {
+      eval(y);
+    } catch (const std::bad_alloc&) {
+    }
+    countdown = 0;
+
+    // A command buffer that refers to a freed event fails on the GPU.
+    auto z = step();
+    CHECK_NOTHROW(eval(z));
+    CHECK_NOTHROW(synchronize());
+    if (!fired) {
+      break;
+    }
+  }
+}

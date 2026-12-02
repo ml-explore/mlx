@@ -580,14 +580,17 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
 
 void CommandEncoder::signal_event(Event event, uint64_t value) {
   end_encoding();
-  buffer_->encodeSignalEvent(event.cast<EventImpl>().mtl_event(), value);
+  // The command buffer does not retain the event, so hold it before encoding.
+  auto* mtl_event = event.cast<EventImpl>().mtl_event();
   signal_events_.push_back({std::move(event), value});
+  buffer_->encodeSignalEvent(mtl_event, value);
 }
 
 void CommandEncoder::wait_event(Event event, uint64_t value) {
   end_encoding();
-  buffer_->encodeWait(event.cast<EventImpl>().mtl_event(), value);
+  auto* mtl_event = event.cast<EventImpl>().mtl_event();
   wait_events_.push_back(std::move(event));
+  buffer_->encodeWait(mtl_event, value);
 }
 
 bool CommandEncoder::needs_commit() const {
@@ -607,44 +610,54 @@ void CommandEncoder::commit(std::function<void()> completion) {
     throw std::runtime_error(
         "[metal::CommandEncoder] Unable to make a command buffer.");
   }
-  buffer_->addCompletedHandler(
-      [&error_ = error_,
-       wait_events = std::move(wait_events_),
-       signal_events = std::move(signal_events_),
-       completion = std::move(completion)](MTL::CommandBuffer* cbuf) mutable {
-        if (completion) {
-          completion();
-        }
-        // If any of the waited event has error in it, poison the encoder.
-        for (auto& event : wait_events) {
-          if (error_.store_if_valid(event.load_error())) {
-            break;
-          }
-        }
-        // Set error only when no error happended before, to preserve the
-        // earliest error.
-        bool has_error = error_.valid();
-        if (!has_error && cbuf->status() == MTL::CommandBufferStatusError) {
-          error_.set_message(
-              std::make_shared<std::string>(fmt::format(
-                  "[METAL] Command buffer execution failed: {}.",
-                  cbuf->error()->localizedDescription()->utf8String())));
-          has_error = true;
-        }
-        // Poison all the signaled events when error happened.
-        if (has_error) {
-          for (auto& [event, value] : signal_events) {
-            event.set_error(error_);
-          }
-        }
-        // Metal won't signal the events for us on error, manually signal them
-        // to avoid infinite waiting.
-        if (cbuf->status() == MTL::CommandBufferStatusError) {
-          for (auto& [event, value] : signal_events) {
-            event.cast<EventImpl>().signal(value);
-          }
-        }
-      });
+  struct Done {
+    Error* error;
+    std::vector<Event> wait_events;
+    std::vector<std::tuple<Event, uint64_t>> signal_events;
+    std::function<void()> completion;
+  };
+  // Allocate before the events move, so a failure keeps them alive. With only
+  // done captured, std::function keeps the handler inline.
+  auto done = std::make_shared<Done>(&error_);
+  buffer_->addCompletedHandler([done](MTL::CommandBuffer* cbuf) {
+    auto& [error, wait_events, signal_events, completion] = *done;
+    auto& error_ = *error;
+    if (completion) {
+      completion();
+    }
+    // If any of the waited event has error in it, poison the encoder.
+    for (auto& event : wait_events) {
+      if (error_.store_if_valid(event.load_error())) {
+        break;
+      }
+    }
+    // Set error only when no error happended before, to preserve the
+    // earliest error.
+    bool has_error = error_.valid();
+    if (!has_error && cbuf->status() == MTL::CommandBufferStatusError) {
+      error_.set_message(
+          std::make_shared<std::string>(fmt::format(
+              "[METAL] Command buffer execution failed: {}.",
+              cbuf->error()->localizedDescription()->utf8String())));
+      has_error = true;
+    }
+    // Poison all the signaled events when error happened.
+    if (has_error) {
+      for (auto& [event, value] : signal_events) {
+        event.set_error(error_);
+      }
+    }
+    // Metal won't signal the events for us on error, manually signal them
+    // to avoid infinite waiting.
+    if (cbuf->status() == MTL::CommandBufferStatusError) {
+      for (auto& [event, value] : signal_events) {
+        event.cast<EventImpl>().signal(value);
+      }
+    }
+  });
+  done->wait_events = std::move(wait_events_);
+  done->signal_events = std::move(signal_events_);
+  done->completion = std::move(completion);
   buffer_->commit();
   buffer_ = std::move(next);
   buffer_ops_ = 0;
