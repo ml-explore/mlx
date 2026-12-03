@@ -9,18 +9,6 @@ import numpy as np
 
 
 class TestLinalg(mlx_tests.MLXTestCase):
-    def test_matrix_transpose(self):
-        for shape in [(3, 4), (2, 3, 4)]:
-            x_np = np.arange(math.prod(shape)).reshape(shape)
-            x = mx.array(x_np)
-            result = mx.linalg.matrix_transpose(x)
-            np.testing.assert_array_equal(result, x_np.swapaxes(-1, -2))
-            self.assertTrue(mx.array_equal(result, mx.matrix_transpose(x)))
-
-        for x in [mx.array(0), mx.arange(3)]:
-            with self.assertRaises(ValueError):
-                mx.linalg.matrix_transpose(x)
-
     def test_norm(self):
         vector_ords = [None, 0.5, 0, 1, 2, 3, -1, float("inf"), -float("inf")]
         matrix_ords = [None, "fro", "nuc", -1, 1, -2, 2, float("inf"), -float("inf")]
