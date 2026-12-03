@@ -5,6 +5,7 @@
 #include <string>
 
 #include "mlx/config.h"
+#include "mlx/utils.h"
 
 using namespace mlx::core;
 
@@ -56,4 +57,23 @@ TEST_CASE("test config handler") {
   CHECK_EQ(config::get("MLX_TEST_CONFIG_HANDLER", 7), 42);
   CHECK_EQ(handler_name, "MLX_TEST_CONFIG_HANDLER");
   CHECK_EQ(handler_default, 7);
+}
+
+TEST_CASE("test config handler for cached buffer limits") {
+  ConfigHandlerReset reset;
+  auto scope = config::scoped_update({{"MLX_MAX_OPS_PER_BUFFER", 17}});
+  CHECK_EQ(env::max_ops_per_buffer(1), 17);
+
+  config::register_config_handler(test_config_handler);
+  CHECK_EQ(env::max_ops_per_buffer(2), 42);
+  CHECK_EQ(handler_name, "MLX_MAX_OPS_PER_BUFFER");
+  CHECK_EQ(handler_default, 2);
+
+  config::clear_cached_configs();
+  CHECK_EQ(env::max_ops_per_buffer(3), 42);
+  CHECK_EQ(env::max_ops_per_buffer(4), 42);
+  CHECK_EQ(handler_default, 4);
+
+  config::register_config_handler(nullptr);
+  CHECK_EQ(env::max_ops_per_buffer(5), 17);
 }

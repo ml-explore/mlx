@@ -120,6 +120,9 @@ void register_config_handler(ConfigHandler handler) {
 }
 
 int get_cached(CachedConfig key, const char* name, int default_val) {
+  if (auto handler = config_handler()) {
+    return handler(name, default_val);
+  }
   auto& configs = cached_configs();
   if (configs[key].first) {
     return configs[key].second;
