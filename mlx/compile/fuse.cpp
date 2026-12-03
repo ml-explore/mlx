@@ -5,7 +5,6 @@
 #include <limits>
 #include <map>
 #include <unordered_map>
-#include <unordered_set>
 
 #include "mlx/backend/metal/metal.h"
 #include "mlx/compile_impl.h"
@@ -83,7 +82,7 @@ bool is_fusable_reduce(const array& a) {
 array split_one(
     const array& x,
     ParentsMap& parents_map,
-    const std::unordered_set<uintptr_t>& divider) {
+    const SmallUnorderedSet<uintptr_t>& divider) {
   array y(x.shape(), x.dtype(), x.primitive_ptr(), x.inputs());
 
   auto& x_parents = parents_map[x.id()];
@@ -152,14 +151,14 @@ std::vector<array> fuse_group(
     std::vector<array> fused_tape,
     const std::vector<array>& inputs,
     std::vector<array> old_outputs,
-    const std::unordered_set<uintptr_t>& input_ids,
+    const SmallUnorderedSet<uintptr_t>& input_ids,
     std::unordered_map<uintptr_t, array>& output_map,
     ParentsMap& parents_map) {
-  std::unordered_set<uintptr_t> fused_ids;
+  SmallUnorderedSet<uintptr_t> fused_ids;
   for (auto& f : fused_tape) {
     fused_ids.insert(f.id());
   }
-  std::unordered_set<uintptr_t> output_ids;
+  SmallUnorderedSet<uintptr_t> output_ids;
   for (auto& o : old_outputs) {
     output_ids.insert(o.id());
   }
@@ -193,7 +192,7 @@ std::vector<array> fuse_group(
     shapes.push_back(o.shape());
     types.push_back(o.dtype());
   }
-  std::unordered_set<uintptr_t> constant_ids;
+  SmallUnorderedSet<uintptr_t> constant_ids;
   for (auto& in : inputs) {
     // Scalar constant
     if (in.size() == 1 && !in.has_primitive() &&
@@ -303,7 +302,7 @@ bool is_fusable_group(
   }
 
   // Count the inputs and find the longest chain of arrays in the group
-  std::unordered_set<uintptr_t> inputs;
+  SmallUnorderedSet<uintptr_t> inputs;
   Shape in_shape;
   std::unordered_map<uintptr_t, int> depths;
   std::function<int(const array&)> recurse;
@@ -344,7 +343,7 @@ bool split_broadcast(
     Groups& groups,
     ParentsMap& parents_map,
     const std::unordered_map<uintptr_t, array>& output_map) {
-  std::unordered_set<uintptr_t> divider;
+  SmallUnorderedSet<uintptr_t> divider;
   for (auto& a : groups.members[g]) {
     divider.insert(a.id());
   }
@@ -466,8 +465,8 @@ bool is_connected(
     }
   }
 
-  std::unordered_set<uintptr_t> visited;
-  std::unordered_set<int> visited_groups;
+  SmallUnorderedSet<uintptr_t> visited;
+  SmallUnorderedSet<int> visited_groups;
   while (!stack.empty()) {
     auto a = std::move(stack.back());
     stack.pop_back();
@@ -641,7 +640,7 @@ void compile_fuse(
   }
 
   // Set of inputs to distinguish constants
-  std::unordered_set<uintptr_t> input_ids;
+  SmallUnorderedSet<uintptr_t> input_ids;
   for (auto& in : inputs) {
     input_ids.insert(in.id());
   }
@@ -697,8 +696,8 @@ void compile_fuse(
     // Build the tape of the group in the right order and collect the inputs
     std::vector<array> inputs;
     std::vector<array> fused_tape;
-    std::unordered_set<uintptr_t> input_set;
-    std::unordered_set<uintptr_t> tape_set;
+    SmallUnorderedSet<uintptr_t> input_set;
+    SmallUnorderedSet<uintptr_t> tape_set;
     std::function<void(const array&)> recurse_tape;
     recurse_tape = [&](const array& a) {
       if (groups.find(a) != g) {
@@ -743,7 +742,7 @@ void compile_fuse(
 
   // Build the new tape in execution order
   std::vector<array> new_tape;
-  std::unordered_set<uintptr_t> cache;
+  SmallUnorderedSet<uintptr_t> cache;
   std::function<void(const array&)> recurse;
   recurse = [&](const array& a) {
     if (cache.find(a.id()) != cache.end()) {

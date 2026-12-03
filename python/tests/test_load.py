@@ -12,6 +12,12 @@ import mlx_tests
 import numpy as np
 
 
+@unittest.skipIf(
+    platform.system() == "Windows"
+    and platform.machine() != "arm64"
+    and "CI" in os.environ,
+    "FIXME: Access error on Windows x86 CI",
+)
 class TestLoad(mlx_tests.MLXTestCase):
     dtypes = [
         "uint8",

@@ -3,10 +3,10 @@
 #pragma once
 
 #include <string>
-#include <unordered_set>
 
 #include "mlx/array.h"
 #include "mlx/graph_utils.h"
+#include "mlx/small_unordered_set.h"
 
 namespace mlx::core {
 
@@ -22,7 +22,7 @@ void compiled_reduce(
     const std::string& lib_name,
     const std::vector<array>& trace_inputs,
     const std::vector<array>& tape,
-    const std::unordered_set<uintptr_t>& constant_ids,
+    const SmallUnorderedSet<uintptr_t>& constant_ids,
     const std::vector<array>& inputs,
     array& out);
 

@@ -2,12 +2,11 @@
 
 #pragma once
 
-#include <unordered_set>
-
 #include "mlx/api.h"
 #include "mlx/array.h"
 #include "mlx/device.h"
 #include "mlx/io/load.h"
+#include "mlx/small_unordered_set.h"
 #include "mlx/stream.h"
 
 #define DEFINE_VMAP()                                                 \
@@ -652,7 +651,7 @@ class MLX_API Compiled : public Primitive {
       std::vector<array> inputs,
       std::vector<array> outputs,
       std::vector<array> tape,
-      std::unordered_set<uintptr_t> constant_ids);
+      SmallUnorderedSet<uintptr_t> constant_ids);
 
   void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
       override;
@@ -673,7 +672,7 @@ class MLX_API Compiled : public Primitive {
   const std::vector<array> inputs_;
   const std::vector<array> outputs_;
   const std::vector<array> tape_;
-  const std::unordered_set<uintptr_t> constant_ids_;
+  const SmallUnorderedSet<uintptr_t> constant_ids_;
   const std::function<bool(size_t)> is_constant_;
 
   mutable std::string name_;

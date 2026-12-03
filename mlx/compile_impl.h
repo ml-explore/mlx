@@ -3,10 +3,10 @@
 #pragma once
 
 #include <unordered_map>
-#include <unordered_set>
 
 #include "mlx/api.h"
 #include "mlx/array.h"
+#include "mlx/small_unordered_set.h"
 
 namespace mlx::core::detail {
 
@@ -89,7 +89,13 @@ void merge(array& dst, array& src, ParentsMap& parents_map);
 array split_one(
     const array& x,
     ParentsMap& parents_map,
-    const std::unordered_set<uintptr_t>& divider);
+    const SmallUnorderedSet<uintptr_t>& divider);
+
+// Recompute cheap forward values in the backward instead of keeping them
+void compile_recompute(
+    std::vector<array>& tape,
+    ParentsMap& parents_map,
+    const std::vector<array>& outputs);
 
 // Fuse arrays into Compiled primitives
 void compile_fuse(

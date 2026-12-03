@@ -526,7 +526,7 @@ void compiled_reduce_fallback(
     const Stream& s,
     const std::vector<array>& trace_inputs,
     const std::vector<array>& tape,
-    const std::unordered_set<uintptr_t>& constant_ids,
+    const SmallUnorderedSet<uintptr_t>& constant_ids,
     const std::vector<array>& inputs,
     const Shape& shape,
     array& out) {
@@ -557,7 +557,7 @@ void compiled_reduce(
     const std::string& lib_name,
     const std::vector<array>& trace_inputs,
     const std::vector<array>& tape,
-    const std::unordered_set<uintptr_t>& constant_ids,
+    const SmallUnorderedSet<uintptr_t>& constant_ids,
     const std::vector<array>& inputs,
     array& out) {
   auto is_constant = [&](size_t i) {
