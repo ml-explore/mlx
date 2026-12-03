@@ -12,7 +12,7 @@
 namespace mlx::core {
 
 // n = 2^k component
-static void hadamard_n(float* acc, int n, int m, float scale) {
+void hadamard_n(float* acc, int n, int m, float scale) {
   for (int b = 0; b < m; b++) {
     auto data_ptr = acc + size_t(b) * n;
     int h = 1;
@@ -35,7 +35,7 @@ static void hadamard_n(float* acc, int n, int m, float scale) {
   }
 }
 
-static std::vector<bool> hadamard_signs(int m) {
+std::vector<bool> hadamard_signs(int m) {
   if (m == 1) {
     return {};
   }
@@ -58,7 +58,7 @@ static std::vector<bool> hadamard_signs(int m) {
 
 // m component
 template <typename T>
-static void hadamard_m(
+void hadamard_m(
     const float* acc,
     T* out,
     int n,
@@ -83,7 +83,7 @@ static void hadamard_m(
   }
 }
 
-static float* hadamard_accumulator(int length, cpu::CommandEncoder& encoder) {
+float* hadamard_accumulator(int length, cpu::CommandEncoder& encoder) {
   array acc({length}, float32, nullptr, {});
   acc.set_data(allocator::malloc(acc.nbytes()));
   encoder.add_temporary(acc);
@@ -92,7 +92,7 @@ static float* hadamard_accumulator(int length, cpu::CommandEncoder& encoder) {
 }
 
 template <typename T>
-static void hadamard_row(
+void hadamard_row(
     float* work,
     T* row,
     int n,
