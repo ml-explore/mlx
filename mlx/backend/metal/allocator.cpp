@@ -90,6 +90,7 @@ size_t MetalAllocator::set_cache_limit(size_t limit) {
 size_t MetalAllocator::set_memory_limit(size_t limit) {
   std::unique_lock lk(mutex_);
   std::swap(limit, block_limit_);
+  update_over_memory_limit();
   gc_limit_ = std::min(
       block_limit_,
       static_cast<size_t>(0.95 * device_->recommendedMaxWorkingSetSize()));
@@ -175,6 +176,7 @@ Buffer MetalAllocator::malloc(size_t size) {
   assert(buf->length() <= std::numeric_limits<size_t>::max() - active_memory_);
   active_memory_ += buf->length();
   peak_memory_ = std::max(peak_memory_, active_memory_);
+  update_over_memory_limit();
 
   // Maintain the cache below the requested limit
   if (buffer_cache_.cache_size() > max_pool_size_) {
@@ -207,6 +209,7 @@ void MetalAllocator::free(Buffer buffer) {
   std::unique_lock lk(mutex_);
   assert(buf->length() <= active_memory_);
   active_memory_ -= buf->length();
+  update_over_memory_limit();
   if (buffer_cache_.cache_size() < max_pool_size_) {
     buffer_cache_.recycle_to_cache(buf);
   } else {
@@ -237,6 +240,7 @@ Buffer MetalAllocator::make_buffer(void* ptr, size_t size) {
   std::unique_lock lk(mutex_);
   assert(buf->length() <= std::numeric_limits<size_t>::max() - active_memory_);
   active_memory_ += buf->length();
+  update_over_memory_limit();
   peak_memory_ = std::max(peak_memory_, active_memory_);
   num_resources_++;
   return Buffer{static_cast<void*>(buf)};
@@ -250,6 +254,7 @@ void MetalAllocator::release(Buffer buffer) {
   std::unique_lock lk(mutex_);
   assert(buf->length() <= active_memory_);
   active_memory_ -= buf->length();
+  update_over_memory_limit();
   num_resources_--;
   lk.unlock();
   auto pool = metal::new_scoped_memory_pool();
