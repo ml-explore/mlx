@@ -4,6 +4,7 @@ import math
 import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -841,6 +842,13 @@ class TestLayers(mlx_tests.MLXTestCase):
         # batch norm over an NHWC input normalizes each channel across N, H, W
         self.assertTrue(mx.allclose(y.mean(axis=(0, 1, 2)), mx.zeros((6,)), atol=1e-5))
         self.assertTrue(mx.allclose(y.var(axis=(0, 1, 2)), mx.ones((6,)), atol=1e-2))
+
+    def test_batch_norm_eval_skips_batch_stats(self):
+        bn = nn.BatchNorm(2, track_running_stats=True)
+        bn.eval()
+        with patch.object(bn, "_calc_stats", wraps=bn._calc_stats) as calc_stats:
+            mx.eval(bn(mx.ones((3, 2))))
+            calc_stats.assert_not_called()
 
     @unittest.skipIf(not has_torch, "requires Torch")
     def test_batch_norm_matches_torch(self):

@@ -401,15 +401,16 @@ class BatchNorm(Module):
 
         # Calculate the mean and variance used to normalize the input x. If we
         # are in training mode update the running stats if needed.
-        mean, var = self._calc_stats(x)
-        if self.training and self.track_running_stats:
-            mu = self.momentum
-            _, running_var = self._calc_stats(x, ddof=1)
-            self.running_mean = (1 - mu) * self.running_mean + mu * mean
-            self.running_var = (1 - mu) * self.running_var + mu * running_var
-        elif self.track_running_stats:
+        if not self.training and self.track_running_stats:
             mean = self.running_mean
             var = self.running_var
+        else:
+            mean, var = self._calc_stats(x)
+            if self.track_running_stats:
+                mu = self.momentum
+                _, running_var = self._calc_stats(x, ddof=1)
+                self.running_mean = (1 - mu) * self.running_mean + mu * mean
+                self.running_var = (1 - mu) * self.running_var + mu * running_var
 
         x = (x - mean) * mx.rsqrt(var + self.eps)
         return (self.weight * x + self.bias) if "weight" in self else x
