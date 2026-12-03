@@ -351,7 +351,7 @@ Load command 10
         self.assertIn("nanobind_add_module(", cmake)
         self.assertIn("cmake_minimum_required(VERSION 3.25)", cmake)
         self.assertIn(
-            "find_package(Python 3.10 COMPONENTS "
+            "find_package(Python 3.11 COMPONENTS "
             "Interpreter Development.Module REQUIRED)",
             cmake,
         )

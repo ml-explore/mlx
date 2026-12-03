@@ -198,9 +198,7 @@ class CMakeBuild(build_ext):
             self.copy_tree(stubs_dir, extdir / "core")
 
     def _get_ext_dir(self, ext):
-        # Must be in this form due to bug in .resolve() only fixed in Python 3.10+
-        ext_fullpath = Path.cwd() / self.get_ext_fullpath(ext.name)  # type: ignore[no-untyped-call]
-        return ext_fullpath.parent.resolve()
+        return Path(self.get_ext_fullpath(ext.name)).parent.resolve()
 
 
 class MLXBdistWheel(bdist_wheel):
@@ -272,7 +270,7 @@ if __name__ == "__main__":
         include_package_data=True,
         package_dir=package_dir,
         zip_safe=False,
-        python_requires=">=3.10",
+        python_requires=">=3.11",
         ext_modules=[CMakeExtension("mlx.core")],
         cmdclass={
             "build_ext": CMakeBuild,

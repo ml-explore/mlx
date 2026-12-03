@@ -13,5 +13,5 @@ if __name__ == "__main__":
         cmdclass={"build_ext": extension.CMakeBuild},
         packages=[],
         zip_safe=False,
-        python_requires=">=3.10",
+        python_requires=">=3.11",
     )
