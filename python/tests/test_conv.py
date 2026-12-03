@@ -19,6 +19,102 @@ except ImportError:
 
 
 class TestConv(mlx_tests.MLXTestCase):
+    def test_float64_precision(self):
+        value = 1 + 2**-30
+        x = mx.array(np.full((1, 1, 1, 1), value), dtype=mx.float64)
+        w = mx.array(np.ones((1, 1, 1, 1)), dtype=mx.float64)
+        y = mx.conv2d(x, w, stream=mx.cpu)
+        self.assertEqual(y.dtype, mx.float64)
+        self.assertEqual(y.item(), value)
+
+    def test_float64_conv(self):
+        value = 1 + 2**-30
+        for ndim, conv in enumerate((mx.conv1d, mx.conv2d, mx.conv3d), 1):
+            x_shape = (1,) + (5,) * ndim + (4,)
+            x_storage = np.arange(math.prod(x_shape)).reshape(x_shape) % 11 + 1
+            x_storage = x_storage * value
+            x_np = x_storage[..., ::2]
+
+            for groups, dilation, flip in product((1, 2), (1, 2), (False, True)):
+                if ndim == 3 and groups == 2:
+                    continue
+                with self.subTest(
+                    ndim=ndim, groups=groups, dilation=dilation, flip=flip
+                ):
+                    channels = 2 // groups
+                    w_shape = (2,) + (2,) * ndim + (2 * channels,)
+                    w_storage = np.arange(math.prod(w_shape), dtype=np.float64).reshape(
+                        w_shape
+                    )
+                    w_np = w_storage[..., ::2]
+                    output_size = 5 - dilation
+                    expected = np.zeros((1,) + (output_size,) * ndim + (2,))
+                    for corner in np.ndindex((2,) * ndim):
+                        window = tuple(
+                            slice(i * dilation, i * dilation + output_size)
+                            for i in corner
+                        )
+                        tap = tuple(1 - i for i in corner) if flip else corner
+                        for g in range(groups):
+                            c = slice(g * channels, (g + 1) * channels)
+                            expected[..., c] += (
+                                x_np[(slice(None), *window, c)]
+                                @ w_np[(c, *tap, slice(None))].T
+                            )
+
+                    with mx.stream(mx.cpu):
+                        x = mx.array(x_storage, dtype=mx.float64)[..., ::2]
+                        w = mx.array(w_storage, dtype=mx.float64)[..., ::2]
+                        if flip:
+                            y = mx.conv_general(
+                                x, w, kernel_dilation=dilation, groups=groups, flip=True
+                            )
+                        else:
+                            y = conv(x, w, dilation=dilation, groups=groups)
+                        self.assertEqual(y.dtype, mx.float64)
+                        np.testing.assert_array_equal(np.array(y), expected)
+
+    def test_float64_conv_transpose(self):
+        convs = (mx.conv_transpose1d, mx.conv_transpose2d, mx.conv_transpose3d)
+        for ndim, conv in enumerate(convs, 1):
+            with self.subTest(ndim=ndim):
+                kernel = np.arange(1, 2**ndim + 1).reshape((2,) * ndim)
+                signal = kernel * (1 + 2**-30)
+                x = mx.array(signal[None, ..., None], dtype=mx.float64)
+                w = mx.array(kernel[None, ..., None], dtype=mx.float64)
+                y = conv(x, w, stride=2, stream=mx.cpu)
+                self.assertEqual(y.dtype, mx.float64)
+                np.testing.assert_array_equal(
+                    np.array(y), np.kron(signal, kernel)[None, ..., None]
+                )
+
+    def test_float64_conv_grad(self):
+        value = 1 + 2**-30
+        with mx.stream(mx.cpu):
+            x = mx.array(np.array([[[1, 2], [3, 4], [5, 6]]]) * value, dtype=mx.float64)
+            w = mx.array(np.array([[[2], [3]], [[5], [7]]]) * value, dtype=mx.float64)
+
+            def loss(x, w):
+                return mx.conv1d(x, w, groups=2, dilation=2).sum()
+
+            dx, dw = mx.grad(loss, (0, 1))(x, w)
+            self.assertEqual(dx.dtype, mx.float64)
+            self.assertEqual(dw.dtype, mx.float64)
+            expected_dx = np.array([[[2, 5], [0, 0], [3, 7]]]) * value
+            expected_dw = np.array([[[1], [5]], [[2], [6]]]) * value
+            np.testing.assert_array_equal(np.array(dx), expected_dx)
+            np.testing.assert_array_equal(np.array(dw), expected_dw)
+
+            x = mx.array(np.arange(1, 10) * value, dtype=mx.float64).reshape(1, 3, 3, 1)
+            w = mx.array(np.arange(1, 5) * value, dtype=mx.float64).reshape(1, 2, 2, 1)
+            dx, dw = mx.grad(lambda x, w: mx.conv2d(x, w).sum(), (0, 1))(x, w)
+            self.assertEqual(dx.dtype, mx.float64)
+            self.assertEqual(dw.dtype, mx.float64)
+            expected_dx = np.array([[1, 3, 2], [4, 10, 6], [3, 7, 4]]) * value
+            expected_dw = np.array([[12, 16], [24, 28]]) * value
+            np.testing.assert_array_equal(np.array(dx), expected_dx[None, ..., None])
+            np.testing.assert_array_equal(np.array(dw), expected_dw[None, ..., None])
+
     def test_numpy_conv(self):
         for dtype in (
             "float16",
