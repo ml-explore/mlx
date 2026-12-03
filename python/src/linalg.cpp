@@ -733,4 +733,5 @@ void init_linalg(nb::module_& parent_module) {
       )pbdoc");
   // Array API standard aliases (https://data-apis.org/array-api/latest/).
   parent_module.attr("matrix_norm") = m.attr("norm");
+  m.attr("matrix_transpose") = parent_module.attr("matrix_transpose");
 }
