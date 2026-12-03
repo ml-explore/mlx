@@ -1,16 +1,14 @@
 // Copyright © 2026 Apple Inc.
 
 #include <stdexcept>
-#include <unordered_set>
 
 #include "mlx/memory.h"
+#include "mlx/small_unordered_set.h"
 
 namespace mlx::core {
 
 size_t get_array_buffer_size(const std::vector<array>& arrays) {
-  std::unordered_set<const void*> buffers;
-  buffers.reserve(arrays.size());
-
+  SmallUnorderedSet<const void*> buffers;
   size_t total = 0;
   for (const auto& arr : arrays) {
     if (arr.status() == array::Status::unscheduled) {
