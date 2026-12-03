@@ -6,7 +6,11 @@
 #include "doctest/doctest.h"
 
 #include <cmath>
+#include <condition_variable>
+#include <future>
 #include <limits>
+#include <mutex>
+#include <thread>
 #include <unordered_set>
 
 #include "mlx/config.h"
@@ -1178,4 +1182,68 @@ TEST_CASE("test compile recompute") {
   }
 
   check_close(outs, mlp_train_step({w1, w2, x, step}));
+}
+
+TEST_CASE("test cpp compile erase reaches every thread's cache") {
+  // C++ compile(ArrayFunction) caches traces in each calling thread's
+  // thread_local CompileCache keyed by the allocated ArrayFunction address.
+  // Destroying a compiled function created on one thread after calling it on
+  // another must erase its trace from the calling thread too, so address
+  // reuse cannot replay a stale trace.
+  std::mutex mtx;
+  std::condition_variable cv;
+  std::function<void()> job;
+  bool stop = false;
+
+  std::thread worker([&] {
+    auto init = array(0.0f);
+    eval(init + 0);
+    while (true) {
+      std::function<void()> current;
+      {
+        std::unique_lock lock(mtx);
+        cv.wait(lock, [&] { return stop || job != nullptr; });
+        if (stop) {
+          return;
+        }
+        current = std::move(job);
+      }
+      current();
+    }
+  });
+
+  auto run_on_worker = [&](std::function<float()> fn) {
+    std::promise<float> promise;
+    auto future = promise.get_future();
+    {
+      std::lock_guard lock(mtx);
+      job = [fn = std::move(fn), &promise]() mutable {
+        promise.set_value(fn());
+      };
+    }
+    cv.notify_one();
+    return future.get();
+  };
+
+  auto x = array(1.0f);
+  int wrong = 0;
+  for (int i = 0; i < 64; ++i) {
+    auto bias = array(static_cast<float>(i));
+    auto cfun = compile([bias](const std::vector<array>& inputs) {
+      return std::vector<array>{inputs[0] + bias};
+    });
+    float got = run_on_worker([&] { return cfun({x})[0].item<float>(); });
+    if (got != static_cast<float>(i) + 1.0f) {
+      ++wrong;
+    }
+  }
+
+  {
+    std::lock_guard lock(mtx);
+    stop = true;
+  }
+  cv.notify_one();
+  worker.join();
+
+  CHECK_EQ(wrong, 0);
 }

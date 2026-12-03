@@ -1,7 +1,9 @@
 // Copyright © 2023-2024 Apple Inc.
 
+#include <algorithm>
 #include <atomic>
 #include <cstdlib>
+#include <mutex>
 #include <shared_mutex>
 #include <sstream>
 #include <unordered_map>
@@ -427,14 +429,43 @@ ArrayFunction compile(ArrayFunction fun, bool shapeless /* false */) {
     // lifetime
     return detail::compile(std::move(fun), fun_id, shapeless);
   } else {
-    auto cleanup = [cache = detail::compile_cache()](auto* p) {
-      detail::compile_erase(cache, reinterpret_cast<std::uintptr_t>(p));
+    struct TrackedCaches {
+      std::mutex mtx;
+      std::vector<detail::CompileCacheWeakPtr> caches;
+
+      void add(detail::CompileCacheWeakPtr cache) {
+        std::lock_guard lock(mtx);
+        std::erase_if(caches, [](const auto& c) { return c.expired(); });
+        auto same = [&cache](const auto& c) {
+          return !c.owner_before(cache) && !cache.owner_before(c);
+        };
+        if (std::none_of(caches.begin(), caches.end(), same)) {
+          caches.push_back(std::move(cache));
+        }
+      }
+
+      void erase_all(std::uintptr_t id) {
+        std::vector<detail::CompileCacheWeakPtr> copy;
+        {
+          std::lock_guard lock(mtx);
+          std::swap(copy, caches);
+        }
+        for (const auto& c : copy) {
+          detail::compile_erase(c, id);
+        }
+      }
+    };
+    auto tracked = std::make_shared<TrackedCaches>();
+    auto cleanup = [tracked](auto* p) {
+      tracked->erase_all(reinterpret_cast<std::uintptr_t>(p));
       delete p;
     };
     auto pfun = std::shared_ptr<ArrayFunction>(new ArrayFunction{fun}, cleanup);
     fun_id = reinterpret_cast<std::uintptr_t>(pfun.get());
     return detail::compile(
-        [pfun = std::move(pfun)](const auto& inputs) {
+        [pfun = std::move(pfun),
+         tracked = std::move(tracked)](const auto& inputs) {
+          tracked->add(detail::compile_cache());
           return (*pfun)(inputs);
         },
         fun_id,
