@@ -1,8 +1,13 @@
-# Copyright © 2023-2024 Apple Inc.
+# Copyright © 2023-2026 Apple Inc.
 
 import math
 import os
+import subprocess
+import sys
+import tempfile
+import textwrap
 import unittest
+from pathlib import Path
 
 import mlx.core as mx
 import mlx_tests
@@ -1357,6 +1362,120 @@ class TestFast(mlx_tests.MLXTestCase):
         mx.eval(out_a, out_b)
         self.assertTrue(mx.array_equal(out_a, a * 2.0))
         self.assertTrue(mx.array_equal(out_b, a + 100.0))
+
+    @unittest.skipIf(not mx.cuda.is_available(), "CUDA is not available")
+    def test_cuda_kernel_disk_cache(self):
+        code = textwrap.dedent(
+            r"""
+            import sys
+            import mlx.core as mx
+
+            def check_kernel(name="disk_cache", factor=1):
+                kernel = mx.fast.cuda_kernel(
+                    name=name, input_names=["inp"], output_names=["out"],
+                    header='#include "' + sys.argv[1] + '"\n',
+                    source=("auto i = threadIdx.x; "
+                            f"out[i] = inp[i] * CACHE_VALUE * {factor};"),
+                )
+                a = mx.array(list(range(32)), dtype=mx.float32)
+                out = kernel(
+                    inputs=[a], output_shapes=[a.shape], output_dtypes=[a.dtype],
+                    grid=(32, 1, 1), threadgroup=(32, 1, 1), stream=mx.gpu,
+                )[0]
+                assert out.tolist() == [i * 2.0 * factor for i in range(32)]
+            """
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            header = root / "cache_value.h"
+            header.write_text("#define CACHE_VALUE 2.0f\n")
+            cache = root / "ptx_\U0001f4be"
+            env = dict(os.environ, MLX_PTX_CACHE_DIR=str(cache))
+
+            def command(call="check_kernel()"):
+                return [sys.executable, "-c", code + call, header.as_posix()]
+
+            def run(call="check_kernel()", enabled="1"):
+                result = subprocess.run(
+                    command(call),
+                    env=dict(env, MLX_CUDA_CACHE_CUSTOM_KERNELS=enabled),
+                    capture_output=True,
+                    text=True,
+                    timeout=90,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+            run(enabled="0")
+            self.assertFalse(list(cache.rglob("custom_kernel*.ptx")))
+            run(
+                textwrap.dedent(
+                    """
+                    check_kernel("before_scope")
+                    with mx.config.scoped_update(MLX_CUDA_CACHE_CUSTOM_KERNELS=1):
+                        check_kernel()
+                    check_kernel("after_scope")
+                    """
+                ),
+                enabled="0",
+            )
+            files = list(cache.rglob("custom_kernel*.ptx"))
+            self.assertEqual(len(files), 1)
+            ptx = files[0]
+            self.assertRegex(ptx.name, r"^custom_kernel_disk_cache_.*_sm\d+")
+            names = ptx.with_suffix(".txt")
+            original = ptx.read_bytes()
+            original_names = names.read_bytes()
+
+            # A cache hit must work without compiling the external header again.
+            header.write_text("#error Cache entry was not reused\n")
+            run()
+            header.write_text("#define CACHE_VALUE 2.0f\n")
+
+            for case, path, data in [
+                ("empty image", ptx, b""),
+                ("short image", ptx, original[:-1]),
+                ("invalid PTX", ptx, b"// empty PTX\n".ljust(len(original))),
+                ("empty names", names, b""),
+                ("legacy names", names, original_names.split(b"\n", 1)[1]),
+                ("malformed name", names, original_names.split(b"\t")[0] + b"\n"),
+                (
+                    "missing CUDA symbol",
+                    names,
+                    original_names.rsplit(b"\t", 1)[0] + b"\tmissing_kernel\n",
+                ),
+            ]:
+                with self.subTest(case=case):
+                    path.write_bytes(data)
+                    run()
+                    self.assertEqual(ptx.read_bytes(), original)
+                    self.assertEqual(names.read_bytes(), original_names)
+
+            # The same kernel name with a different source gets its own entry.
+            run("check_kernel(factor=2)")
+            self.assertEqual(len(list(cache.rglob("custom_kernel*.ptx"))), 2)
+
+            ptx.unlink()
+            processes = [
+                subprocess.Popen(
+                    command(),
+                    env=dict(env, MLX_CUDA_CACHE_CUSTOM_KERNELS="1"),
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                for _ in range(2)
+            ]
+            try:
+                for process in processes:
+                    _, stderr = process.communicate(timeout=90)
+                    self.assertEqual(process.returncode, 0, stderr)
+            finally:
+                for process in processes:
+                    if process.poll() is None:
+                        process.kill()
+                        process.communicate()
+            self.assertEqual(ptx.read_bytes(), original)
+            self.assertFalse(list(cache.rglob("*.tmp*")))
 
     @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
     def test_custom_metal_kernel_math_mode(self):

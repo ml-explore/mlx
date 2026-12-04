@@ -1,7 +1,8 @@
-// Copyright © 2025 Apple Inc.
+// Copyright © 2025-2026 Apple Inc.
 
 #include "mlx/backend/cuda/jit_module.h"
 #include "mlx/backend/cuda/device.h"
+#include "mlx/io/load.h"
 #include "mlx/version.h"
 
 #include "cuda_jit_sources.h"
@@ -111,8 +112,13 @@ const std::vector<std::string>& include_path_args() {
 const std::filesystem::path& ptx_cache_dir() {
   static std::filesystem::path cache = []() -> std::filesystem::path {
     std::filesystem::path cache;
-    if (auto c = std::getenv("MLX_PTX_CACHE_DIR"); c) {
-      cache = c;
+#if defined(_WIN32)
+    auto dir = _wgetenv(L"MLX_PTX_CACHE_DIR");
+#else
+    auto dir = std::getenv("MLX_PTX_CACHE_DIR");
+#endif
+    if (dir) {
+      cache = dir;
     } else {
       cache =
           std::filesystem::temp_directory_path() / "mlx" / version() / "ptx";
@@ -129,12 +135,6 @@ const std::filesystem::path& ptx_cache_dir() {
     }
 #endif
 
-    if (!std::filesystem::exists(cache)) {
-      std::error_code error;
-      if (!std::filesystem::create_directories(cache, error)) {
-        return std::filesystem::path();
-      }
-    }
     return cache;
   }();
   return cache;
@@ -143,7 +143,8 @@ const std::filesystem::path& ptx_cache_dir() {
 std::filesystem::path get_ptx_path(
     const std::filesystem::path& cache_dir,
     const std::string& module_name) {
-  constexpr int max_file_name_length = 245;
+  // Headroom below the 255-byte limit for the signature suffix and ".ptx".
+  constexpr int max_file_name_length = 220;
   if (module_name.size() <= max_file_name_length) {
     return cache_dir / (module_name + ".ptx");
   }
@@ -170,26 +171,35 @@ bool read_cached_ptx(
   }
 
   auto ptx_path = get_ptx_path(cache_dir, module_name);
-  std::error_code error;
-  auto ptx_size = std::filesystem::file_size(ptx_path, error);
-  if (error) {
+  std::ifstream ptx_file(ptx_path, std::ios::binary | std::ios::ate);
+  std::streamoff ptx_size = ptx_file.tellg();
+  if (ptx_size <= 0 || !ptx_file.seekg(0)) {
     return false;
   }
-  std::ifstream ptx_file(ptx_path, std::ios::binary);
-  if (!ptx_file.good()) {
-    return false;
-  }
-  ptx.resize(ptx_size);
-  ptx_file.read(ptx.data(), ptx_size);
-
   std::ifstream txt_file(ptx_path.replace_extension(".txt"), std::ios::binary);
   std::string line;
+  // The CUDA loader takes a pointer without a size. Reject a short image first.
+  if (!std::getline(txt_file, line) || line != std::to_string(ptx_size)) {
+    return false;
+  }
+  std::string cached_ptx(ptx_size, '\0');
+  if (!ptx_file.read(cached_ptx.data(), ptx_size)) {
+    return false;
+  }
+
+  std::vector<std::pair<std::string, std::string>> cached_kernels;
   while (std::getline(txt_file, line)) {
     auto tab = line.find('\t');
-    if (tab != std::string::npos) {
-      ptx_kernels.emplace_back(line.substr(0, tab), line.substr(tab + 1));
+    if (tab == std::string::npos || tab == 0 || tab + 1 == line.size()) {
+      return false;
     }
+    cached_kernels.emplace_back(line.substr(0, tab), line.substr(tab + 1));
   }
+  if (txt_file.bad() || cached_kernels.empty()) {
+    return false;
+  }
+  ptx = std::move(cached_ptx);
+  ptx_kernels = std::move(cached_kernels);
   return true;
 }
 
@@ -206,25 +216,33 @@ void write_cached_ptx(
 
   auto ptx_path = get_ptx_path(cache_dir, module_name);
 
-  // Ensure that the directory exists
-  auto parent = ptx_path.parent_path();
-  if (parent != cache_dir) {
-    std::filesystem::create_directories(parent);
-  }
-
-  // Write the compiled code and mangled names
-  std::ofstream ptx_file(ptx_path, std::ios::binary);
-  if (!ptx.empty()) {
-    ptx_file.write(&ptx.front(), ptx.size());
-  }
-  std::ofstream txt_file(ptx_path.replace_extension(".txt"), std::ios::binary);
+  std::ostringstream names;
+  names << ptx.size() << '\n';
   for (const auto& [name, mangled] : ptx_kernels) {
-    txt_file << name << "\t" << mangled << std::endl;
+    names << name << "\t" << mangled << '\n';
   }
 
-  // Write the generated code
-  std::ofstream source_file(ptx_path.replace_extension(".cu"));
-  source_file << source_code;
+  try {
+    std::filesystem::create_directories(ptx_path.parent_path());
+    auto write = [](const std::filesystem::path& path,
+                    const std::string& data) {
+      io::write_and_replace(path, [&](const std::filesystem::path& tmp) {
+        std::ofstream file;
+        file.exceptions(std::ios::failbit | std::ios::badbit);
+        file.open(tmp, std::ios::binary);
+        file.write(data.data(), data.size());
+        file.close();
+      });
+    };
+    // Publish the executable last, after its names and diagnostic source.
+    auto path = ptx_path;
+    write(path.replace_extension(".txt"), names.str());
+    write(path.replace_extension(".cu"), source_code);
+    write(ptx_path, ptx);
+  } catch (const std::filesystem::filesystem_error&) {
+    // A cache write failure does not prevent using the compiled kernel.
+  } catch (const std::ios_base::failure&) {
+  }
 }
 
 // Return if |device|'s version is not newer than |major|.|minor| version.
@@ -377,35 +395,49 @@ void compile(
   }
 }
 
-void load_module(
+} // namespace
+
+bool JitModule::load(
     const std::string& module_name,
     const std::string& ptx,
     const std::vector<std::pair<std::string, std::string>>& ptx_kernels,
-    CUmodule& module_,
-    std::unordered_map<std::string, std::tuple<CUfunction, bool, uint32_t>>&
-        kernels) {
+    bool from_cache) {
   // Load module.
   char jit_log[4089] = {};
   CUjit_option options[] = {
       CU_JIT_ERROR_LOG_BUFFER, CU_JIT_ERROR_LOG_BUFFER_SIZE_BYTES};
   void* values[] = {jit_log, reinterpret_cast<void*>(std::size(jit_log) - 1)};
+  CUmodule module;
   CUresult jit_result = cuModuleLoadDataEx(
-      &module_, ptx.data(), std::size(options), options, values);
+      &module, ptx.data(), std::size(options), options, values);
   if (jit_result != CUDA_SUCCESS) {
+    if (from_cache &&
+        (jit_result == CUDA_ERROR_INVALID_IMAGE ||
+         jit_result == CUDA_ERROR_INVALID_PTX ||
+         jit_result == CUDA_ERROR_UNSUPPORTED_PTX_VERSION ||
+         jit_result == CUDA_ERROR_NO_BINARY_FOR_GPU)) {
+      return false;
+    }
     throw std::runtime_error(
         fmt::format(
             "Failed to load compiled {} kernel: {}.", module_name, jit_log));
   }
+  module_.reset(module);
 
   // Load kernels.
   for (const auto& [name, mangled] : ptx_kernels) {
     CUfunction kernel;
-    CHECK_CUDA_ERROR(cuModuleGetFunction(&kernel, module_, mangled.c_str()));
-    kernels[name] = std::make_tuple(kernel, false, 0);
+    auto result = cuModuleGetFunction(&kernel, module, mangled.c_str());
+    if (from_cache && result == CUDA_ERROR_NOT_FOUND) {
+      kernels_.clear();
+      module_.reset();
+      return false;
+    }
+    check_cuda_error("cuModuleGetFunction", result);
+    kernels_[name] = std::make_tuple(kernel, false, 0);
   }
+  return true;
 }
-
-} // namespace
 
 JitModule::JitModule(
     Device& device,
@@ -416,33 +448,28 @@ JitModule::JitModule(
   std::string ptx;
   std::vector<std::pair<std::string, std::string>> ptx_kernels;
 
-  // Try to load them from the file cache
-  if (!read_cached_ptx(ptx_cache_dir(), module_name, ptx, ptx_kernels)) {
-    auto [precompiled, source_code, kernel_names] = builder();
-
-    // Get the PTX or cubin
-    if (precompiled) {
-      ptx = std::move(source_code);
-      for (auto& name : kernel_names) {
-        ptx_kernels.emplace_back(name, name);
-      }
-    } else {
-      compile(device, module_name, source_code, kernel_names, ptx, ptx_kernels);
+  if (use_disk_cache &&
+      read_cached_ptx(ptx_cache_dir(), module_name, ptx, ptx_kernels)) {
+    if (load(module_name, ptx, ptx_kernels, true)) {
+      return;
     }
-
-    // If requested save them in the file cache for the next launch
-    if (use_disk_cache) {
-      write_cached_ptx(
-          ptx_cache_dir(), module_name, ptx, ptx_kernels, source_code);
-    }
+    ptx_kernels.clear();
   }
 
-  // Load the module
-  load_module(module_name, ptx, ptx_kernels, module_, kernels_);
-}
-
-JitModule::~JitModule() {
-  CHECK_CUDA_ERROR(cuModuleUnload(module_));
+  auto [precompiled, source_code, kernel_names] = builder();
+  if (precompiled) {
+    ptx = std::move(source_code);
+    for (auto& name : kernel_names) {
+      ptx_kernels.emplace_back(name, name);
+    }
+  } else {
+    compile(device, module_name, source_code, kernel_names, ptx, ptx_kernels);
+  }
+  load(module_name, ptx, ptx_kernels, false);
+  if (use_disk_cache) {
+    write_cached_ptx(
+        ptx_cache_dir(), module_name, ptx, ptx_kernels, source_code);
+  }
 }
 
 std::pair<CUfunction, uint32_t> JitModule::get_kernel_and_dims(
@@ -472,6 +499,27 @@ CUfunction JitModule::get_kernel(
     const std::string& kernel_name,
     std::function<void(CUfunction)> configure_kernel) {
   return get_kernel_and_dims(kernel_name, std::move(configure_kernel)).first;
+}
+
+std::string jit_cache_signature(Device& device) {
+  static auto signature = [] {
+    int major, minor;
+    CHECK_NVRTC_ERROR(nvrtcVersion(&major, &minor));
+    std::string inputs =
+        fmt::format("{}_{}_{}_{}", version(), major, minor, CUDART_VERSION);
+    for (const auto* header : g_headers) {
+      inputs += header;
+    }
+    for (const auto& path : include_path_args()) {
+      inputs += path;
+    }
+    return std::hash<std::string>{}(inputs);
+  }();
+  return fmt::format(
+      "sm{}{}_{:x}",
+      device.compute_capability_major(),
+      device.compute_capability_minor(),
+      signature);
 }
 
 JitModule& get_jit_module(

@@ -1,4 +1,4 @@
-// Copyright © 2025 Apple Inc.
+// Copyright © 2025-2026 Apple Inc.
 
 #pragma once
 
@@ -8,6 +8,8 @@
 #include "mlx/backend/cuda/device/config.h"
 
 #include <deque>
+#include <memory>
+#include <type_traits>
 #include <unordered_map>
 #include <utility>
 #include <variant>
@@ -92,7 +94,6 @@ class JitModule {
       const std::string& module_name,
       const KernelBuilder& builder,
       bool use_disk_cache);
-  ~JitModule();
 
   JitModule(const JitModule&) = delete;
   JitModule& operator=(const JitModule&) = delete;
@@ -105,10 +106,18 @@ class JitModule {
       std::function<void(CUfunction)> configure_kernel = nullptr);
 
  private:
-  CUmodule module_{nullptr};
+  bool load(
+      const std::string& module_name,
+      const std::string& ptx,
+      const std::vector<std::pair<std::string, std::string>>& ptx_kernels,
+      bool from_cache);
+  std::unique_ptr<std::remove_pointer_t<CUmodule>, decltype(&cuModuleUnload)>
+      module_{nullptr, cuModuleUnload};
   std::unordered_map<std::string, std::tuple<CUfunction, bool, uint32_t>>
       kernels_;
 };
+
+std::string jit_cache_signature(Device& device);
 
 JitModule& get_jit_module(
     Device& device,
