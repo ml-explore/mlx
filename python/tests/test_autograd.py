@@ -1890,10 +1890,13 @@ class TestAutograd(mlx_tests.MLXTestCase):
             mx.eval(mx.grad(loss)(x, n))
             return mx.get_peak_memory() - base
 
+        # The CUDA backend keeps every buffer of a batched graph alive until the
+        # graph finishes, so peak memory only grows linearly with the number of
+        # blocks once that window is full. Compare two sizes past it.
         input_bytes = H * L * D * 4
         mask_bytes = H * L * L
-        growth = peak_memory(16) - peak_memory(4)
-        self.assertLess(growth, 12 * (input_bytes + mask_bytes // 2))
+        growth = peak_memory(128) - peak_memory(64)
+        self.assertLess(growth, 64 * (input_bytes + mask_bytes // 2))
 
     def test_checkpoint_random_state_advances_as_without(self):
         x = mx.ones((8,))
