@@ -843,12 +843,15 @@ class Cosh : public UnaryPrimitive {
 
 class CustomTransforms : public Primitive {
  public:
+  // `vjp` receives the primals, the cotangents, the indices of the primals
+  // whose vjps are needed and the outputs, and returns those vjps.
   explicit CustomTransforms(
       Stream stream,
       int num_outputs,
       std::function<std::vector<array>(
           const std::vector<array>&,
           const std::vector<array>&,
+          const std::vector<int>&,
           const std::vector<array>&)> vjp,
       std::function<std::vector<array>(
           const std::vector<array>&,
@@ -883,6 +886,7 @@ class CustomTransforms : public Primitive {
   std::function<std::vector<array>(
       const std::vector<array>&,
       const std::vector<array>&,
+      const std::vector<int>&,
       const std::vector<array>&)>
       vjp_fun_;
   std::function<std::vector<array>(
@@ -910,6 +914,13 @@ class Depends : public Primitive {
       const std::vector<array>& cotan,
       const std::vector<int>& argnums,
       const std::vector<array>& outputs) override;
+
+  // The outputs are the leading inputs but their number is not stored, so the
+  // tangent of every input is returned and the caller keeps one per output.
+  std::vector<array> jvp(
+      const std::vector<array>& primals,
+      const std::vector<array>& tangents,
+      const std::vector<int>& argnums) override;
 
   DEFINE_NAME(Depends);
 

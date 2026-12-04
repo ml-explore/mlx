@@ -18,6 +18,14 @@ class MLX_API KeySequence {
   void seed(uint64_t seed);
   array next(StreamOrDevice s = {});
 
+  // The key that the next call to `next` splits.
+  const array& state() const {
+    return key_;
+  }
+  void set_state(array key) {
+    key_ = std::move(key);
+  }
+
   // Each thread has its own random key to avoid race condition.
   static KeySequence& default_() {
     static thread_local KeySequence ks(default_seed());
