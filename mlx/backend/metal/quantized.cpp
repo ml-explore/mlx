@@ -2362,6 +2362,72 @@ void dispatch_qmv(
       mode);
 }
 
+// Before M3, a float16 or bfloat16 GEMM on the dequantized weight is faster
+// from about 200 rows. The weight goes in a temporary: at most 2^26 elements.
+bool use_dequantized_qmm(
+    QuantizationMode mode,
+    bool non_batched,
+    Dtype dtype,
+    int M,
+    int N,
+    int K,
+    metal::Device& d) {
+  return non_batched && (mode == QuantizationMode::Affine) &&
+      (dtype == float16 || dtype == bfloat16) && (M >= 256) &&
+      (int64_t(N) * K <= (int64_t(1) << 26)) && (d.get_architecture_gen() < 15);
+}
+
+void dequantized_qmm(
+    const array& x,
+    const array& w,
+    const array& scales,
+    const array& biases,
+    array& out,
+    bool transpose,
+    int group_size,
+    int bits,
+    int M,
+    int N,
+    int K,
+    metal::Device& d,
+    const Stream& s) {
+  // Dequantize the weight into a temporary and run the dense GEMM on it.
+  auto w_shape = transpose ? Shape{N, K} : Shape{K, N};
+  array w_dense(w_shape, x.dtype(), nullptr, {});
+  w_dense.set_data(allocator::malloc(w_dense.nbytes()));
+  std::vector<array> outputs = {w_dense};
+  quantize_impl(
+      {w, scales, biases},
+      outputs,
+      QuantizationMode::Affine,
+      group_size,
+      bits,
+      /* dequantize = */ true,
+      s);
+  std::vector<array> copies = {w_dense};
+  steel_matmul_regular(
+      /* const Stream& s = */ s,
+      /* Device& d = */ d,
+      /* const array& a = */ x,
+      /* const array& b = */ w_dense,
+      /* array& c = */ out,
+      /* int M = */ M,
+      /* int N = */ N,
+      /* int K = */ K,
+      /* int batch_size_out = */ 1,
+      /* int lda = */ K,
+      /* int ldb = */ transpose ? K : N,
+      /* int ldd = */ N,
+      /* bool transpose_a = */ false,
+      /* bool transpose_b = */ transpose,
+      /* std::vector<array>& copies = */ copies,
+      /* Shape batch_shape = */ {1},
+      /* Strides batch_strides = */ {0},
+      /* int64_t A_batch_strides = */ int64_t(M) * K,
+      /* int64_t B_batch_strides = */ int64_t(N) * K,
+      /* int64_t matrix_stride_out = */ int64_t(M) * N);
+}
+
 // Routes a product with transposed quantized weights by its number of rows.
 void dispatch_qmm_t(
     const array& x,
@@ -2479,6 +2545,24 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   int K = x.shape(-1);
   int M = non_batched ? x.size() / K : x.shape(-2);
   int N = out.shape(-1);
+
+  if (use_dequantized_qmm(mode_, non_batched, x.dtype(), M, N, K, d)) {
+    dequantized_qmm(
+        x,
+        w,
+        scales,
+        *biases,
+        out,
+        transpose_,
+        group_size_,
+        bits_,
+        M,
+        N,
+        K,
+        d,
+        s);
+    return;
+  }
 
   if (transpose_) {
     dispatch_qmm_t(
