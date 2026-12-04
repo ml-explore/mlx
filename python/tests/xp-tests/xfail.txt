@@ -172,26 +172,8 @@ array_api_tests/test_operators_and_elementwise_functions.py::test_asin
 array_api_tests/test_operators_and_elementwise_functions.py::test_atan
 
 ## Other failures
-### wraps shift counts instead of returning zero for shifts >= the integer width
-array_api_tests/test_operators_and_elementwise_functions.py::test_bitwise_left_shift[bitwise_left_shift(x1, x2)]
-### wraps shift counts instead of returning zero for shifts >= the integer width
-array_api_tests/test_operators_and_elementwise_functions.py::test_bitwise_left_shift[__lshift__(x1, x2)]
-### wraps shift counts instead of returning zero for shifts >= the integer width
-array_api_tests/test_operators_and_elementwise_functions.py::test_bitwise_left_shift[__ilshift__(x1, x2)]
-### wraps shift counts instead of returning zero for shifts >= the integer width
-array_api_tests/test_operators_and_elementwise_functions.py::test_bitwise_right_shift[__rshift__(x1, x2)]
-### wraps shift counts instead of returning zero for shifts >= the integer width
-array_api_tests/test_operators_and_elementwise_functions.py::test_bitwise_right_shift[__irshift__(x1, x2)]
-### wraps shift counts instead of returning zero for shifts >= the integer width
-array_api_tests/test_operators_and_elementwise_functions.py::test_divide[divide(x1, x2)]
-### wraps shift counts instead of returning zero for shifts >= the integer width
-array_api_tests/test_operators_and_elementwise_functions.py::test_divide[__truediv__(x1, x2)]
-### wraps shift counts instead of returning zero for shifts >= the integer width
-array_api_tests/test_operators_and_elementwise_functions.py::test_divide[__itruediv__(x1, x2)]
 ### truncates toward zero instead of flooring negative results
 array_api_tests/test_operators_and_elementwise_functions.py::test_log1p
-### does not accept a scalar argument
-array_api_tests/test_operators_and_elementwise_functions.py::test_binary_with_scalars_real[atan2]
 
 # test_inspection_functions.py
 ## Missing arguments
