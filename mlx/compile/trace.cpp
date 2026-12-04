@@ -198,6 +198,11 @@ std::vector<array> compile_replace(
             a.dtype(),
             a.primitive_ptr(),
             std::move(real_inputs));
+        // Keep the backward mark of the trace, as compile_dfs does: eval reads
+        // it, e.g. to start a CUDA graph before a backward collective. The
+        // constructor already marks arrays made during a backward pass (a
+        // nested compiled function called in a vjp), so keep that too.
+        real_a.set_backward(real_a.is_backward() || a.is_backward());
         trace_to_real.insert({a.id(), std::move(real_a)});
       } else {
         // Ensure the order is correct for multi-output primitives
@@ -217,6 +222,8 @@ std::vector<array> compile_replace(
         auto real_out = array::make_arrays(
             std::move(shapes), types, a.primitive_ptr(), real_inputs);
         for (int i = 0; i < trace_out.size(); ++i) {
+          real_out[i].set_backward(
+              real_out[i].is_backward() || trace_out[i].is_backward());
           trace_to_real.insert({trace_out[i].id(), std::move(real_out[i])});
         }
       }

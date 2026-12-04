@@ -112,6 +112,13 @@ class MLX_API CommandEncoder {
   void add_completed_handler(std::function<void()> task);
   bool needs_commit();
   void commit();
+  // Whether the graph being recorded holds a collective.
+  bool graph_has_collective() const {
+    return graph_has_collective_;
+  }
+  void mark_collective() {
+    graph_has_collective_ = true;
+  }
   void synchronize();
 #ifndef NDEBUG
   void verify_graph(const char* primitive_name);
@@ -126,8 +133,12 @@ class MLX_API CommandEncoder {
   }
 
  private:
-  cudaGraphNode_t add_kernel_node_raw(const cudaKernelNodeParams& params);
-  CUgraphNode add_kernel_node_raw(const CUDA_KERNEL_NODE_PARAMS& params);
+  cudaGraphNode_t add_kernel_node_raw(
+      const cudaKernelNodeParams& params,
+      const std::string& node_type);
+  CUgraphNode add_kernel_node_raw(
+      const CUDA_KERNEL_NODE_PARAMS& params,
+      const std::string& node_type);
 
   struct GraphNode {
     cudaGraphNode_t node;
@@ -168,6 +179,7 @@ class MLX_API CommandEncoder {
 
   int node_count_{0};
   size_t bytes_in_graph_{0};
+  bool graph_has_collective_{false};
   int max_ops_per_graph_;
   int max_mb_per_graph_;
 

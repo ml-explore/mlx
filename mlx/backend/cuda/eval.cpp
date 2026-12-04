@@ -6,13 +6,46 @@
 #include "mlx/backend/cuda/cudnn_utils.h"
 #include "mlx/backend/cuda/cusolver_utils.h"
 #include "mlx/backend/cuda/event.h"
+#include "mlx/distributed/primitives.h"
 #include "mlx/primitives.h"
 #include "mlx/scheduler.h"
 #include "mlx/utils.h"
 
+#include <cstdlib>
+
 #include <nvtx3/nvtx3.hpp>
 
 namespace mlx::core::gpu {
+
+namespace {
+
+// Whether to start a new CUDA graph before a collective.
+//
+// A CUDA graph orders its nodes only by their inputs, and the graphs of a
+// stream run one after another. So:
+// - Two collectives that do not depend on each other can run in either order,
+//   or at once, when they share a graph, and NCCL deadlocks. A graph never
+//   gets a second collective.
+// - A collective overlaps only the work of its own graph that does not depend
+//   on it. The collectives of the backward (e.g. the FSDP gradient
+//   reduce-scatters) are read only at the end of the step, so they start a
+//   graph, and the backward recorded after them runs alongside them.
+//
+// MLX_CUDA_COLLECTIVE_GRAPH_CUT=0 turns this off.
+bool cut_before_collective(const array& arr, const cu::CommandEncoder& enc) {
+  static bool enabled = [] {
+    const char* v = std::getenv("MLX_CUDA_COLLECTIVE_GRAPH_CUT");
+    return v == nullptr || std::atoi(v) != 0;
+  }();
+  return enabled && (arr.is_backward() || enc.graph_has_collective());
+}
+
+bool is_collective(const array& arr) {
+  return dynamic_cast<const distributed::DistPrimitive*>(&arr.primitive()) !=
+      nullptr;
+}
+
+} // namespace
 
 void init() {
   // Force initialization of CUDA, so CUDA runtime get destroyed last.
@@ -47,6 +80,15 @@ void eval(array& arr) {
   // pools, language runtimes that migrate work across OS threads).
   cu::device(arr.primitive().stream().device).make_current();
   auto outputs = arr.outputs();
+  auto& stream = arr.primitive().stream();
+  auto& encoder = cu::get_command_encoder(stream);
+  bool collective = is_collective(arr);
+  if (collective && cut_before_collective(arr, encoder)) {
+    // Not counted as a scheduler task (like finalize): counted, it keeps the
+    // in-flight count above the limit, and wait_for_capacity commits again
+    // right after the collective, which then runs alone in its graph.
+    encoder.commit();
+  }
   {
     // If the array is a tracer hold a reference
     // to its inputs so they don't get donated
@@ -56,9 +98,10 @@ void eval(array& arr) {
     }
     arr.primitive().eval_gpu(arr.inputs(), outputs);
   }
+  if (collective) {
+    encoder.mark_collective();
+  }
 
-  auto& stream = arr.primitive().stream();
-  auto& encoder = cu::get_command_encoder(stream);
   // Keep used buffers alive until kernel finishes running.
   for (auto& in : arr.inputs()) {
     // Except for the donated one.
