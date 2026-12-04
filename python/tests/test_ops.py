@@ -5114,6 +5114,37 @@ class TestOps(mlx_tests.MLXTestCase):
         e = mx.empty_like(x, dtype=mx.float32)
         self.assertEqual(e.dtype, mx.float32)
 
+    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
+    def test_metal_sort_merge_buffer(self):
+        cases = [((2, 3, n), -1, np.float16) for n in (2048, 2049, 4096)]
+        cases += [((2, 3, 2049), 1, np.float16), ((0, 2049), -1, np.float16)]
+        cases.append(((2, 3, 4096), -1, np.int64))
+        with mx.stream(mx.gpu), mx.config.scoped_update(MLX_MAX_OPS_PER_BUFFER=1):
+            for shape, axis, dtype in cases:
+                data = (np.arange(np.prod(shape)).reshape(shape) % 17).astype(dtype)
+                if dtype == np.float16:
+                    data[..., ::101] = np.nan
+                x = mx.array(data)
+                if axis == 1:
+                    x, data = x.swapaxes(1, 2), data.swapaxes(1, 2)
+
+                expected = np.sort(data, axis=axis)
+                out = mx.sort(x, axis=axis) + 1
+                np.testing.assert_array_equal(np.asarray(out), expected + 1)
+                indices = mx.argsort(x, axis=axis)
+                out = mx.take_along_axis(x, indices, axis=axis)
+                np.testing.assert_array_equal(np.asarray(out), expected)
+
+                kth = x.shape[axis] // 2
+                indices = mx.argpartition(x, kth, axis=axis)
+                out = mx.take_along_axis(x, indices, axis=axis)
+                cuts = (kth, kth + 1)
+                expected_parts = np.split(expected, cuts, axis)
+                for result in (mx.partition(x, kth, axis=axis), out):
+                    parts = np.split(np.asarray(result), cuts, axis)
+                    for part, ref in zip(parts, expected_parts):
+                        np.testing.assert_array_equal(np.sort(part, axis=axis), ref)
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()
