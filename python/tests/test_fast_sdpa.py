@@ -2361,6 +2361,49 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                 self.assertTrue(mx.all(grads[0][..., 0, :] != 0))
                 self.assertTrue(mx.all(grads[0][..., 1, :] == 0))
 
+    @unittest.skipIf(not mx.metal.is_available(), "Metal kernel path only")
+    def test_sdpa_two_pass_partial_range(self):
+        if mx.default_device() != mx.gpu:
+            self.skipTest("requires GPU")
+        attend = mx.fast.scaled_dot_product_attention
+        for hq, hkv, length, dim, val in (
+            (2, 1, 4096, 128, 16384),
+            (2, 1, 4096, 128, -16384),
+            (32, 4, 4096, 512, 16384),
+            (32, 4, 8192, 128, 16384),
+        ):
+            with self.subTest(hq=hq, hkv=hkv, length=length, dim=dim, val=val):
+                q = mx.zeros((1, hq, 1, dim), mx.float16)
+                k = mx.zeros((1, hkv, length, dim), mx.float16)
+                v = mx.full_like(k, val)
+                out = attend(q, k, v, scale=dim**-0.5, force_fused=True)
+                self.assertTrue(mx.array_equal(out, mx.full_like(q, val)))
+        fused = dict(scale=128**-0.5, force_fused=True)
+        q = mx.zeros((1, 8, 1, 128), mx.float16)
+        k = mx.zeros((1, 2, 4096, 128), mx.float16)
+        v = mx.full_like(k, 16384)
+        sink_ref = 16384 * 4096 / (4096 + math.exp(2.0))
+        for mask, sink, expected, tol in (
+            (mx.zeros((4096,), mx.bool_), None, 0.0, 0.0),
+            (mx.arange(4096) == 1, mx.zeros((8,), mx.float16), 8192.0, 0.0),
+            (None, mx.full((8,), 2.0, mx.float16), sink_ref, 1e-3),
+        ):
+            with self.subTest(expected=expected):
+                out = attend(q, k, v, mask=mask, sinks=sink, **fused).astype(mx.float32)
+                self.assertTrue(mx.allclose(out, mx.array(expected), tol, tol))
+        mx.random.seed(42)
+        sign = mx.where(mx.arange(128) % 2 == 0, 1, -1).astype(mx.float16)
+        for path, hq, hkv, length in (("2pass", 8, 2, 4096), ("gqa", 32, 4, 8192)):
+            q = mx.random.normal((1, hq, 1, 128), mx.float16)
+            k, v = mx.random.normal((2, 1, hkv, length, 128), mx.float16)
+            v_large = sign * (12288 + 1024 * mx.clip(v, -4, 4))
+            for case, vals, tol in (("large", v_large, 2e-3), ("normal", v, 1e-3)):
+                with self.subTest(path=path, case=case):
+                    out = attend(q, k, vals, **fused).astype(mx.float32)
+                    ref_in = (x.astype(mx.float32) for x in (q, k, vals))
+                    ref = attend(*ref_in, scale=fused["scale"], stream=mx.cpu)
+                    self.assertTrue(mx.allclose(out, ref, tol, tol))
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()

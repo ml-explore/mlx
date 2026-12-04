@@ -461,6 +461,13 @@ template <typename T, int D, int V = D, int TK = (D + V > 512 ? 2 : 4)>
     maxs[0] = max_score;
   }
 
+  // Store half partials as block means to keep them in range.
+  if constexpr (metal::is_same_v<T, half>) {
+    U inv = sum_exp_score > 0 ? 1.0f / sum_exp_score : 0.0f;
+    for (int i = 0; i < v_per_thread; i++) {
+      o[i] *= inv;
+    }
+  }
   for (int i = 0; i < v_per_thread; i++) {
     out[i] = static_cast<T>(o[i]);
   }
@@ -601,6 +608,12 @@ template <typename T, int D, int V, int G, int HPT>
   const int o_offset = base_head + g;
   device T* op =
       out + o_offset * blocks * V + block_idx * V + simd_lid * v_per_thread;
+  if constexpr (metal::is_same_v<T, half>) {
+    U inv = denom > 0 ? 1.0f / denom : 0.0f;
+    for (int i = 0; i < v_per_thread; i++) {
+      acc[i] *= inv;
+    }
+  }
   for (int i = 0; i < v_per_thread; i++) {
     op[i] = static_cast<T>(acc[i]);
   }
@@ -659,6 +672,9 @@ template <typename T, int D>
   // Reduce the sum exp and partials
   for (int b = 0; b < blocks / BN; ++b) {
     U factor = fast::exp(maxs[simd_gid] - max_score);
+    if constexpr (metal::is_same_v<T, half>) {
+      factor *= sums[simd_gid];
+    }
 
     // Update the output accumulator
     for (int i = 0; i < elem_per_thread; i++) {
