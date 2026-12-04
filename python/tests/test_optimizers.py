@@ -445,6 +445,44 @@ class TestOptimizers(mlx_tests.MLXTestCase):
         )
         self.assertTrue(mx.allclose(impure_params["bias"], uncompiled_params["bias"]))
 
+    def test_compiled_bfloat16_scheduled_training(self):
+        def train(optimizer_type, compiled):
+            mx.random.seed(0)
+            model = nn.Linear(16, 4)
+            model.set_dtype(mx.bfloat16)
+            optimizer = optimizer_type(opt.linear_schedule(1e-2, 0.0, 40))
+            state = [model.state, optimizer.state, mx.random.state]
+
+            def loss(model, x, y):
+                return nn.losses.cross_entropy(
+                    model(x).astype(mx.float32), y, reduction="mean"
+                )
+
+            loss_and_grad = nn.value_and_grad(model, loss)
+
+            def step():
+                x = mx.random.normal((8, 16)).astype(mx.bfloat16)
+                y = mx.random.randint(0, 4, (8,))
+                _, grads = loss_and_grad(model, x, y)
+                optimizer.update(model, grads)
+
+            if compiled:
+                step = mx.compile(step, inputs=state, outputs=state)
+            for _ in range(3):
+                step()
+                mx.eval(state)
+            return model.parameters(), optimizer.step
+
+        for optimizer_type in (opt.SGD, opt.AdamW):
+            with self.subTest(optimizer=optimizer_type.__name__):
+                expected, _ = train(optimizer_type, False)
+                actual, step = train(optimizer_type, True)
+                self.assertEqual(step.item(), 3)
+                for name in ("weight", "bias"):
+                    self.assertTrue(
+                        mx.allclose(actual[name], expected[name], atol=1e-3, rtol=1e-2)
+                    )
+
     def test_update_lr_compiled(self):
         params = {"w": mx.ones((5, 5))}
         grads = tree_map(lambda x: mx.ones_like(x), params)
