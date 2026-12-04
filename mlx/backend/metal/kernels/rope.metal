@@ -20,10 +20,10 @@ void rope_single_impl(
     uint2 grid) {
   float L = scale * static_cast<float>(offset);
 
-  // Compute costheta, sintheta
+  // Compute costheta, sintheta using precise range reduction for long context
   float theta = L * inv_freq;
-  float costheta = metal::fast::cos(theta);
-  float sintheta = metal::fast::sin(theta);
+  float costheta = metal::precise::cos(theta);
+  float sintheta = metal::precise::sin(theta);
 
   // Compute the input and output indices
   uint index_1, index_2;
@@ -58,12 +58,10 @@ template <typename T>
     constant const int& offset,
     constant const float& scale,
     constant const int64_t& stride,
-    constant const float& base [[buffer(10)]],
+    constant const float* base [[buffer(5)]],
     uint2 pos [[thread_position_in_grid]],
     uint2 grid [[threads_per_grid]]) {
-  float d = static_cast<float>(pos.x) / static_cast<float>(grid.x);
-  float inv_freq = metal::exp2(-d * base);
-  rope_single_impl<T>(in, out, offset, inv_freq, scale, stride, pos, grid);
+  rope_single_impl(in, out, offset, base[pos.x], scale, stride, pos, grid);
 }
 
 template <typename T>
@@ -73,24 +71,22 @@ template <typename T>
     constant const int& offset,
     constant const float& scale,
     constant const int64_t& stride,
-    const device float* freqs [[buffer(10)]],
-    constant const int64_t& freq_stride [[buffer(11)]],
+    const device float* base [[buffer(5)]],
     uint2 pos [[thread_position_in_grid]],
     uint2 grid [[threads_per_grid]]) {
-  float inv_freq = 1.0 / (freqs[freq_stride * pos.x]);
-  rope_single_impl<T>(in, out, offset, inv_freq, scale, stride, pos, grid);
+  rope_single_impl(in, out, offset, base[pos.x], scale, stride, pos, grid);
 }
 
-template <typename T, typename IdxT, int N = 4>
+template <typename T, typename IdxT, int N = 1>
 void rope_impl(
     const device T* in,
     device T* out,
     const device int* offset,
     const float inv_freq,
     constant const float& scale,
-    constant const int64_t strides[3],
-    constant const int64_t out_strides[3],
-    constant const int64_t& offset_stride,
+    constant const size_t strides[2],
+    constant const size_t out_strides[2],
+    constant const int& offset_stride,
     constant const int& n_head,
     uint3 pos,
     uint3 grid) {
@@ -101,10 +97,11 @@ void rope_impl(
   float L = scale * static_cast<float>(pos.y + batch_offset);
   auto mat_idx = batch_idx * n_head + head_idx;
 
-  // Compute costheta, sintheta
+  // Compute costheta, sintheta using precise range reduction for long context
   float theta = L * inv_freq;
-  float costheta = metal::fast::cos(theta);
-  float sintheta = metal::fast::sin(theta);
+  float costheta = metal::precise::cos(theta);
+  float sintheta = metal::precise::sin(theta);
+
   // Compute the input and output indices
   IdxT in_index_1;
   if (hs_transpose) {
@@ -119,58 +116,51 @@ void rope_impl(
       pos.y * IdxT(out_strides[1]) + mat_idx * IdxT(out_strides[0]);
   IdxT out_index_2;
   if (traditional) {
-    out_index_1 += 2 * pos.x * IdxT(out_strides[2]);
+    in_index_1 += 2 * pos.x;
+    in_index_2 = in_index_1 + 1;
+    out_index_1 += 2 * pos.x;
     out_index_2 = out_index_1 + 1;
-    in_index_1 += 2 * pos.x * IdxT(strides[2]);
-    in_index_2 = in_index_1 + IdxT(strides[2]);
   } else {
-    out_index_1 += pos.x * IdxT(out_strides[2]);
-    out_index_2 = out_index_1 + grid.x * IdxT(out_strides[2]);
-    in_index_1 += pos.x * IdxT(strides[2]);
-    in_index_2 = in_index_1 + grid.x * IdxT(strides[2]);
+    in_index_1 += pos.x;
+    in_index_2 = in_index_1 + grid.x;
+    out_index_1 += pos.x;
+    out_index_2 = out_index_1 + grid.x;
   }
-  for (int i = 0; i < N && head_idx + i < n_head; ++i) {
-    // Read and write the output
-    float x1 = static_cast<float>(in[in_index_1]);
-    float x2 = static_cast<float>(in[in_index_2]);
-    float rx1;
-    float rx2;
-    if (forward) {
-      rx1 = x1 * costheta - x2 * sintheta;
-      rx2 = x1 * sintheta + x2 * costheta;
-    } else {
-      rx1 = x2 * sintheta + x1 * costheta;
-      rx2 = x2 * costheta - x1 * sintheta;
-    }
-    out[out_index_1] = static_cast<T>(rx1);
-    out[out_index_2] = static_cast<T>(rx2);
-    in_index_1 += IdxT(strides[0]);
-    in_index_2 += IdxT(strides[0]);
-    out_index_1 += IdxT(out_strides[0]);
-    out_index_2 += IdxT(out_strides[0]);
+
+  // Read and write the output
+  float x1 = static_cast<float>(in[in_index_1]);
+  float x2 = static_cast<float>(in[in_index_2]);
+  float rx1;
+  float rx2;
+  if (forward) {
+    rx1 = x1 * costheta - x2 * sintheta;
+    rx2 = x1 * sintheta + x2 * costheta;
+  } else {
+    rx1 = x2 * sintheta + x1 * costheta;
+    rx2 = x2 * costheta - x1 * sintheta;
   }
+  out[out_index_1] = static_cast<T>(rx1);
+  out[out_index_2] = static_cast<T>(rx2);
 }
 
-template <typename T, typename IdxT, int N = 4>
+template <typename T, typename IdxT, int N = 1>
 [[kernel]] void rope(
     const device T* in [[buffer(0)]],
     device T* out [[buffer(1)]],
-    const device int* offset,
+    const device int* offset [[buffer(2)]],
     constant const float& scale,
-    constant const int64_t strides[3],
-    constant const int64_t out_strides[3],
-    constant const int64_t& offset_stride,
+    constant const size_t strides[2],
+    constant const size_t out_strides[2],
+    constant const int& offset_stride,
     constant const int& n_head,
-    constant const float& base [[buffer(10)]],
+    constant const float* base [[buffer(8)]],
     uint3 pos [[thread_position_in_grid]],
     uint3 grid [[threads_per_grid]]) {
-  float d = static_cast<float>(pos.x) / static_cast<float>(grid.x);
-  float inv_freq = metal::exp2(-d * base);
   rope_impl<T, IdxT, N>(
       in,
       out,
       offset,
-      inv_freq,
+      base[pos.x],
       scale,
       strides,
       out_strides,
@@ -180,26 +170,24 @@ template <typename T, typename IdxT, int N = 4>
       grid);
 }
 
-template <typename T, typename IdxT, int N = 4>
+template <typename T, typename IdxT, int N = 1>
 [[kernel]] void rope_freqs(
     const device T* in [[buffer(0)]],
     device T* out [[buffer(1)]],
-    const device int* offset,
+    const device int* offset [[buffer(2)]],
     constant const float& scale,
-    constant const int64_t strides[3],
-    constant const int64_t out_strides[3],
-    constant const int64_t& offset_stride,
+    constant const size_t strides[2],
+    constant const size_t out_strides[2],
+    constant const int& offset_stride,
     constant const int& n_head,
-    const device float* freqs [[buffer(10)]],
-    constant const int64_t& freq_stride [[buffer(11)]],
+    const device float* base [[buffer(8)]],
     uint3 pos [[thread_position_in_grid]],
     uint3 grid [[threads_per_grid]]) {
-  float inv_freq = 1.0 / (freqs[freq_stride * pos.x]);
   rope_impl<T, IdxT, N>(
       in,
       out,
       offset,
-      inv_freq,
+      base[pos.x],
       scale,
       strides,
       out_strides,
@@ -209,21 +197,64 @@ template <typename T, typename IdxT, int N = 4>
       grid);
 }
 
-// clang-format off
-#define instantiate_rope_g(name, type) \
-  instantiate_kernel("rope_" #name, rope, type, int32_t) \
-  instantiate_kernel("rope_freqs_" #name, rope_freqs, type, int32_t) \
-  instantiate_kernel("rope_large_" #name, rope, type, int64_t) \
-  instantiate_kernel("rope_freqs_large_" #name, rope_freqs, type, int64_t)
+// Explicit template instantiations
+#define instantiate_rope_single(type)                          \
+  template [[host_name("rope_single_" #type)]] [[kernel]] void \
+  rope_single<type>(                                           \
+      const device type* in [[buffer(0)]],                     \
+      device type* out [[buffer(1)]],                          \
+      constant const int& offset,                              \
+      constant const float& scale,                             \
+      constant const int64_t& stride,                          \
+      constant const float* base [[buffer(5)]],                \
+      uint2 pos [[thread_position_in_grid]],                   \
+      uint2 grid [[threads_per_grid]]);                        \
+  template [[host_name("rope_single_freqs_" #type)]] [[kernel]] void \
+  rope_single_freqs<type>(                                     \
+      const device type* in [[buffer(0)]],                     \
+      device type* out [[buffer(1)]],                          \
+      constant const int& offset,                              \
+      constant const float& scale,                             \
+      constant const int64_t& stride,                          \
+      const device float* base [[buffer(5)]],                  \
+      uint2 pos [[thread_position_in_grid]],                   \
+      uint2 grid [[threads_per_grid]]);
 
-#define instantiate_rope_s(name, type) \
-  instantiate_kernel("rope_single_" #name, rope_single, type) \
-  instantiate_kernel("rope_single_freqs_" #name, rope_single_freqs, type)
+#define instantiate_rope_all(type, itype)                                  \
+  template [[host_name("rope_" #type "_" #itype)]] [[kernel]] void          \
+  rope<type, itype>(                                                       \
+      const device type* in [[buffer(0)]],                                 \
+      device type* out [[buffer(1)]],                                      \
+      const device int* offset [[buffer(2)]],                              \
+      constant const float& scale,                                         \
+      constant const size_t strides[2],                                    \
+      constant const size_t out_strides[2],                                \
+      constant const int& offset_stride,                                   \
+      constant const int& n_head,                                          \
+      constant const float* base [[buffer(8)]],                            \
+      uint3 pos [[thread_position_in_grid]],                               \
+      uint3 grid [[threads_per_grid]]);                                    \
+  template [[host_name("rope_freqs_" #type "_" #itype)]] [[kernel]] void    \
+  rope_freqs<type, itype>(                                                 \
+      const device type* in [[buffer(0)]],                                 \
+      device type* out [[buffer(1)]],                                      \
+      const device int* offset [[buffer(2)]],                              \
+      constant const float& scale,                                         \
+      constant const size_t strides[2],                                    \
+      constant const size_t out_strides[2],                                \
+      constant const int& offset_stride,                                   \
+      constant const int& n_head,                                          \
+      const device float* base [[buffer(8)]],                              \
+      uint3 pos [[thread_position_in_grid]],                               \
+      uint3 grid [[threads_per_grid]]);
 
-#define instantiate_rope(name, type) \
-  instantiate_rope_s(name, type)     \
-  instantiate_rope_g(name, type)
+instantiate_rope_single(float)
+instantiate_rope_single(bfloat16_t)
+instantiate_rope_single(half)
 
-instantiate_rope(float16, half)
-instantiate_rope(bfloat16, bfloat16_t)
-instantiate_rope(float32, float) // clang-format on
+instantiate_rope_all(float, uint32_t)
+instantiate_rope_all(bfloat16_t, uint32_t)
+instantiate_rope_all(half, uint32_t)
+instantiate_rope_all(float, uint64_t)
+instantiate_rope_all(bfloat16_t, uint64_t)
+instantiate_rope_all(half, uint64_t)
