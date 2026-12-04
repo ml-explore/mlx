@@ -33,8 +33,6 @@ array_api_tests/test_linalg.py::test_eigvals
 ## Missing Extensions (linalg, fft)
 array_api_tests/test_fft.py::test_hfft
 array_api_tests/test_fft.py::test_ihfft
-array_api_tests/test_fft.py::test_fftfreq
-array_api_tests/test_fft.py::test_rfftfreq
 
 # test_has_names.py
 ## Missing Functions

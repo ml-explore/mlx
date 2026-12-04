@@ -215,11 +215,13 @@ inline array irfft2(
 }
 
 /** Compute the discrete Fourier Transform sample frequencies. */
-MLX_API array fftfreq(int n, double d = 1.0, StreamOrDevice s = {});
+MLX_API array
+fftfreq(int n, double d = 1.0, Dtype dtype = float32, StreamOrDevice s = {});
 
 /** Compute the discrete Fourier Transform sample frequencies for
  * `rfft`/`irfft`. */
-MLX_API array rfftfreq(int n, double d = 1.0, StreamOrDevice s = {});
+MLX_API array
+rfftfreq(int n, double d = 1.0, Dtype dtype = float32, StreamOrDevice s = {});
 
 /** Shift the zero-frequency component to the center of the spectrum. */
 MLX_API array fftshift(const array& a, StreamOrDevice s = {});
