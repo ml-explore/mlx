@@ -1793,6 +1793,14 @@ class TestConv(mlx_tests.MLXTestCase):
                 expected = mx.broadcast_to(expected * channels, x.shape)
                 self.assertEqualArray(dx, expected, atol=0, rtol=0)
 
+    def test_float64_precision(self):
+        value = 1 + 2**-30
+        x = mx.array(np.full((1, 1, 1, 1), value), dtype=mx.float64)
+        w = mx.array(np.ones((1, 1, 1, 1)), dtype=mx.float64)
+        y = mx.conv2d(x, w, stream=mx.cpu)
+        self.assertEqual(y.dtype, mx.float64)
+        self.assertEqual(y.item(), value)
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()
