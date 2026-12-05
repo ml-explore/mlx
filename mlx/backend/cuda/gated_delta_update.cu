@@ -595,6 +595,12 @@ void GatedDeltaUpdate::eval_gpu(
     std::vector<array>& outputs) {
   nvtx3::scoped_range r("GatedDeltaUpdate::eval_gpu");
 
+  if (state_step_ != 0) {
+    throw std::runtime_error(
+        "[gated_delta_update] Intermediate states output not implemented in "
+        "CUDA bakckend");
+  }
+
   auto& s = stream();
   auto& encoder = cu::get_command_encoder(s);
 

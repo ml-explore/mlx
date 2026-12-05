@@ -340,6 +340,63 @@ class TestGatedDelta(mlx_tests.MLXTestCase):
                         )
             mx.clear_cache()
 
+    @unittest.skipIf(mx.cuda.is_available(), "not implemented on CUDA")
+    def test_gated_delta_intermediate_states(self):
+        # Reference: one call per time step on the sequential kernel, which is
+        # the kernel that stores intermediate states.
+        def per_step(q, k, v, g, b, h0):
+            ys, hs = [], []
+            h = h0
+            for t in range(q.shape[1]):
+                y, h = mx.fast.gated_delta_update(
+                    q[:, t : t + 1],
+                    k[:, t : t + 1],
+                    v[:, t : t + 1],
+                    g[:, t : t + 1],
+                    b[:, t : t + 1],
+                    initial_state=h,
+                )
+                ys.append(y)
+                hs.append(h)
+            return mx.concatenate(ys, axis=1), mx.stack(hs)
+
+        B, Hk, Hv, Dk, Dv = 2, 32, 32, 128, 128
+        dtypes = [mx.float32]
+        if mx.default_device() != mx.cpu:
+            dtypes += [mx.bfloat16, mx.float16]
+        for dtype, T in product(dtypes, (1, 3, 8)):
+            mx.random.seed(T)
+            q = mx.random.normal(shape=(B, T, Hk, Dk)).astype(dtype)
+            k = mx.random.normal(shape=(B, T, Hk, Dk))
+            k = (k / (mx.linalg.norm(k, axis=-1, keepdims=True) + 1e-6)).astype(dtype)
+            v = mx.random.normal(shape=(B, T, Hv, Dv)).astype(dtype)
+            g = mx.sigmoid(mx.random.normal(shape=(B, T, Hv)))
+            b = mx.sigmoid(mx.random.normal(shape=(B, T, Hv)))
+            h0 = mx.random.normal((B, Hv, Dv, Dk))
+            y_ref, h_ref = per_step(q, k, v, g, b, h0)
+            with self.subTest(intermediate_states=True, dtype=dtype, T=T):
+                y, h = mx.fast.gated_delta_update(
+                    q,
+                    k,
+                    v,
+                    g,
+                    b,
+                    initial_state=h0,
+                    intermediate_states=True,
+                )
+                self.assertEqual(h.shape, (T, B, Hv, Dv, Dk))
+                self.assertEqual(y.dtype, y_ref.dtype)
+                self.assertTrue(mx.array_equal(y, y_ref))
+                self.assertTrue(mx.array_equal(h, h_ref))
+            for c in sorted({c for c in (1, T // 2, T - 1) if 0 < c < T}):
+                with self.subTest(state_at=c, dtype=dtype, T=T):
+                    y, h = mx.fast.gated_delta_update(
+                        q, k, v, g, b, initial_state=h0, state_at=c
+                    )
+                    self.assertEqual(h.shape, (2, B, Hv, Dv, Dk))
+                    self.assertTrue(mx.array_equal(y, y_ref))
+                    self.assertTrue(mx.array_equal(h, h_ref[mx.array([c - 1, T - 1])]))
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner(failfast=True)
