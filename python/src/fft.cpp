@@ -547,21 +547,22 @@ void init_fft(nb::module_& parent_module) {
       "fftfreq",
       [](int n,
          double d,
-         mx::StreamOrDevice s,
-         const std::optional<mx::Dtype>& dtype) {
+         const std::optional<mx::Dtype>& dtype,
+         mx::StreamOrDevice s) {
         return mx::fft::fftfreq(n, d, dtype.value_or(mx::float32), s);
       },
       "n"_a,
       "d"_a = 1.0,
-      "stream"_a = nb::none(),
       "dtype"_a = nb::none(),
+      "stream"_a = nb::none(),
       R"pbdoc(
         Return the discrete Fourier Transform sample frequencies.
 
         Args:
             n (int): Window length.
             d (float, optional): Sample spacing. The default is ``1.0``.
-            dtype (dtype, optional): The desired data type of the output array. The default is ``float32``. Allowed dtypes are any floating point dtypes.
+            dtype (dtype, optional): The desired data type of the output array.
+            The default is ``float32``.
 
         Returns:
             array: The sample frequencies as a one-dimensional array of type ``dtype``.
@@ -570,14 +571,14 @@ void init_fft(nb::module_& parent_module) {
       "rfftfreq",
       [](int n,
          double d,
-         mx::StreamOrDevice s,
-         const std::optional<mx::Dtype>& dtype) {
+         const std::optional<mx::Dtype>& dtype,
+         mx::StreamOrDevice s) {
         return mx::fft::rfftfreq(n, d, dtype.value_or(mx::float32), s);
       },
       "n"_a,
       "d"_a = 1.0,
-      "stream"_a = nb::none(),
       "dtype"_a = nb::none(),
+      "stream"_a = nb::none(),
       R"pbdoc(
         Return the discrete Fourier Transform sample frequencies
         for use with :func:`rfft` and :func:`irfft`.
@@ -588,7 +589,8 @@ void init_fft(nb::module_& parent_module) {
         Args:
             n (int): Window length.
             d (float, optional): Sample spacing. The default is ``1.0``.
-            dtype (dtype, optional): The desired data type of the output array. The default is ``float32``. Allowed dtypes are any floating point dtypes.
+            dtype (dtype, optional): The desired data type of the output array.
+            The default is ``float32``.
 
         Returns:
             array: The sample frequencies as a one-dimensional array of type ``dtype``.
