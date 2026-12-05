@@ -24,6 +24,7 @@ void init() {
   init_cusolver_handles_cache();
   init_cudnn_conv_cache();
   init_cudnn_sdpa_cache();
+  init_cudnn_gmm_cache();
 }
 
 void new_stream(Stream s) {
@@ -106,6 +107,7 @@ void clear_streams() {
   // Graph caches reference the cuDNN handle. Destroy both before thread exit.
   clear_cudnn_conv_cache();
   clear_cudnn_sdpa_cache();
+  clear_cudnn_gmm_cache();
   clear_cudnn_handles_cache();
 
   cu::get_command_encoders().clear();

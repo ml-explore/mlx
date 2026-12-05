@@ -42,9 +42,23 @@ void cudnn_grouped_mm(
     array& out,
     cu::CommandEncoder& encoder);
 
+void cudnn_grouped_mm_bwd(
+    const array& lhs,
+    const array& rhs,
+    const array& token_offsets,
+    array& out,
+    cu::CommandEncoder& encoder);
+
 void grouped_mm(
     const array& a,
     const array& b,
+    const array& offsets,
+    array& out,
+    cu::CommandEncoder& encoder);
+
+void grouped_mm_bwd(
+    const array& lhs,
+    const array& rhs,
     const array& offsets,
     array& out,
     cu::CommandEncoder& encoder);

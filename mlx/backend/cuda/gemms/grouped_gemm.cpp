@@ -20,4 +20,17 @@ void grouped_mm(
   cudnn_grouped_mm(a, b, offsets, out, encoder);
 }
 
+void grouped_mm_bwd(
+    const array& lhs,
+    const array& rhs,
+    const array& offsets,
+    array& out,
+    cu::CommandEncoder& encoder) {
+  if (encoder.device().compute_capability_major() < 9) {
+    throw std::runtime_error(
+        "[grouped_mm_bwd] Grouped matmul backward requires sm90 or newer.");
+  }
+  cudnn_grouped_mm_bwd(lhs, rhs, offsets, out, encoder);
+}
+
 } // namespace mlx::core

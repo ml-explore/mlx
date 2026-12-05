@@ -45,7 +45,44 @@ inline BytesKey<GatherMMCacheKey> build_grouped_mm_key(
   return key;
 }
 
-enum UIDS { X, W, TOKEN_OFFSETS, TOKEN_INDEX, O };
+struct GroupedMMBwdCacheKey {
+  int device_id;
+  fe::DataType_t cudnn_dtype;
+  std::array<int, GMM_NDIM> lhs_shape;
+  std::array<int64_t, GMM_NDIM> lhs_strides;
+  std::array<int, GMM_NDIM> rhs_shape;
+  std::array<int64_t, GMM_NDIM> rhs_strides;
+  std::array<int, GMM_NDIM> offsets_shape;
+  std::array<int, GMM_NDIM> out_shape;
+  uint8_t lhs_alignment;
+  uint8_t rhs_alignment;
+  uint8_t offsets_alignment;
+  uint8_t out_alignment;
+};
+
+inline BytesKey<GroupedMMBwdCacheKey> build_grouped_mm_bwd_key(
+    cu::CommandEncoder& encoder,
+    const array& lhs,
+    const array& rhs,
+    const array& token_offsets,
+    const array& out) {
+  BytesKey<GroupedMMBwdCacheKey> key;
+  key.pod.device_id = encoder.device().cuda_device();
+  key.pod.cudnn_dtype = dtype_to_cudnn_type(lhs.dtype());
+  key.pod.lhs_shape = vector_key<GMM_NDIM>(lhs.shape());
+  key.pod.lhs_strides = vector_key<GMM_NDIM>(lhs.strides());
+  key.pod.rhs_shape = vector_key<GMM_NDIM>(rhs.shape());
+  key.pod.rhs_strides = vector_key<GMM_NDIM>(rhs.strides());
+  key.pod.offsets_shape = vector_key<GMM_NDIM>(token_offsets.shape());
+  key.pod.out_shape = vector_key<GMM_NDIM>(out.shape());
+  key.pod.lhs_alignment = get_alignment(lhs);
+  key.pod.rhs_alignment = get_alignment(rhs);
+  key.pod.offsets_alignment = get_alignment(token_offsets);
+  key.pod.out_alignment = get_alignment(out);
+  return key;
+}
+
+enum UIDS { X, W, TOKEN_OFFSETS, TOKEN_INDEX, O, DOUTPUT, TOKEN, DW };
 
 // cudnn expects specific shape and strides for grouped matmul:
 // [1, T, H]
@@ -94,18 +131,71 @@ DnnGraph grouped_mm_graph(
   return graph;
 }
 
+DnnGraph grouped_mm_bwd_graph(
+    cudnnHandle_t handle,
+    const array& lhs,
+    const array& rhs,
+    const array& token_offsets,
+    const array& output) {
+  DnnGraph graph(handle, lhs.dtype());
+
+  auto doutput_ = graph.tensor("DOUTPUT", DOUTPUT, lhs);
+  set_moe_layout(doutput_, lhs);
+  auto token_ = graph.tensor("TOKEN", TOKEN, rhs);
+  set_moe_layout(token_, rhs);
+  auto token_offsets_ =
+      graph.tensor("TOKEN_OFFSETS", TOKEN_OFFSETS, token_offsets);
+
+  auto moe_grouped_matmul_bwd_attr =
+      fe::graph::Moe_grouped_matmul_bwd_attributes().set_name(
+          "grouped_matmul_bwd");
+
+  auto dweight_ = graph.moe_grouped_matmul_bwd(
+      doutput_, token_, token_offsets_, moe_grouped_matmul_bwd_attr);
+
+  int64_t E = output.shape(0);
+  int64_t K = output.shape(1);
+  int64_t N = output.shape(2);
+  dweight_->set_uid(DW)
+      .set_alignment(get_alignment(output))
+      .set_data_type(dtype_to_cudnn_type(output.dtype()))
+      .set_dim({E, N, K})
+      .set_stride({N * K, 1, N})
+      .set_output(true);
+
+  CHECK_CUDNN_ERROR(graph.prepare());
+  CHECK_CUDNN_ERROR(graph.build());
+  return graph;
+}
+
 auto& grouped_mm_cache() {
   static thread_local LRUBytesKeyCache<GatherMMCacheKey, DnnGraph> cache(
-      "MLX_CUDA_GMM_CACHE_SIZE", /* default_capacity */ 256);
+      "MLX_CUDA_GMM_CACHE_SIZE", 256);
+  return cache;
+}
+
+auto& grouped_mm_bwd_cache() {
+  static thread_local LRUBytesKeyCache<GroupedMMBwdCacheKey, DnnGraph> cache(
+      "MLX_CUDA_GMM_BWD_CACHE_SIZE", 256);
   return cache;
 }
 
 } // namespace
 
+void init_cudnn_gmm_cache() {
+  grouped_mm_cache();
+  grouped_mm_bwd_cache();
+}
+
+void clear_cudnn_gmm_cache() {
+  grouped_mm_cache().clear();
+  grouped_mm_bwd_cache().clear();
+}
+
 void cudnn_grouped_mm(
     const array& x,
     const array& w,
-    const array& token_offsets, // precomputed offsets for each expert
+    const array& token_offsets,
     array& out,
     cu::CommandEncoder& encoder) {
   nvtx3::scoped_range r("cudnn_grouped_mm");
@@ -132,6 +222,39 @@ void cudnn_grouped_mm(
       {TOKEN_OFFSETS, gpu_ptr<void>(token_offsets)},
       {O, gpu_ptr<void>(out)}};
   CHECK_CUDNN_ERROR(graph.encode_graph(encoder, std::move(variant_pack)));
+}
+
+void cudnn_grouped_mm_bwd(
+    const array& lhs,
+    const array& rhs,
+    const array& token_offsets,
+    array& out,
+    cu::CommandEncoder& encoder) {
+  nvtx3::scoped_range r("cudnn_grouped_mm_bwd");
+
+  auto handle = get_cudnn_handle(encoder.device());
+
+  encoder.set_input_array(lhs);
+  encoder.set_input_array(rhs);
+  encoder.set_input_array(token_offsets);
+  encoder.set_output_array(out);
+
+  auto cache_key =
+      build_grouped_mm_bwd_key(encoder, lhs, rhs, token_offsets, out);
+  auto& cache = grouped_mm_bwd_cache();
+  auto it = cache.find(cache_key);
+  if (it == cache.end()) {
+    auto graph = grouped_mm_bwd_graph(handle, lhs, rhs, token_offsets, out);
+    it = cache.emplace(cache_key, std::move(graph)).first;
+  }
+  auto& graph = it->second;
+
+  std::unordered_map<int64_t, void*> variant_pack{
+      {DOUTPUT, gpu_ptr<void>(lhs)},
+      {TOKEN, gpu_ptr<void>(rhs)},
+      {TOKEN_OFFSETS, gpu_ptr<void>(token_offsets)},
+      {DW, gpu_ptr<void>(out)}};
+  CHECK_CUDNN_ERROR(graph.encode_capturing(encoder, std::move(variant_pack)));
 }
 
 } // namespace mlx::core

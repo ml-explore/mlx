@@ -1765,6 +1765,81 @@ class TestBlas(mlx_tests.MLXTestCase):
                 self.assertEqual(c2.dtype, dtype)
                 self.assertTrue(mx.allclose(c1, c2, rtol=tol, atol=tol))
 
+    @unittest.skipIf("CI" in os.environ, "No device that supports grouped_mm in CI")
+    def test_grouped_mm_vjp(self):
+        def token_offsets(sizes):
+            offsets = [sum(sizes[:g]) for g in range(len(sizes))]
+            return mx.array(offsets, mx.int32).reshape(len(sizes), 1, 1)
+
+        def grouped_mm_ref(a, b, sizes):
+            c = []
+            lo = 0
+            for g, size in enumerate(sizes):
+                if size > 0:
+                    c.append(a[lo : lo + size] @ b[g])
+                lo += size
+            return mx.concatenate(c, axis=0)
+
+        K, N = 64, 32
+        allocations = [
+            [16, 16, 16, 16],
+            [5, 11, 1, 47],
+            [5, 11, 1, 47, 15],
+            [0, 7, 9, 0],
+            [0, 0, 0, 24],
+        ]
+        dtypes = [(mx.float16, 2e-3), (mx.bfloat16, 2e-2)]
+
+        for allocation, b_transposed, a_transposed, (dtype, tol) in product(
+            allocations, (True, False), (True, False), dtypes
+        ):
+            with self.subTest(
+                sizes=allocation,
+                b_transposed=b_transposed,
+                a_transposed=a_transposed,
+                dtype=dtype,
+            ):
+                E = len(allocation)
+                T = sum(allocation)
+                a_shape = (K, T) if a_transposed else (T, K)
+                b_shape = (E, N, K) if b_transposed else (E, K, N)
+                a_raw = mx.random.normal(a_shape, dtype=dtype)
+                b_raw = mx.random.normal(b_shape, dtype=dtype)
+                cotan = mx.random.normal((T, N), dtype=dtype)
+                offsets = token_offsets(allocation)
+
+                def f_ref(x, w):
+                    if a_transposed:
+                        x = x.swapaxes(-1, -2)
+                    if b_transposed:
+                        w = w.swapaxes(-1, -2)
+                    return grouped_mm_ref(x, w, allocation)
+
+                def f(x, w):
+                    if a_transposed:
+                        x = x.swapaxes(-1, -2)
+                    if b_transposed:
+                        w = w.swapaxes(-1, -2)
+                    return mx.grouped_mm(x, w, token_offsets=offsets)
+
+                _, (da1, db1) = mx.vjp(f_ref, [a_raw, b_raw], [cotan])
+                _, (da2, db2) = mx.vjp(f, [a_raw, b_raw], [cotan])
+                self.assertEqual(da2.shape, a_raw.shape)
+                self.assertEqual(db2.shape, b_raw.shape)
+                self.assertEqual(da2.dtype, dtype)
+                self.assertEqual(db2.dtype, dtype)
+                self.assertTrue(mx.allclose(da1, da2, rtol=tol, atol=tol))
+                self.assertTrue(mx.allclose(db1, db2, rtol=tol, atol=tol))
+
+        a = mx.random.normal((16, K), dtype=mx.bfloat16)
+        b = mx.random.normal((4, K, N), dtype=mx.bfloat16)
+        offsets = token_offsets([4, 4, 4, 4])
+        with self.assertRaises(ValueError):
+            mx.grad(
+                lambda x, w, o: mx.grouped_mm(x, w, token_offsets=o).sum(),
+                argnums=2,
+            )(a, b, offsets)
+
     def test_gemv_gemm_same_precision(self):
         mx.random.seed(0)
         N = 256

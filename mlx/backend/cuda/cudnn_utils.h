@@ -34,6 +34,8 @@ void init_cudnn_conv_cache();
 void clear_cudnn_conv_cache();
 void init_cudnn_sdpa_cache();
 void clear_cudnn_sdpa_cache();
+void init_cudnn_gmm_cache();
+void clear_cudnn_gmm_cache();
 
 // Return pointer alignment of |x|'s data.
 inline uint8_t get_alignment(const array& x) {

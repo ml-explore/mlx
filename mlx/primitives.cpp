@@ -6396,6 +6396,56 @@ std::vector<Shape> GatherMM::output_shapes(const std::vector<array>& inputs) {
   return {out_shape};
 }
 
+std::vector<array> GroupedMM::vjp(
+    const std::vector<array>& primals,
+    const std::vector<array>& cotangents,
+    const std::vector<int>& argnums,
+    const std::vector<array>&) {
+  std::vector<array> vjps;
+  auto& cotan = cotangents[0];
+  auto& a = primals[0];
+  auto& b = primals[1];
+  auto& token_offsets = primals[2];
+  auto& s = stream();
+
+  for (auto arg : argnums) {
+    if (arg == 0) {
+      vjps.push_back(
+          grouped_mm(cotan, swapaxes(b, -1, -2, s), token_offsets, s));
+    } else if (arg == 1) {
+      auto out_type = result_type(a, cotan);
+      auto x = astype(a, out_type, s);
+      auto dy = astype(cotan, out_type, s);
+      if (is_transposed_matrix(b)) {
+        Shape out_shape = {b.shape(0), dy.shape(-1), x.shape(-1)};
+        auto dw = array(
+            std::move(out_shape),
+            out_type,
+            std::make_shared<SegmentedMM>(s, true),
+            {std::move(dy), std::move(x), token_offsets});
+        vjps.push_back(swapaxes(dw, -1, -2, s));
+      } else {
+        Shape out_shape = {b.shape(0), x.shape(-1), dy.shape(-1)};
+        vjps.push_back(array(
+            std::move(out_shape),
+            out_type,
+            std::make_shared<SegmentedMM>(s, true),
+            {std::move(x), std::move(dy), token_offsets}));
+      }
+    } else {
+      throw std::invalid_argument(
+          "[GroupedMM] Cannot calculate VJP with respect to token_offsets. "
+          "Use stop_gradient on token_offsets to stop gradients from being computed.");
+    }
+  }
+  return vjps;
+}
+
+bool SegmentedMM::is_equivalent(const Primitive& other) const {
+  const SegmentedMM& s_other = static_cast<const SegmentedMM&>(other);
+  return contiguous_ == s_other.contiguous_;
+}
+
 bool BlockMaskedMM::is_equivalent(const Primitive& other) const {
   const BlockMaskedMM& a_other = static_cast<const BlockMaskedMM&>(other);
   return (block_size_ == a_other.block_size_);

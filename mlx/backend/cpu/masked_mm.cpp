@@ -493,6 +493,10 @@ void GatherMM::eval_cpu(const std::vector<array>& inputs, array& out) {
 }
 
 void SegmentedMM::eval_cpu(const std::vector<array>& inputs, array& out) {
+  if (contiguous_) {
+    throw std::runtime_error(
+        "[SegmentedMM::eval_cpu] CPU contiguous segmented_mm NYI.");
+  }
   out.set_data(allocator::malloc(out.nbytes()));
 
   auto& s = stream();

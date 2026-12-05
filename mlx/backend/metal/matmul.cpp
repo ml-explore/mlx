@@ -3191,6 +3191,10 @@ void segmented_mm(
 }
 
 void SegmentedMM::eval_gpu(const std::vector<array>& inputs, array& out) {
+  if (contiguous_) {
+    throw std::runtime_error(
+        "[SegmentedMM::eval_gpu] Metal contiguous segmented_mm NYI.");
+  }
   auto& s = stream();
   auto& d = metal::device(s.device);
 

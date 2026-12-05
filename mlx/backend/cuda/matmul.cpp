@@ -450,6 +450,14 @@ void SegmentedMM::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   out.set_data(cu::malloc_async(out.nbytes(), encoder));
 
+  if (contiguous_) {
+    auto a = ensure_row_contiguous(a_pre, encoder, s);
+    auto b = ensure_row_contiguous(b_pre, encoder, s);
+    auto offsets = ensure_row_contiguous(segments_pre, encoder, s);
+    grouped_mm_bwd(a, b, offsets, out, encoder);
+    return;
+  }
+
   int M = a_pre.shape(-2);
   int N = b_pre.shape(-1);
   int num_segments = segments_pre.size() / 2;

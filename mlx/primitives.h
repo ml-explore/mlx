@@ -559,17 +559,31 @@ class GroupedMM : public UnaryPrimitive {
   void eval_cpu(const std::vector<array>& inputs, array& out) override;
   void eval_gpu(const std::vector<array>& inputs, array& out) override;
 
+  std::vector<array> vjp(
+      const std::vector<array>& primals,
+      const std::vector<array>& cotangents,
+      const std::vector<int>& argnums,
+      const std::vector<array>& outputs) override;
+
   DEFINE_NAME(GroupedMM)
 };
 
 class SegmentedMM : public UnaryPrimitive {
  public:
-  explicit SegmentedMM(Stream stream) : UnaryPrimitive(stream) {}
+  explicit SegmentedMM(Stream stream, bool contiguous = false)
+      : UnaryPrimitive(stream), contiguous_(contiguous) {}
 
   void eval_cpu(const std::vector<array>& inputs, array& out) override;
   void eval_gpu(const std::vector<array>& inputs, array& out) override;
 
   DEFINE_NAME(SegmentedMM)
+  bool is_equivalent(const Primitive& other) const override;
+  auto state() const {
+    return contiguous_;
+  }
+
+ private:
+  bool contiguous_;
 };
 
 class BroadcastAxes : public UnaryPrimitive {
