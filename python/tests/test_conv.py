@@ -1653,6 +1653,35 @@ class TestConv(mlx_tests.MLXTestCase):
         for i in range(3):
             self.assertTrue(np.array_equal(gemm[i], single[0]))
 
+    @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
+    def test_conv2d_winograd_bfloat16_precision(self):
+        mx.random.seed(0)
+        for N, Cin, Cout in ((1, 128, 128), (4, 128, 128), (1, 128, 256)):
+            with self.subTest(N=N, Cin=Cin, Cout=Cout):
+                scale = 1.0 / math.sqrt(9 * Cin)
+                x = mx.random.normal((N, 64, 64, Cin)).astype(mx.bfloat16)
+                w = (mx.random.normal((Cout, 3, 3, Cin)) * scale).astype(mx.bfloat16)
+                y_gpu = mx.conv2d(x, w, padding=1, stream=mx.gpu)
+                y_ref = mx.conv2d(
+                    x.astype(mx.float32),
+                    w.astype(mx.float32),
+                    padding=1,
+                    stream=mx.cpu,
+                )
+                mx.eval(y_gpu, y_ref)
+                with mx.config.scoped_update(MLX_CONV_WINOGRAD=0):
+                    y_igemm = mx.conv2d(x, w, padding=1, stream=mx.gpu)
+                    mx.eval(y_igemm)
+                self.assertTrue(mx.array_equal(y_gpu, y_igemm))
+                self.assertTrue(
+                    mx.allclose(
+                        y_gpu.astype(mx.float32),
+                        y_ref,
+                        rtol=2e-2,
+                        atol=5e-2,
+                    )
+                )
+
     def test_conv2d_large_filter_small_channels(self):
         x = mx.random.normal(shape=(1, 181, 181, 1))
         w = mx.random.normal(shape=(1, 182, 182, 1))

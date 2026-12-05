@@ -1447,16 +1447,17 @@ void dispatch_conv_2D_gpu(
     }
   }
 
-  // Direct to winograd conv
+  // Direct to winograd conv (bfloat16 loses precision in F(6x6, 3x3))
   bool inp_large = (static_cast<int64_t>(conv_params.N) * conv_params.iS[0] *
                     conv_params.iS[1]) >= 4096;
   bool channels_large = (conv_params.C + conv_params.O) >= 256;
   bool out_large = (static_cast<int64_t>(conv_params.N) * conv_params.oS[0] *
                     conv_params.oS[1]) >= 256;
-  if (!conv_params.flip && is_stride_one && is_kdil_one && is_idil_one &&
-      conv_params.wS[0] == 3 && conv_params.wS[1] == 3 &&
-      conv_params.C % 32 == 0 && conv_params.O % 32 == 0 && inp_large &&
-      channels_large && config::get("MLX_CONV_WINOGRAD", 1)) {
+  if (in.dtype() != bfloat16 && !conv_params.flip && is_stride_one &&
+      is_kdil_one && is_idil_one && conv_params.wS[0] == 3 &&
+      conv_params.wS[1] == 3 && conv_params.C % 32 == 0 &&
+      conv_params.O % 32 == 0 && inp_large && channels_large &&
+      config::get("MLX_CONV_WINOGRAD", 1)) {
     // Only use winograd conv when having enough memory.
     if (int n_step = winograd_batch_step(d, in, conv_params); n_step > 0) {
       return winograd_conv_2D_gpu(
