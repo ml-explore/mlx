@@ -11,20 +11,16 @@
 
 namespace mlx::core::random {
 
+namespace detail {
+struct DefaultKey;
+} // namespace detail
+
 class MLX_API KeySequence {
  public:
   explicit KeySequence(uint64_t seed);
 
   void seed(uint64_t seed);
   array next(StreamOrDevice s = {});
-
-  // The key that the next call to `next` splits.
-  const array& state() const {
-    return key_;
-  }
-  void set_state(array key) {
-    key_ = std::move(key);
-  }
 
   // Each thread has its own random key to avoid race condition.
   static KeySequence& default_() {
@@ -36,6 +32,8 @@ class MLX_API KeySequence {
   static uint64_t default_seed();
 
  private:
+  friend struct detail::DefaultKey;
+
   array key_;
 };
 

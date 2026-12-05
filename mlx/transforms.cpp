@@ -16,7 +16,7 @@
 #include "mlx/memory.h"
 #include "mlx/ops.h"
 #include "mlx/primitives.h"
-#include "mlx/random.h"
+#include "mlx/random_impl.h"
 #include "mlx/scheduler.h"
 #include "mlx/transforms.h"
 #include "mlx/transforms_impl.h"
@@ -1309,7 +1309,20 @@ std::vector<array> CheckpointRegion::record(
     arg_index.insert({args[i].id(), i});
   }
 
-  std::function<Slot(const array&)> visit = [&](const array& a) -> Slot {
+  // The nodes whose inputs are still to be recorded, with the first slot,
+  // the number of slots and the next input of each. The walk is iterative
+  // because the region can be arbitrarily deep.
+  struct Frame {
+    const array* a;
+    int first;
+    int n;
+    int k;
+  };
+  std::vector<Frame> stack;
+
+  // The slot of `a`. A new node is numbered now and its inputs are recorded
+  // before those of any node below it on the stack.
+  auto slot_of = [&](const array& a) -> Slot {
     if (auto it = arg_index.find(a.id()); it != arg_index.end()) {
       return {Kind::Arg, 0, it->second};
     }
@@ -1332,15 +1345,24 @@ std::vector<array> CheckpointRegion::record(
     int n = num_graph_inputs(a);
     nodes_.push_back({&typeid(a.primitive()), first, n});
     slots_.resize(first + n);
-    for (int k = 0; k < n; k++) {
-      auto slot = visit(a.inputs()[k]);
-      slots_[first + k] = slot;
-    }
+    stack.push_back({&a, first, n, 0});
     return {Kind::Node, position, index};
   };
 
   for (auto& out : outputs) {
-    outputs_.push_back(visit(out));
+    outputs_.push_back(slot_of(out));
+    while (!stack.empty()) {
+      auto& f = stack.back();
+      if (f.k == f.n) {
+        stack.pop_back();
+        continue;
+      }
+      int k = f.k++;
+      int first = f.first;
+      auto& in = f.a->inputs()[k];
+      auto slot = slot_of(in);
+      slots_[first + k] = slot;
+    }
   }
   return captures;
 }
@@ -1371,24 +1393,25 @@ void CheckpointRegion::replace(
     return value;
   };
 
+  // Checks `a` against `slot` and returns whether it is a node whose inputs
+  // must be walked.
   std::vector<array> nodes;
-  std::function<void(const Slot&, const array&)> visit = [&](const Slot& slot,
-                                                             const array& a) {
+  auto check = [&](const Slot& slot, const array& a) {
     switch (slot.kind) {
       case Kind::Capture:
-        return;
+        return false;
       case Kind::Arg:
         if (a.id() != args[slot.index].id()) {
           mismatch();
         }
-        return;
+        return false;
       case Kind::Seen:
         if (slot.index >= nodes.size() ||
             a.sibling_position() != slot.position || !a.has_primitive() ||
             a.primitive_id() != nodes[slot.index].primitive_id()) {
           mismatch();
         }
-        return;
+        return false;
       case Kind::Node:
         break;
     }
@@ -1400,24 +1423,48 @@ void CheckpointRegion::replace(
       mismatch();
     }
     nodes.push_back(a);
-    for (int k = 0; k < node.num_slots; k++) {
-      auto& s = slots_[node.first_slot + k];
-      auto in = a.inputs()[k];
-      visit(s, in);
-      auto& value = replacement(s, in);
-      if (value.id() != in.id()) {
-        for (auto o : a.outputs()) {
-          o.inputs()[k] = value;
-        }
-      }
-    }
+    return true;
   };
 
   if (outputs.size() != outputs_.size()) {
     mismatch();
   }
+
+  // The nodes whose inputs are still to be walked, with the index of each
+  // node and its next input. Only argument and capture slots are replaced and
+  // they have no inputs, so each one is replaced as soon as it is checked.
+  // The walk is iterative because the region can be arbitrarily deep.
+  struct Frame {
+    array a;
+    int index;
+    int k;
+  };
+  std::vector<Frame> stack;
   for (int i = 0; i < outputs.size(); i++) {
-    visit(outputs_[i], outputs[i]);
+    if (check(outputs_[i], outputs[i])) {
+      stack.push_back({outputs[i], outputs_[i].index, 0});
+    }
+    while (!stack.empty()) {
+      auto& f = stack.back();
+      auto& node = nodes_[f.index];
+      if (f.k == node.num_slots) {
+        stack.pop_back();
+        continue;
+      }
+      int k = f.k++;
+      auto& s = slots_[node.first_slot + k];
+      auto in = f.a.inputs()[k];
+      if (check(s, in)) {
+        stack.push_back({std::move(in), s.index, 0});
+        continue;
+      }
+      auto& value = replacement(s, in);
+      if (value.id() != in.id()) {
+        for (auto o : f.a.outputs()) {
+          o.inputs()[k] = value;
+        }
+      }
+    }
     outputs[i] = replacement(outputs_[i], outputs[i]);
   }
 }
@@ -1427,15 +1474,15 @@ void CheckpointRegion::replace(
 // same random numbers as the first call without consuming any.
 ArraysFun with_random_key(ArraysFun fun) {
   return [fun = std::move(fun)](const std::vector<array>& inputs) {
-    auto& keys = random::KeySequence::default_();
-    auto saved = keys.state();
-    keys.set_state(inputs.back());
+    using random::detail::DefaultKey;
+    auto saved = DefaultKey::get();
+    DefaultKey::set(inputs.back());
     try {
       auto outputs = fun({inputs.begin(), inputs.end() - 1});
-      keys.set_state(std::move(saved));
+      DefaultKey::set(std::move(saved));
       return outputs;
     } catch (...) {
-      keys.set_state(std::move(saved));
+      DefaultKey::set(std::move(saved));
       throw;
     }
   };
@@ -1515,9 +1562,9 @@ std::function<std::vector<array>(const std::vector<array>&)> checkpoint(
 
     // The default random key is the last argument, so the random arrays are
     // recomputed from it like any array built from the arguments.
-    auto& keys = random::KeySequence::default_();
+    using random::detail::DefaultKey;
     auto all_args = args;
-    all_args.push_back(keys.state());
+    all_args.push_back(DefaultKey::get());
     auto keyed_fun = with_random_key(fun);
 
     // Trace `fun` on fresh copies of the arguments so that the arrays built
@@ -1529,10 +1576,10 @@ std::function<std::vector<array>(const std::vector<array>&)> checkpoint(
     for (auto& a : all_args) {
       tracers.push_back(make_tracer(a, fallback_stream));
     }
-    keys.set_state(tracers.back());
+    DefaultKey::set(tracers.back());
     auto outputs = fun({tracers.begin(), tracers.end() - 1});
-    if (keys.state().id() == tracers.back().id()) {
-      keys.set_state(all_args.back());
+    if (DefaultKey::get().id() == tracers.back().id()) {
+      DefaultKey::set(all_args.back());
     }
     auto region = std::make_shared<CheckpointRegion>();
     auto captures = region->record(tracers, outputs);

@@ -1955,6 +1955,24 @@ class TestAutograd(mlx_tests.MLXTestCase):
             actual = mx.jvp(lambda x: [fn(x, p)], [x], [t])[1][0]
             self.assertTrue(mx.allclose(expected, actual))
 
+    def test_checkpoint_deep_region(self):
+        # The recorded region is walked with explicit stacks, so its depth is
+        # not bounded by the C++ stack (the recursive walks overflowed an 8 MB
+        # stack at about 40k ops). The checkpoint output is not differentiated,
+        # so only checkpoint itself walks the deep region.
+        x = mx.array([0.5, 1.0])
+        w = mx.array([2.0, 3.0])
+
+        def chain(t):
+            for _ in range(100_000):
+                t = mx.sin(t)
+            return t
+
+        def loss(w):
+            return (w * mx.stop_gradient(mx.checkpoint(chain)(x))).sum()
+
+        self.assertTrue(mx.allclose(mx.grad(loss)(w), chain(x)))
+
     def test_checkpoint_different_graph_on_recompute(self):
         calls = [0]
         w = mx.array(2.0)
