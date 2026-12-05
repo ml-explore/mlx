@@ -224,6 +224,14 @@ MLX_API std::function<std::vector<array>(const std::vector<array>&)> custom_vjp(
 /**
  * Checkpoint the gradient of a function. Namely, discard all intermediate
  * state and recalculate it when we need to compute the gradient.
+ *
+ * Arrays that `fun` reads without receiving them as inputs, for example
+ * arrays captured by a closure, are differentiated as if `fun` was not
+ * checkpointed. The default random key counts as an input, so the random
+ * arrays `fun` draws are recomputed and equal to the first call. Only the
+ * arrays `fun` computes from its inputs are recomputed. The ones it computes
+ * without them, for example from captured arrays, are kept from the first
+ * call.
  */
 MLX_API std::function<std::vector<array>(const std::vector<array>&)> checkpoint(
     std::function<std::vector<array>(const std::vector<array>&)> fun);

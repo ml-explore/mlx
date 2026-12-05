@@ -1584,6 +1584,420 @@ class TestAutograd(mlx_tests.MLXTestCase):
         growth = peak_memory(16) - peak_memory(4)
         self.assertLess(growth / (12 * C * state_size), 0.25)
 
+    def test_checkpoint_captured_arrays(self):
+        # Arrays read from the enclosing scope get the gradients they get
+        # without checkpointing (#4914)
+        mx.random.seed(0)
+        x = mx.random.normal((8, 32))
+        w1 = mx.random.normal((32, 32)) / 4
+        w2 = mx.random.normal((32, 32)) / 4
+        b = mx.random.normal((32,))
+
+        def assert_grads_equal(f, fck, *args):
+            argnums = list(range(len(args)))
+            expected = mx.grad(f, argnums=argnums)(*args)
+            actual = mx.grad(fck, argnums=argnums)(*args)
+            for e, a in zip(expected, actual):
+                self.assertGreater(mx.abs(e).max().item(), 0.0)
+                self.assertTrue(mx.allclose(e, a, rtol=1e-5, atol=1e-5))
+
+        # One captured array
+        def f(x, w):
+            for _ in range(3):
+                x = mx.tanh(x @ w)
+            return (x * x).sum()
+
+        def fck(x, w):
+            for _ in range(3):
+                x = mx.checkpoint(lambda t: mx.tanh(t @ w))(x)
+            return (x * x).sum()
+
+        assert_grads_equal(f, fck, x, w1)
+
+        # Several captured arrays, including arrays computed from them in
+        # the checkpointed function
+        def f(x, w1, w2, b):
+            return (mx.sin(mx.tanh(x @ w1.T + b) @ (2 * w2)) ** 2).sum()
+
+        def fck(x, w1, w2, b):
+            y = mx.checkpoint(lambda t: mx.sin(mx.tanh(t @ w1.T + b) @ (2 * w2)))(x)
+            return (y**2).sum()
+
+        assert_grads_equal(f, fck, x, w1, w2, b)
+
+        # Explicit arguments mixed with captured arrays
+        def fck(x, w1, w2, b):
+            def step(t, w1):
+                return mx.sin(mx.tanh(t @ w1.T + b) @ (2 * w2))
+
+            return (mx.checkpoint(step)(x, w1) ** 2).sum()
+
+        assert_grads_equal(f, fck, x, w1, w2, b)
+
+        # A captured array computed from an explicit argument
+        def f(x, w1):
+            y = x * 3
+            return (mx.tanh((x + y) @ w1) ** 2).sum()
+
+        def fck(x, w1):
+            y = x * 3
+            return (mx.checkpoint(lambda t: mx.tanh((t + y) @ w1))(x) ** 2).sum()
+
+        assert_grads_equal(f, fck, x, w1)
+
+        # Nested checkpoints
+        def f(x, w1, w2):
+            for _ in range(2):
+                x = mx.tanh(mx.tanh(x @ w1) @ w2)
+            return (x**2).sum()
+
+        def fck(x, w1, w2):
+            def block(t):
+                t = mx.checkpoint(lambda s: mx.tanh(s @ w1))(t)
+                return mx.checkpoint(lambda s: mx.tanh(s @ w2))(t)
+
+            for _ in range(2):
+                x = mx.checkpoint(block)(x)
+            return (x**2).sum()
+
+        assert_grads_equal(f, fck, x, w1, w2)
+
+        # Gradients of the captured arrays with respect to an array that
+        # does not affect the output are zero
+        def fck(x, w1, w2):
+            y = mx.checkpoint(lambda t: mx.tanh(t @ w1) + mx.stop_gradient(w2).sum())(x)
+            return (y**2).sum()
+
+        _, _, dw2 = mx.grad(fck, argnums=[0, 1, 2])(x, w1, w2)
+        self.assertTrue(mx.array_equal(dw2, mx.zeros_like(w2)))
+
+        # Inside compile
+        def f(x, w1):
+            return (mx.tanh(mx.tanh(x @ w1) @ w1) ** 2).sum()
+
+        def fck(x, w1):
+            y = mx.checkpoint(lambda t: mx.tanh(mx.tanh(t @ w1) @ w1))(x)
+            return (y**2).sum()
+
+        expected = mx.grad(f, argnums=[0, 1])(x, w1)
+        actual = mx.compile(mx.grad(fck, argnums=[0, 1]))(x, w1)
+        for e, a in zip(expected, actual):
+            self.assertTrue(mx.allclose(e, a, rtol=1e-5, atol=1e-5))
+
+    def test_checkpoint_captured_arrays_finite_differences(self):
+        with mx.stream(mx.cpu):
+            mx.random.seed(1)
+            x = mx.random.normal((3, 4)).astype(mx.float64)
+            w = mx.random.normal((4, 4)).astype(mx.float64)
+
+            def loss(w):
+                y = mx.checkpoint(lambda t: mx.tanh(t @ w))(x)
+                y = mx.checkpoint(lambda t: mx.sin(t @ w.T))(y)
+                return (y**2).sum()
+
+            grad = mx.grad(loss)(w)
+            eps = 1e-6
+            numerical = np.zeros((4, 4))
+            for i in range(4):
+                for j in range(4):
+                    d = np.zeros((4, 4))
+                    d[i, j] = eps
+                    d = mx.array(d, dtype=mx.float64)
+                    numerical[i, j] = ((loss(w + d) - loss(w - d)) / (2 * eps)).item()
+            self.assertGreater(np.abs(numerical).max(), 0.1)
+            self.assertTrue(np.allclose(np.array(grad), numerical, atol=1e-7))
+
+    def test_checkpoint_captured_module_parameters(self):
+        import mlx.nn as nn
+        from mlx.utils import tree_flatten
+
+        mx.random.seed(0)
+        model = nn.Sequential(*[nn.Linear(16, 16) for _ in range(4)])
+        x = mx.random.normal((4, 16))
+
+        def loss(model, x):
+            return (mx.tanh(model(x)) ** 2).sum()
+
+        def loss_checkpointed(model, x):
+            for layer in model.layers:
+                x = mx.checkpoint(layer)(x)
+            return (mx.tanh(x) ** 2).sum()
+
+        v1, g1 = nn.value_and_grad(model, loss)(model, x)
+        v2, g2 = nn.value_and_grad(model, loss_checkpointed)(model, x)
+        self.assertTrue(mx.allclose(v1, v2))
+        g1, g2 = tree_flatten(g1), tree_flatten(g2)
+        self.assertEqual(len(g1), 8)
+        for (k1, a), (k2, b) in zip(g1, g2):
+            self.assertEqual(k1, k2)
+            self.assertGreater(mx.abs(a).max().item(), 0.0)
+            self.assertTrue(mx.allclose(a, b, rtol=1e-5, atol=1e-5))
+
+    def test_checkpoint_captured_jvp_vmap(self):
+        mx.random.seed(0)
+        x = mx.random.normal((4, 8))
+        w = mx.random.normal((8, 8))
+        t = mx.random.normal((8, 8))
+
+        def f(w):
+            return [mx.tanh(x @ w)]
+
+        def fck(w):
+            return [mx.checkpoint(lambda a: mx.tanh(a @ w))(x)]
+
+        _, (expected,) = mx.jvp(f, [w], [t])
+        _, (actual,) = mx.jvp(fck, [w], [t])
+        self.assertTrue(mx.allclose(expected, actual, rtol=1e-5, atol=1e-5))
+
+        ws = mx.random.normal((3, 8, 8))
+        expected = mx.vmap(lambda w: f(w)[0])(ws)
+        actual = mx.vmap(lambda w: fck(w)[0])(ws)
+        self.assertTrue(mx.allclose(expected, actual, rtol=1e-5, atol=1e-5))
+
+    def test_checkpoint_recomputes_same_randomness(self):
+        # The recomputation sees the random keys of the forward pass
+        mx.random.seed(0)
+        x = mx.random.normal((16, 16))
+        w = mx.random.normal((16, 16))
+
+        def dropout(y):
+            return y * mx.random.bernoulli(0.5, y.shape)
+
+        def f(x, w):
+            return (dropout(x @ w) ** 2).sum()
+
+        def fck(x, w):
+            return (mx.checkpoint(lambda a, b: dropout(a @ b))(x, w) ** 2).sum()
+
+        mx.random.seed(3)
+        expected = mx.grad(f, argnums=[0, 1])(x, w)
+        mx.random.seed(3)
+        actual = mx.grad(fck, argnums=[0, 1])(x, w)
+        for e, a in zip(expected, actual):
+            self.assertTrue(mx.allclose(e, a, rtol=1e-5, atol=1e-5))
+
+    def test_checkpoint_integer_arguments(self):
+        # Only the requested gradients are computed, so integer arguments and
+        # integer arrays built in the function do not need a vjp
+        x = mx.arange(12, dtype=mx.float32).reshape(4, 3)
+        idx = mx.array([2, 0])
+
+        def fck(x, idx):
+            return mx.checkpoint(lambda a, i: a[i] ** 2 + a[1])(x, idx).sum()
+
+        # By hand: rows 0 and 2 get 2a, row 1 is broadcast to both rows
+        expected = mx.array(
+            [[0, 2, 4], [2, 2, 2], [12, 14, 16], [0, 0, 0]], dtype=mx.float32
+        )
+        self.assertTrue(mx.array_equal(mx.grad(fck)(x, idx), expected))
+
+    def test_checkpoint_jvp_nondifferentiable_inputs(self):
+        # The derived jvp only differentiates the requested inputs, so integer
+        # indices and quantized weights read by the function need no jvp
+        import mlx.nn as nn
+
+        mx.random.seed(0)
+        x = mx.random.normal((4, 64))
+        v = mx.random.normal((4, 64))
+        idx = mx.array([3, 0, 2])
+        cols = mx.random.randint(0, 64, (4, 8))
+        layer = nn.QuantizedLinear.from_linear(nn.Linear(64, 64))
+        w = mx.random.normal((64, 64)) / 8
+
+        def jvp_x(f):
+            return mx.jvp(f, [x], [v])[1][0]
+
+        def hvp_x(f):
+            return mx.jvp(mx.grad(lambda x: f(x)[0].sum()), [x], [v])[1][0]
+
+        def grad_x(f):
+            return mx.grad(lambda x: f(x)[0].sum())(x)
+
+        cases = [
+            (
+                jvp_x,
+                lambda x: [mx.sin(x[idx]) ** 2],
+                lambda x: [mx.checkpoint(lambda t: mx.sin(t[idx]) ** 2)(x)],
+            ),
+            (
+                jvp_x,
+                lambda x: [mx.sin(mx.take_along_axis(x, cols, axis=1))],
+                lambda x: [
+                    mx.checkpoint(
+                        lambda t: mx.sin(mx.take_along_axis(t, cols, axis=1))
+                    )(x)
+                ],
+            ),
+            (
+                jvp_x,
+                lambda x: [mx.sin(x[idx]) ** 2],
+                lambda x: [mx.checkpoint(lambda t, i: mx.sin(t[i]) ** 2)(x, idx)],
+            ),
+            (
+                lambda f: f(x)[0],
+                lambda x: [mx.tanh(layer(x))],
+                lambda x: [mx.tanh(mx.checkpoint(layer)(x))],
+            ),
+            (
+                grad_x,
+                lambda x: [mx.tanh(layer(x))],
+                lambda x: [mx.tanh(mx.checkpoint(layer)(x))],
+            ),
+            (
+                jvp_x,
+                lambda x: [mx.tanh(layer(x))],
+                lambda x: [mx.tanh(mx.checkpoint(layer)(x))],
+            ),
+            (
+                hvp_x,
+                lambda x: [mx.tanh(layer(x))],
+                lambda x: [mx.tanh(mx.checkpoint(layer)(x))],
+            ),
+            (
+                hvp_x,
+                lambda x: [mx.sin(mx.tanh(x @ w) @ w)],
+                lambda x: [mx.checkpoint(lambda t: mx.sin(mx.tanh(t @ w) @ w))(x)],
+            ),
+        ]
+        for i, (run, f, fck) in enumerate(cases):
+            with self.subTest(case=i):
+                expected = run(f)
+                self.assertGreater(mx.abs(expected).max().item(), 0.0)
+                self.assertTrue(mx.allclose(expected, run(fck), rtol=1e-5, atol=1e-5))
+
+    def test_checkpoint_random_arrays_are_recomputed(self):
+        # Random masks are recomputed from the key instead of kept per block
+        H, L, D = 8, 256, 64
+
+        def block(x):
+            s = (x @ x.swapaxes(-1, -2)) / D
+            mask = mx.random.bernoulli(0.5, s.shape)
+            return x + (s * mask) @ x / L
+
+        def loss(x, n):
+            for _ in range(n):
+                x = mx.checkpoint(block)(x)
+            return x.sum()
+
+        def peak_memory(n):
+            mx.random.seed(0)
+            x = mx.random.normal((H, L, D))
+            mx.eval(x)
+            mx.synchronize()
+            gc.collect()
+            mx.reset_peak_memory()
+            base = mx.get_active_memory()
+            mx.eval(mx.grad(loss)(x, n))
+            return mx.get_peak_memory() - base
+
+        # The CUDA backend keeps every buffer of a batched graph alive until the
+        # graph finishes, so peak memory only grows linearly with the number of
+        # blocks once that window is full. Compare two sizes past it.
+        input_bytes = H * L * D * 4
+        mask_bytes = H * L * L
+        growth = peak_memory(128) - peak_memory(64)
+        self.assertLess(growth, 64 * (input_bytes + mask_bytes // 2))
+
+    def test_checkpoint_random_state_advances_as_without(self):
+        x = mx.ones((8,))
+
+        def f(x):
+            return (x * mx.random.bernoulli(0.5, x.shape)).sum()
+
+        mx.random.seed(5)
+        mx.eval(mx.grad(f)(x))
+        expected = mx.random.state[0]
+        mx.random.seed(5)
+        mx.eval(mx.grad(mx.checkpoint(f))(x))
+        self.assertTrue(mx.array_equal(mx.random.state[0], expected))
+
+    def test_checkpoint_hessian_vector_product(self):
+        mx.random.seed(0)
+        x = mx.random.normal((4, 16))
+        v = mx.random.normal((4, 16))
+        w = mx.random.normal((16, 16)) / 4
+
+        def hvp(f):
+            return mx.jvp(mx.grad(lambda x: f(x).sum()), [x], [v])[1][0]
+
+        cases = [
+            (
+                lambda x: mx.sin(x) ** 2,
+                lambda x: mx.checkpoint(lambda t: mx.sin(t) ** 2)(x),
+            ),
+            (
+                lambda x: mx.sin(x @ w),
+                lambda x: mx.checkpoint(lambda t, w: mx.sin(t @ w))(x, w),
+            ),
+        ]
+        for f, fck in cases:
+            expected = hvp(f)
+            self.assertGreater(mx.abs(expected).max().item(), 0.0)
+            self.assertTrue(mx.allclose(expected, hvp(fck), rtol=1e-5, atol=1e-5))
+
+    def test_derived_jvp_ignores_other_arguments(self):
+        # Differentiating x ** p with respect to p as well would give
+        # log(x) * 0 = nan for negative x
+        mx.random.seed(0)
+        x = mx.random.normal((4, 16))
+        t = mx.random.normal((4, 16))
+        p = mx.array(2.0)
+
+        f = mx.custom_function(lambda a, q: a**q)
+
+        @f.vjp
+        def f_vjp(primals, cotangent, output):
+            a, q = primals
+            return cotangent * q * a ** (q - 1), mx.zeros_like(q)
+
+        expected = mx.jvp(lambda x: [x**p], [x], [t])[1][0]
+        for fn in [mx.checkpoint(lambda a, q: a**q), f]:
+            actual = mx.jvp(lambda x: [fn(x, p)], [x], [t])[1][0]
+            self.assertTrue(mx.allclose(expected, actual))
+
+    def test_checkpoint_deep_region(self):
+        # The recorded region is walked with explicit stacks, so its depth is
+        # not bounded by the C++ stack (the recursive walks overflowed an 8 MB
+        # stack at about 40k ops). The checkpoint output is not differentiated,
+        # so only checkpoint itself walks the deep region.
+        x = mx.array([0.5, 1.0])
+        w = mx.array([2.0, 3.0])
+
+        def chain(t):
+            for _ in range(100_000):
+                t = mx.sin(t)
+            return t
+
+        def loss(w):
+            return (w * mx.stop_gradient(mx.checkpoint(chain)(x))).sum()
+
+        self.assertTrue(mx.allclose(mx.grad(loss)(w), chain(x)))
+
+    def test_checkpoint_different_graph_on_recompute(self):
+        calls = [0]
+        w = mx.array(2.0)
+
+        def fun(x):
+            calls[0] += 1
+            y = x * w
+            return mx.sin(y) if calls[0] == 1 else mx.cos(y)
+
+        with self.assertRaises(RuntimeError):
+            mx.eval(mx.grad(lambda x: mx.checkpoint(fun)(x).sum())(mx.ones(3)))
+
+    def test_checkpoint_releases_captures_after_grad(self):
+        captured = mx.ones((8, 8))
+        ref = weakref.ref(captured)
+
+        def loss(x, captured):
+            return mx.checkpoint(lambda t: mx.tanh(t @ captured))(x).sum()
+
+        g = mx.grad(loss, argnums=[0, 1])(mx.ones((2, 8)), captured)
+        mx.eval(g)
+        del g, captured
+        gc.collect()
+        self.assertIsNone(ref())
+
     def test_grad_with_copies(self):
         a = mx.array(2.0)
         arrays = [a, a, a]

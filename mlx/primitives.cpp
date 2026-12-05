@@ -1810,24 +1810,39 @@ std::vector<array> CustomTransforms::vjp(
     const std::vector<array>& outputs) {
   // Extract the inputs to the VJP function
   std::vector<array> inputs(primals.begin(), primals.end() - num_outputs_);
-
-  // Compute all the vjps
-  auto all_vjps = vjp_fun_(inputs, cotangents, outputs);
-  for (const auto& cot : cotangents) {
-    all_vjps.emplace_back(cot);
+  std::vector<int> input_argnums;
+  for (auto arg : argnums) {
+    if (arg < inputs.size()) {
+      input_argnums.push_back(arg);
+    }
   }
 
-  // Select the vjps requested
+  // Compute the requested vjps of the inputs. The trailing primals are the
+  // outputs and their vjps are the cotangents.
+  std::vector<array> input_vjps;
+  if (!input_argnums.empty()) {
+    input_vjps = vjp_fun_(inputs, cotangents, input_argnums, outputs);
+  }
   std::vector<array> vjps;
   vjps.reserve(argnums.size());
-  for (auto arg : argnums) {
-    vjps.push_back(all_vjps[arg]);
+  for (int i = 0, j = 0; i < argnums.size(); i++) {
+    if (argnums[i] < inputs.size()) {
+      vjps.push_back(input_vjps[j++]);
+    } else {
+      vjps.push_back(cotangents[argnums[i] - inputs.size()]);
+    }
   }
 
   // Finish all requested vjps before any of them can start an earlier
   // checkpoint.
   if (synchronize_vjps_ && vjps.size() > 1) {
-    return depends(vjps, vjps);
+    std::vector<array> dependencies;
+    for (auto& v : vjps) {
+      dependencies.push_back(stop_gradient(v, stream()));
+    }
+    for (auto& v : vjps) {
+      v = depends({v}, dependencies)[0];
+    }
   }
   return vjps;
 }
@@ -1867,6 +1882,22 @@ std::vector<array> Depends::vjp(
     }
   }
   return vjps;
+}
+
+std::vector<array> Depends::jvp(
+    const std::vector<array>& primals,
+    const std::vector<array>& tangents,
+    const std::vector<int>& argnums) {
+  std::vector<array> jvps;
+  jvps.reserve(primals.size());
+  for (int i = 0, j = 0; i < primals.size(); i++) {
+    if (j < argnums.size() && argnums[j] == i) {
+      jvps.push_back(tangents[j++]);
+    } else {
+      jvps.push_back(zeros_like(primals[i], stream()));
+    }
+  }
+  return jvps;
 }
 
 std::vector<array> Divide::vjp(
