@@ -1671,13 +1671,20 @@ std::pair<std::vector<array>, std::vector<int>> Convolution::vmap(
     out = unflatten(out, 0, {in.shape(0), in.shape(1)}, stream());
     return {{out}, {0}};
   } else if (!in_vmap && w_vmap) {
-    // flatten into the output channels of w
-    // unflatten the channels of the output
+    // order w's output channels by group first, then batch
+    // so that each channel group only reads their own input group
     if (axes[1] > 0) {
       w = moveaxis(w, axes[1], 0, stream());
     }
-    auto out = do_conv(in, flatten(w, 0, 1, stream()), groups_);
-    out = unflatten(out, -1, {w.shape(0), w.shape(1)}, stream());
+    auto b = w.shape(0);
+    auto c_out = w.shape(1);
+    w = unflatten(w, 1, {groups_, c_out / groups_}, stream());
+    w = swapaxes(w, 0, 1, stream());
+    w = flatten(w, 0, 2, stream());
+    auto out = do_conv(in, w, groups_);
+    out = unflatten(out, -1, {groups_, b, c_out / groups_}, stream());
+    out = swapaxes(out, -3, -2, stream());
+    out = flatten(out, -2, -1, stream());
     return {{out}, {static_cast<int>(out.ndim() - 2)}};
   } else if (in_vmap && w_vmap) {
     // use a group convolution when both inputs are vmapped
