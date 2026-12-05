@@ -44,6 +44,7 @@ void scan_gpu_inplace(
   }
 
   std::string kname;
+  kname.reserve(64);
   concatenate(
       kname,
       contiguous ? "contig_" : "strided_",
