@@ -1178,7 +1178,7 @@ class TestQuantized(mlx_tests.MLXTestCase):
             [32, 64],
             [mx.bfloat16, mx.float16],
             [-1, 1],
-            [2, 3, 4, 5, 6, 8],
+            [1, 2, 3, 4, 5, 6, 8],
         ):
             if k % gs:
                 continue
@@ -1196,6 +1196,25 @@ class TestQuantized(mlx_tests.MLXTestCase):
                 y = mx.quantized_matmul(x, q, scales, biases, group_size=gs, bits=bits)
                 expected = mx.full((1, n), sign * k / (4 * denom), dtype)
                 self.assertTrue(mx.array_equal(y, expected).item())
+
+        for k in (128, 2048):
+            with self.subTest(k=k):
+                # Eight FP16 inputs overflow, but the biased result fits.
+                x = mx.full((1, k), 10000, mx.float16)
+                q = mx.zeros((2, 7, k // 32), mx.uint32)
+                scales = mx.ones((2, 7, k // 64), mx.float16)
+                biases = mx.stack([scales[0], 2 * scales[0]]) * 2**-12
+                opts = dict(group_size=64, bits=1, stream=mx.gpu)
+                y = mx.quantized_matmul(x, q[0], scales[0], biases[0], **opts)
+                rhs = mx.array([1, 0], mx.uint32)
+                gathered = mx.gather_qmm(
+                    x[None], q, scales, biases, rhs_indices=rhs, **opts
+                )
+                expected = k * 10000 / 4096
+                self.assertEqual(y.tolist(), [[expected] * 7])
+                self.assertEqual(
+                    gathered.tolist(), [[[2 * expected] * 7], [[expected] * 7]]
+                )
 
     def test_qmm_accumulation_precision(self):
         # x repeats [1, eps, -1, 0] and each block of four weights along K is
