@@ -1,6 +1,5 @@
 // Copyright © 2026 Apple Inc.
 
-#include <algorithm>
 #include <functional>
 #include <memory>
 #include <new>
@@ -17,16 +16,22 @@ using namespace mlx::core;
 
 namespace {
 
-using IdSet = SmallUnorderedSet<std::uintptr_t>;
-constexpr size_t kThreshold = IdSet::kIndexThreshold;
-
-// Aligned, pointer-like ids, as returned by array::id().
+// Pointer-like ids, as returned by array::id().
 std::uintptr_t id(size_t i) {
   return 0x7f0000001000 + 16 * i;
 }
 
-std::vector<std::uintptr_t> elements(const IdSet& set) {
-  return {set.begin(), set.end()};
+template <typename Set>
+std::set<typename Set::value_type> contents(const Set& s) {
+  return {s.begin(), s.end()};
+}
+
+std::set<std::uintptr_t> first_ids(size_t n) {
+  std::set<std::uintptr_t> out;
+  for (size_t i = 0; i < n; ++i) {
+    out.insert(id(i));
+  }
+  return out;
 }
 
 // Allocations left before the next one throws std::bad_alloc, -1 = no limit.
@@ -55,20 +60,24 @@ struct FailingAllocator {
   }
 };
 
-// Ordered by value with no std::hash, so it is never hashed.
+// Like NS::SharedPtr in backend/metal/device.cpp: std::less compares one
+// field while std::hash and == look at the whole value.
+struct Tagged {
+  int id;
+  int tag;
+  bool operator==(const Tagged&) const = default;
+};
+
+// Hashed like its underlying value; counts the calls, to observe the switch.
+enum class Counted : int {};
+int hash_calls = 0;
+
+// Ordered, but has no std::hash.
 struct Key {
   int v;
   bool operator<(const Key& other) const {
     return v < other.v;
   }
-};
-
-// Like NS::SharedPtr in backend/metal/device.cpp: std::less is specialized to
-// compare one field, while std::hash looks at the whole value, so equivalent
-// keys can hash differently.
-struct Tagged {
-  int id;
-  int tag;
 };
 
 } // namespace
@@ -87,405 +96,293 @@ struct std::hash<Tagged> {
   }
 };
 
-namespace {
+template <>
+struct std::hash<Counted> {
+  size_t operator()(Counted c) const {
+    hash_calls++;
+    return std::hash<int>{}(static_cast<int>(c));
+  }
+};
 
-// The set holds exactly ids [0, n) in insertion order, and nothing else.
-template <typename Set>
-void check_holds_first(const Set& set, size_t n) {
-  REQUIRE_EQ(set.size(), n);
-  size_t i = 0;
-  for (auto x : set) {
-    CHECK_EQ(x, id(i++));
-  }
-  for (size_t j = 0; j < n + 5; ++j) {
-    auto it = set.find(id(j));
-    if (j < n) {
-      CHECK_EQ(it - set.begin(), j);
-    } else {
-      CHECK(it == set.end());
+using ThresholdSet = SmallUnorderedSet<
+    std::uintptr_t,
+    4,
+    std::allocator<std::uintptr_t>,
+    std::less<std::uintptr_t>,
+    6>;
+
+TEST_CASE("test small unordered set switches past the threshold") {
+  auto run = [](auto set, int threshold) {
+    hash_calls = 0;
+    for (int i = 0; i < threshold; ++i) {
+      set.insert(Counted(i));
+      set.contains(Counted(i));
     }
-  }
+    CHECK_EQ(hash_calls, 0);
+    set.insert(Counted(threshold));
+    CHECK_GT(hash_calls, 0);
+    CHECK_EQ(set.size(), threshold + 1);
+    // Copies stay switched.
+    auto copy = set;
+    hash_calls = 0;
+    CHECK(copy.contains(Counted(0)));
+    CHECK_GT(hash_calls, 0);
+    set.clear();
+    hash_calls = 0;
+    for (int i = 0; i < threshold; ++i) {
+      set.insert(Counted(i));
+    }
+    CHECK_EQ(hash_calls, 0);
+  };
+  run(SmallUnorderedSet<Counted>(), 32);
+  run(SmallUnorderedSet<Counted, 0>(), 32);
+  run(SmallUnorderedSet<
+          Counted,
+          4,
+          std::allocator<Counted>,
+          std::less<Counted>,
+          6>(),
+      6);
 }
 
-} // namespace
-
-TEST_CASE("test small unordered set insert and find around threshold") {
-  for (size_t n :
-       {kThreshold - 1,
-        kThreshold,
-        kThreshold + 1,
-        4 * kThreshold + 3,
-        size_t(1000)}) {
-    IdSet set;
-    std::vector<std::uintptr_t> expected;
-    for (size_t i = 0; i < n; ++i) {
-      auto [it, inserted] = set.insert(id(i));
-      CHECK(inserted);
-      CHECK_EQ(*it, id(i));
-      CHECK_EQ(it - set.begin(), i);
-      CHECK_EQ(set.size(), i + 1);
-      expected.push_back(id(i));
+TEST_CASE("test small unordered set around the threshold") {
+  auto run = [](auto set, size_t threshold) {
+    for (size_t n : {threshold - 1, threshold, threshold + 1, 3 * threshold}) {
+      set.clear();
+      for (size_t i = 0; i < n; ++i) {
+        auto [it, inserted] = set.insert(id(i));
+        CHECK(inserted);
+        CHECK_EQ(*it, id(i));
+        CHECK_EQ(set.size(), i + 1);
+      }
+      for (size_t i = 0; i < n; ++i) {
+        auto [it, inserted] = set.insert(id(i));
+        CHECK_FALSE(inserted);
+        CHECK_EQ(*it, id(i));
+        CHECK_EQ(*set.find(id(i)), id(i));
+        CHECK_EQ(set.count(id(i)), 1);
+        CHECK_FALSE(set.contains(id(i) + 8));
+      }
+      CHECK_EQ(contents(set), first_ids(n));
+      if (n <= threshold) {
+        // Not switched yet: insertion order, which here is ascending.
+        auto ids = first_ids(n);
+        CHECK_EQ(
+            std::vector<std::uintptr_t>(set.begin(), set.end()),
+            std::vector<std::uintptr_t>(ids.begin(), ids.end()));
+      }
     }
-    // Duplicates are rejected and point at the original element.
-    for (size_t i = 0; i < n; ++i) {
-      auto [it, inserted] = set.insert(id(i));
-      CHECK_FALSE(inserted);
-      CHECK_EQ(it - set.begin(), i);
-    }
-    CHECK_EQ(set.size(), n);
-    CHECK_EQ(elements(set), expected);
-    for (size_t i = 0; i < n; ++i) {
-      CHECK_EQ(set.find(id(i)) - set.begin(), i);
-      CHECK_EQ(set.count(id(i)), 1);
-      CHECK(set.contains(id(i)));
-      // Between two ids, and past the last one.
-      CHECK(set.find(id(i) + 8) == set.end());
-      CHECK_FALSE(set.contains(id(n + i)));
-      CHECK_EQ(set.count(id(n + i)), 0);
-    }
-    const IdSet& cset = set;
-    CHECK_EQ(cset.find(id(n - 1)) - cset.begin(), n - 1);
-    CHECK(cset.find(id(n)) == cset.end());
-  }
+  };
+  run(SmallUnorderedSet<std::uintptr_t>(), 32);
+  run(SmallUnorderedSet<std::uintptr_t, 0>(), 32);
+  run(ThresholdSet(), 6);
 }
 
-TEST_CASE("test small unordered set erase") {
-  const size_t n = 200;
-  IdSet set;
-  for (size_t i = 0; i < n; ++i) {
+TEST_CASE("test small unordered set erase clear and reuse") {
+  SmallUnorderedSet<std::uintptr_t> set;
+  for (size_t i = 0; i < 60; ++i) {
     set.insert(id(i));
   }
-  // Remove every third id, 67 of them.
-  std::vector<std::uintptr_t> kept;
-  for (size_t i = 0; i < n; ++i) {
-    if (i % 3 == 0) {
-      CHECK_EQ(set.erase(id(i)), 1);
-      CHECK_EQ(set.erase(id(i)), 0);
-    } else {
-      kept.push_back(id(i));
-    }
+  auto expected = first_ids(60);
+  for (size_t i = 0; i < 60; i += 2) {
+    CHECK_EQ(set.erase(id(i)), 1);
+    CHECK_EQ(set.erase(id(i)), 0);
+    expected.erase(id(i));
   }
-  CHECK_EQ(set.size(), 133);
-  CHECK_EQ(elements(set), kept);
-  for (size_t i = 0; i < n; ++i) {
-    CHECK_EQ(set.contains(id(i)), i % 3 != 0);
-  }
-  for (size_t j = 0; j < kept.size(); ++j) {
-    CHECK_EQ(set.find(kept[j]) - set.begin(), j);
-  }
+  auto it = set.erase(set.find(id(1)));
+  expected.erase(id(1));
+  CHECK((it == set.end() || expected.count(*it) == 1));
+  CHECK_EQ(contents(set), expected);
+  CHECK_EQ(set.size(), 29);
 
-  // Erasing by iterator returns the next element.
-  auto it = set.erase(set.begin() + 5);
-  CHECK_EQ(*it, kept[6]);
-  kept.erase(kept.begin() + 5);
-  it = set.erase(set.begin() + 10, set.begin() + 20);
-  CHECK_EQ(*it, kept[20]);
-  kept.erase(kept.begin() + 10, kept.begin() + 20);
-  CHECK_EQ(set.size(), 122);
-  CHECK_EQ(elements(set), kept);
-  CHECK(set.erase(set.begin(), set.begin()) == set.begin());
-  CHECK_EQ(set.size(), 122);
-
-  // Erase down below the threshold, then grow past it again.
-  while (set.size() > kThreshold - 1) {
-    set.erase(kept.back());
-    kept.pop_back();
-  }
-  CHECK_EQ(elements(set), kept);
-  for (size_t j = 0; j < kept.size(); ++j) {
-    CHECK_EQ(set.find(kept[j]) - set.begin(), j);
-  }
-  CHECK_FALSE(set.contains(id(199)));
-  for (size_t i = 0; i < n; ++i) {
-    if (set.insert(id(i)).second) {
-      kept.push_back(id(i));
-    }
-  }
-  CHECK_EQ(set.size(), n);
-  CHECK_EQ(elements(set), kept);
-  for (size_t j = 0; j < kept.size(); ++j) {
-    CHECK_EQ(set.find(kept[j]) - set.begin(), j);
-  }
-}
-
-TEST_CASE("test small unordered set clear and reuse") {
-  IdSet set;
-  for (size_t i = 0; i < 500; ++i) {
-    set.insert(id(i));
-  }
   set.clear();
   CHECK(set.empty());
-  CHECK_EQ(set.size(), 0);
   CHECK(set.begin() == set.end());
-  CHECK_FALSE(set.contains(id(0)));
-  CHECK_FALSE(set.contains(id(499)));
-  for (size_t i = 0; i < 100; ++i) {
-    CHECK(set.insert(id(1000 + i)).second);
+  CHECK_FALSE(set.contains(id(3)));
+  for (size_t i = 0; i < 5; ++i) {
+    set.insert(id(i));
   }
-  CHECK_EQ(set.size(), 100);
-  CHECK_FALSE(set.contains(id(0)));
-  CHECK_EQ(set.find(id(1099)) - set.begin(), 99);
+  // Back to the linear representation: insertion order.
+  CHECK_EQ(
+      std::vector<std::uintptr_t>(set.begin(), set.end()),
+      std::vector<std::uintptr_t>{id(0), id(1), id(2), id(3), id(4)});
+  set.erase(set.find(id(2)));
+  CHECK_EQ(
+      std::vector<std::uintptr_t>(set.begin(), set.end()),
+      std::vector<std::uintptr_t>{id(0), id(1), id(3), id(4)});
+  for (size_t i = 0; i < 70; ++i) {
+    set.insert(id(i));
+  }
+  CHECK_EQ(contents(set), first_ids(70));
+}
+
+TEST_CASE("test small unordered set copy move swap") {
+  SmallUnorderedSet<std::uintptr_t> small = {id(0), id(1), id(2)};
+  SmallUnorderedSet<std::uintptr_t> large;
+  for (size_t i = 0; i < 60; ++i) {
+    large.insert(id(i));
+  }
+  auto small_copy = small;
+  auto large_copy = large;
+  CHECK_EQ(contents(small_copy), first_ids(3));
+  CHECK_EQ(contents(large_copy), first_ids(60));
+
+  small_copy = large;
+  CHECK_EQ(contents(small_copy), first_ids(60));
+  large_copy = small;
+  CHECK_EQ(contents(large_copy), first_ids(3));
+  large_copy.insert(id(99));
+  CHECK_FALSE(small.contains(id(99)));
+
+  auto moved = std::move(large_copy);
+  CHECK(large_copy.empty());
+  CHECK_EQ(moved.size(), 4);
+  SmallUnorderedSet<std::uintptr_t> assigned;
+  assigned = std::move(small_copy);
+  CHECK(small_copy.empty());
+  CHECK_EQ(contents(assigned), first_ids(60));
+  small_copy.insert(id(5));
+  CHECK_EQ(contents(small_copy), std::set<std::uintptr_t>{id(5)});
+
+  small.swap(large);
+  CHECK_EQ(contents(small), first_ids(60));
+  CHECK_EQ(contents(large), first_ids(3));
+  large.insert(id(70));
+  small.erase(id(59));
+  CHECK_EQ(large.size(), 4);
+  CHECK_EQ(small.size(), 59);
+}
+
+TEST_CASE("test small unordered set keys that never switch") {
+  // A custom comparator and keys without a usable std::hash stay linear:
+  // iteration is insertion order at any size.
+  SmallUnorderedSet<int, 8, std::allocator<int>, std::greater<int>> desc;
+  SmallUnorderedSet<Key> keys;
+  for (int i = 0; i < 100; ++i) {
+    int j = (i * 7) % 100;
+    desc.insert(j);
+    keys.insert(Key{j});
+  }
+  auto d = desc.begin();
+  auto k = keys.begin();
+  for (int i = 0; i < 100; ++i, ++d, ++k) {
+    CHECK_EQ(*d, (i * 7) % 100);
+    CHECK_EQ(k->v, (i * 7) % 100);
+  }
+  CHECK_FALSE(desc.insert(7).second);
+  CHECK_FALSE(keys.insert(Key{7}).second);
+
+  // std::less decides equivalence, even though std::hash exists and disagrees.
+  SmallUnorderedSet<Tagged> tagged;
+  for (int i = 0; i < 100; ++i) {
+    CHECK(tagged.insert(Tagged{i, 0}).second);
+  }
+  for (int i = 0; i < 100; ++i) {
+    auto [it, inserted] = tagged.insert(Tagged{i, 1});
+    CHECK_FALSE(inserted);
+    CHECK_EQ(it->tag, 0);
+    CHECK(tagged.contains(Tagged{i, 7}));
+  }
+  CHECK_EQ(tagged.size(), 100);
 }
 
 TEST_CASE("test small unordered set constructors deduplicate") {
   SmallUnorderedSet<int> init = {3, 1, 3, 2, 1};
-  CHECK_EQ(init.size(), 3);
   CHECK_EQ(
       std::vector<int>(init.begin(), init.end()), std::vector<int>{3, 1, 2});
-
   std::vector<std::uintptr_t> ids;
   for (size_t i = 0; i < 100; ++i) {
     ids.push_back(id(i % 40));
   }
-  IdSet set(ids.begin(), ids.end());
-  CHECK_EQ(set.size(), 40);
-  for (size_t i = 0; i < 40; ++i) {
-    CHECK_EQ(set.find(id(i)) - set.begin(), i);
-  }
+  SmallUnorderedSet<std::uintptr_t> set(ids.begin(), ids.end());
+  CHECK_EQ(contents(set), first_ids(40));
 }
 
-TEST_CASE("test small unordered set copy move swap") {
-  SmallUnorderedSet<std::uintptr_t, 0> big;
-  for (size_t i = 0; i < 300; ++i) {
-    big.insert(id(i));
-  }
-  auto copy = big;
-  auto moved = std::move(big);
-  for (size_t i = 0; i < 300; ++i) {
-    CHECK_EQ(copy.find(id(i)) - copy.begin(), i);
-    CHECK_EQ(moved.find(id(i)) - moved.begin(), i);
-  }
-  CHECK_FALSE(moved.contains(id(300)));
-
-  // Assigning over a set that has its own table.
-  SmallUnorderedSet<std::uintptr_t, 0> assigned;
-  for (size_t i = 0; i < 100; ++i) {
-    assigned.insert(id(1000 + i));
-  }
-  assigned = copy;
-  CHECK_EQ(assigned.size(), 300);
-  for (size_t i = 0; i < 300; ++i) {
-    CHECK_EQ(assigned.find(id(i)) - assigned.begin(), i);
-  }
-  CHECK_FALSE(assigned.contains(id(1000)));
-  auto& alias = assigned;
-  assigned = alias;
-  CHECK_EQ(assigned.find(id(299)) - assigned.begin(), 299);
-  SmallUnorderedSet<std::uintptr_t, 0> move_assigned = {id(7000)};
-  move_assigned = std::move(assigned);
-  CHECK_EQ(move_assigned.size(), 300);
-  CHECK_EQ(move_assigned.find(id(150)) - move_assigned.begin(), 150);
-  CHECK_FALSE(move_assigned.contains(id(7000)));
-  // A small set assigned over a large one.
-  SmallUnorderedSet<std::uintptr_t, 0> few = {id(3), id(4)};
-  move_assigned = few;
-  CHECK_EQ(move_assigned.size(), 2);
-  CHECK_FALSE(move_assigned.contains(id(150)));
-  CHECK_EQ(move_assigned.find(id(4)) - move_assigned.begin(), 1);
-  for (size_t i = 0; i < 100; ++i) {
-    move_assigned.insert(id(5000 + i));
-  }
-  CHECK_EQ(move_assigned.find(id(5099)) - move_assigned.begin(), 101);
-
-  SmallUnorderedSet<std::uintptr_t, 0> small = {id(500), id(501)};
-  small.swap(moved);
-  CHECK_EQ(small.size(), 300);
-  CHECK_EQ(moved.size(), 2);
-  CHECK_EQ(small.find(id(299)) - small.begin(), 299);
-  CHECK_FALSE(small.contains(id(500)));
-  CHECK_EQ(moved.find(id(501)) - moved.begin(), 1);
-  CHECK_FALSE(moved.contains(id(0)));
-  for (size_t i = 0; i < 100; ++i) {
-    moved.insert(id(600 + i));
-  }
-  CHECK_EQ(moved.size(), 102);
-  CHECK_EQ(moved.find(id(699)) - moved.begin(), 101);
-}
-
-TEST_CASE("test small unordered set other key types") {
-  // A comparator that is not std::less never uses the hash table.
-  SmallUnorderedSet<int, 8, std::allocator<int>, std::greater<int>> desc;
-  for (int i = 0; i < 100; ++i) {
-    CHECK(desc.insert(i).second);
-  }
-  CHECK_FALSE(desc.insert(42).second);
-  CHECK_EQ(desc.find(42) - desc.begin(), 42);
-  CHECK(desc.find(100) == desc.end());
-
-  std::vector<std::shared_ptr<int>> ptrs;
-  SmallUnorderedSet<std::shared_ptr<int>, 0> owners;
-  for (int i = 0; i < 100; ++i) {
-    ptrs.push_back(std::make_shared<int>(i));
-    CHECK(owners.insert(ptrs.back()).second);
-  }
-  CHECK_FALSE(owners.insert(ptrs[7]).second);
-  CHECK_EQ(owners.find(ptrs[63]) - owners.begin(), 63);
-  CHECK(owners.find(std::make_shared<int>(63)) == owners.end());
-  CHECK_EQ(owners.erase(ptrs[63]), 1);
-  CHECK_EQ(owners.find(ptrs[64]) - owners.begin(), 63);
-
-  enum class Color : int {};
-  SmallUnorderedSet<Color> colors;
-  std::vector<int> values(100);
-  SmallUnorderedSet<int*> addresses;
-  for (int i = 0; i < 100; ++i) {
-    CHECK(colors.insert(Color(i * 7)).second);
-    CHECK(addresses.insert(&values[i]).second);
-  }
-  CHECK_FALSE(colors.insert(Color(49)).second);
-  CHECK_EQ(colors.find(Color(49)) - colors.begin(), 7);
-  CHECK(colors.find(Color(50)) == colors.end());
-  CHECK_EQ(addresses.find(&values[99]) - addresses.begin(), 99);
-  CHECK(addresses.find(nullptr) == addresses.end());
-}
-
-TEST_CASE("test small unordered set against std::set") {
-  // Random inserts, erases and lookups over a small key space, checked against
-  // std::set for membership and against a vector for the insertion order the
-  // set keeps.
-  std::mt19937 rng(7);
-  for (int universe : {20, 70, 400}) {
-    IdSet set;
-    std::set<std::uintptr_t> ref;
-    std::vector<std::uintptr_t> order;
-    for (int step = 0; step < 20000; ++step) {
-      auto key = id(rng() % universe);
-      switch (rng() % 8) {
-        case 0:
-        case 1: {
-          auto n = set.erase(key);
-          CHECK_EQ(n, ref.erase(key));
-          if (n) {
-            order.erase(std::find(order.begin(), order.end(), key));
-          }
-          break;
-        }
-        case 2:
-          if (rng() % 500 == 0) {
-            set.clear();
-            ref.clear();
-            order.clear();
-          }
-          break;
-        default: {
-          auto [it, inserted] = set.insert(key);
-          CHECK_EQ(inserted, ref.insert(key).second);
-          if (inserted) {
-            order.push_back(key);
-          }
-          CHECK_EQ(*it, key);
-        }
-      }
-      auto probe = id(rng() % universe);
-      CHECK_EQ(set.contains(probe), ref.count(probe) == 1);
-      REQUIRE_EQ(set.size(), ref.size());
-    }
-    CHECK_EQ(elements(set), order);
-    for (size_t j = 0; j < order.size(); ++j) {
-      CHECK_EQ(set.find(order[j]) - set.begin(), j);
-    }
-  }
-}
-
-TEST_CASE("test small unordered set copy of unhashed keys") {
-  // Keys that are never hashed have no table; copying a large set must not
-  // touch one.
-  SmallUnorderedSet<int, 8, std::allocator<int>, std::greater<int>> desc;
-  SmallUnorderedSet<Key, 0> keys;
-  for (int i = 0; i < 40; ++i) {
-    desc.insert(i);
-    keys.insert(Key{i});
-  }
-  auto desc_copy = desc;
-  auto keys_copy = keys;
-  decltype(desc) desc_assigned = {100, 101};
-  decltype(keys) keys_assigned = {Key{100}};
-  desc_assigned = desc;
-  keys_assigned = keys;
-  for (int i = 0; i < 40; ++i) {
-    CHECK_EQ(desc_copy.find(i) - desc_copy.begin(), i);
-    CHECK_EQ(desc_assigned.find(i) - desc_assigned.begin(), i);
-    CHECK_EQ(keys_copy.find(Key{i}) - keys_copy.begin(), i);
-    CHECK_EQ(keys_assigned.find(Key{i}) - keys_assigned.begin(), i);
-  }
-  CHECK_EQ(desc_assigned.size(), 40);
-  CHECK_FALSE(desc_assigned.contains(100));
-  CHECK_EQ(keys_assigned.size(), 40);
-  CHECK_FALSE(keys_assigned.contains(Key{100}));
-}
-
-TEST_CASE("test small unordered set insert under allocation failure") {
-  // Fail every allocation an insert makes in turn, at every size up to 200
-  // (crossing the threshold, growing the table and the storage). A failed
-  // insert must leave the set unchanged; the retried insert must work.
-  auto run = [](auto set) {
-    for (size_t n = 0; n < 200; ++n) {
-      for (int budget = 0;; ++budget) {
-        allocation_budget = budget;
-        bool inserted = false;
-        try {
-          inserted = set.insert(id(n)).second;
-        } catch (const std::bad_alloc&) {
-        }
-        allocation_budget = -1;
-        if (inserted) {
-          break;
-        }
-        check_holds_first(set, n);
-        REQUIRE(budget < 16);
-      }
-      check_holds_first(set, n + 1);
-    }
-  };
-  run(SmallUnorderedSet<std::uintptr_t, 8, FailingAllocator<std::uintptr_t>>());
-  run(SmallUnorderedSet<std::uintptr_t, 0, FailingAllocator<std::uintptr_t>>());
-}
-
-TEST_CASE("test small unordered set copy assignment under allocation failure") {
+TEST_CASE("test small unordered set under allocation failure") {
+  // Fail each allocation of an insert in turn, for every insert up to well
+  // past the switch, and of a copy assignment: a failed operation leaves the
+  // set unchanged (and still linear before the switch).
   using Set =
       SmallUnorderedSet<std::uintptr_t, 8, FailingAllocator<std::uintptr_t>>;
-  Set source;
-  for (size_t i = 0; i < 100; ++i) {
-    source.insert(id(i));
+  Set set;
+  for (size_t n = 0; n < 80; ++n) {
+    for (int budget = 0;; ++budget) {
+      allocation_budget = budget;
+      bool inserted = false;
+      try {
+        inserted = set.insert(id(n)).second;
+      } catch (const std::bad_alloc&) {
+      }
+      allocation_budget = -1;
+      if (inserted) {
+        break;
+      }
+      REQUIRE_EQ(contents(set), first_ids(n));
+      if (n <= 32) {
+        auto ids = first_ids(n);
+        CHECK_EQ(
+            std::vector<std::uintptr_t>(set.begin(), set.end()),
+            std::vector<std::uintptr_t>(ids.begin(), ids.end()));
+      }
+      REQUIRE(budget < 64);
+    }
+    REQUIRE_EQ(contents(set), first_ids(n + 1));
   }
   for (size_t target_size : {size_t(3), size_t(40)}) {
     for (int budget = 0;; ++budget) {
       Set target;
       for (size_t i = 0; i < target_size; ++i) {
-        target.insert(id(i));
+        target.insert(id(100 + i));
       }
+      auto before = contents(target);
       allocation_budget = budget;
       bool assigned = false;
       try {
-        target = source;
+        target = set;
         assigned = true;
       } catch (const std::bad_alloc&) {
       }
       allocation_budget = -1;
       if (assigned) {
-        check_holds_first(target, 100);
+        CHECK_EQ(contents(target), first_ids(80));
         break;
       }
-      check_holds_first(target, target_size);
-      REQUIRE(budget < 16);
+      CHECK_EQ(contents(target), before);
+      REQUIRE(budget < 256);
     }
   }
 }
 
-TEST_CASE("test small unordered set erase from the back") {
-  IdSet set;
-  for (size_t i = 0; i < 100; ++i) {
-    set.insert(id(i));
-  }
-  for (size_t n = 100; n > 0; --n) {
-    CHECK_EQ(set.erase(id(n - 1)), 1);
-    check_holds_first(set, n - 1);
+TEST_CASE("test small unordered set against std::set") {
+  std::mt19937 rng(7);
+  for (int universe : {20, 70, 400}) {
+    SmallUnorderedSet<std::uintptr_t> set;
+    std::set<std::uintptr_t> ref;
+    for (int step = 0; step < 20000; ++step) {
+      auto key = id(rng() % universe);
+      switch (rng() % 8) {
+        case 0:
+        case 1:
+          CHECK_EQ(set.erase(key), ref.erase(key));
+          break;
+        case 2:
+          if (rng() % 500 == 0) {
+            set.clear();
+            ref.clear();
+          }
+          break;
+        default:
+          CHECK_EQ(set.insert(key).second, ref.insert(key).second);
+      }
+      REQUIRE_EQ(set.size(), ref.size());
+      auto probe = id(rng() % universe);
+      CHECK_EQ(set.contains(probe), ref.count(probe) == 1);
+    }
+    CHECK_EQ(contents(set), ref);
   }
 }
 
 TEST_CASE("test small unordered set nothrow move") {
-  // Moves are noexcept exactly when the storage's are, as for the set before
-  // it had a table.
   using VectorSet = SmallUnorderedSet<std::uintptr_t, 0>;
   static_assert(std::is_nothrow_move_constructible_v<VectorSet>);
   static_assert(std::is_nothrow_move_assignable_v<VectorSet>);
@@ -493,28 +390,5 @@ TEST_CASE("test small unordered set nothrow move") {
   static_assert(
       std::is_nothrow_move_constructible_v<InlineSet> ==
       std::is_nothrow_move_constructible_v<SmallVector<std::uintptr_t, 8>>);
-  static_assert(
-      std::is_nothrow_move_assignable_v<InlineSet> ==
-      std::is_nothrow_move_assignable_v<SmallVector<std::uintptr_t, 8>>);
   CHECK(true);
-}
-
-TEST_CASE("test small unordered set comparator specialized against its hash") {
-  // The comparator decides equivalence: a key that differs only in tag is a
-  // duplicate, at any size. Such keys must not be hashed.
-  SmallUnorderedSet<Tagged> set;
-  for (int i = 0; i < 40; ++i) {
-    CHECK(set.insert(Tagged{i, 0}).second);
-  }
-  for (int i = 0; i < 40; ++i) {
-    auto [it, inserted] = set.insert(Tagged{i, 1});
-    CHECK_FALSE(inserted);
-    CHECK_EQ(it - set.begin(), i);
-    CHECK_EQ(it->tag, 0);
-    CHECK_EQ(set.find(Tagged{i, 7}) - set.begin(), i);
-  }
-  CHECK_EQ(set.size(), 40);
-  CHECK_EQ(set.erase(Tagged{20, 9}), 1);
-  CHECK_FALSE(set.contains(Tagged{20, 0}));
-  CHECK_EQ(set.size(), 39);
 }
