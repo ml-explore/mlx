@@ -1013,14 +1013,14 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def expm1(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def expm1(a: array | bool | int | float, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise exponential minus 1.
 
         Computes ``exp(x) - 1`` with greater precision for small ``x``.
 
         Args:
-            a (array): Input array.
+            a (array or bool or int or float): Input array or scalar with a non-complex dtype.
 
         Returns:
             array: The expm1 of ``a``.
@@ -1034,7 +1034,7 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def erf(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def erf(a: array | bool | int | float, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise error function.
 
@@ -1042,7 +1042,7 @@ void init_ops(nb::module_& m) {
           \mathrm{erf}(x) = \frac{2}{\sqrt{\pi}} \int_0^x e^{-t^2} \, dt
 
         Args:
-            a (array): Input array.
+            a (array or bool or int or float): Input array or scalar with a non-complex dtype.
 
         Returns:
             array: The error function of ``a``.
@@ -1056,12 +1056,12 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def erfinv(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def erfinv(a: array | bool | int | float, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise inverse of :func:`erf`.
 
         Args:
-            a (array): Input array.
+            a (array or bool or int or float): Input array or scalar with a non-complex dtype.
 
         Returns:
             array: The inverse error function of ``a``.
@@ -1463,7 +1463,7 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def sigmoid(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def sigmoid(a: array | bool | int | float, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise logistic sigmoid.
 
@@ -1473,7 +1473,7 @@ void init_ops(nb::module_& m) {
           \mathrm{sigmoid}(x) = \frac{1}{1 + e^{-x}}
 
         Args:
-            a (array): Input array.
+            a (array or bool or int or float): Input array or scalar with a non-complex dtype.
 
         Returns:
             array: The logistic sigmoid of ``a``.
@@ -2390,12 +2390,12 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def floor(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def floor(a: array | bool | int | float, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise floor.
 
         Args:
-            a (array): Input array.
+            a (array or bool or int or float): Input array or scalar with a non-complex dtype.
 
         Returns:
             array: The floor of ``a``.
@@ -2409,12 +2409,12 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def ceil(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def ceil(a: array | bool | int | float, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise ceil.
 
         Args:
-            a (array): Input array.
+            a (array or bool or int or float): Input array or scalar with a non-complex dtype.
 
         Returns:
             array: The ceil of ``a``.
