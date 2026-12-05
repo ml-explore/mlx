@@ -116,11 +116,12 @@
 
 #define instantiate_qvm_splitk(name, type, group_size, bits, split_k) \
   instantiate_kernel( \
-      #name "_" #type "_gs_" #group_size "_b_" #bits "_spk_" #split_k, \
+      #name "_" #type "_gs_" #group_size "_b_" #bits "_hgs_0_spk_" #split_k, \
       name,           \
       type,           \
       group_size,     \
       bits,           \
+      false,          \
       split_k)
 
 #define instantiate_qvm_splitk_all(type, group_size, bits)              \
@@ -173,11 +174,12 @@
 
 #define instantiate_qmv_wide(name, type, group_size, bits, vecs_per_tg, k_lanes, batched) \
   instantiate_kernel( \
-      #name "_" #type "_gs_" #group_size "_b_" #bits "_nv_" #vecs_per_tg "_kl_" #k_lanes "_batch_" #batched, \
+      #name "_" #type "_gs_" #group_size "_b_" #bits "_hgs_0_nv_" #vecs_per_tg "_kl_" #k_lanes "_batch_" #batched, \
       name,           \
       type,           \
       group_size,     \
       bits,           \
+      false,          \
       vecs_per_tg,    \
       k_lanes,        \
       batched)
@@ -201,11 +203,12 @@
 
 #define instantiate_qmv_mma(name, type, group_size, bits, wk, bn, tm) \
   instantiate_kernel( \
-      #name "_" #type "_gs_" #group_size "_b_" #bits "_wk_" #wk "_bn_" #bn "_tm_" #tm, \
+      #name "_" #type "_gs_" #group_size "_b_" #bits "_hgs_0_wk_" #wk "_bn_" #bn "_tm_" #tm, \
       name,           \
       type,           \
       group_size,     \
       bits,           \
+      false,          \
       wk,             \
       bn,             \
       tm)

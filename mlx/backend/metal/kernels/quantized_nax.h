@@ -2150,7 +2150,13 @@ template <
 
 // Few rows of x times transposed weights, as fp_qmv_nax. Each thread reads 32
 // values of a weight row per K step, which lie in one quantization group.
-template <typename T, int group_size, int bits, int WK = 8, int BN = 32>
+template <
+    typename T,
+    int group_size,
+    int bits,
+    bool has_global_scale, // unused
+    int WK = 8,
+    int BN = 32>
 [[kernel]] void affine_qmv_nax(
     const device uint32_t* w [[buffer(0)]],
     const device T* scales [[buffer(1)]],

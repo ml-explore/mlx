@@ -62,17 +62,17 @@
 
 #define instantiate_qmm_all(type, mode, group_size, bits, has_global_scale)                      \
   instantiate_qmm_aligned_batched(qmm_t, type, mode, group_size, bits, has_global_scale, 32, 32) \
+  instantiate_qmm_aligned(qmm_t_splitk, type, mode, group_size, bits, has_global_scale, 32, 32)  \
   instantiate_qmm_aligned(gather_qmm_t, type, mode, group_size, bits, has_global_scale, 32, 32)  \
+  instantiate_qmm_batched(qmm_n, type, mode, group_size, bits, has_global_scale, 32, 32)         \
   instantiate_qmm(gather_qmm_n, type, mode, group_size, bits, has_global_scale, 0, 0, 32, 32)
-
-#define instantiate_qmm_all_missing_global_scale(type, mode, group_size, bits)   \
-  instantiate_qmm_aligned(qmm_t_splitk, type, mode, group_size, bits, 0, 32, 32) \
-  instantiate_qmm_batched(qmm_n, type, mode, group_size, bits, 0, 32, 32)
 
 // Specializations for Fp4HalfLoader with 64x64 tiles.
 instantiate_qmm_aligned_batched(qmm_t, float16_t, mxfp4, 32, 4, 0, 64, 64)
 instantiate_qmm_aligned_batched(qmm_t, float16_t, nvfp4, 16, 4, 0, 64, 64)
+instantiate_qmm_aligned_batched(qmm_t, float16_t, nvfp4, 16, 4, 1, 64, 64)
 instantiate_qmm_aligned_batched(qmm_t, bfloat16_t, nvfp4, 16, 4, 0, 64, 64)
+instantiate_qmm_aligned_batched(qmm_t, bfloat16_t, nvfp4, 16, 4, 1, 64, 64)
 
 ///////////////////////////////////////////////////////////////////////////////
 // fp_qmv, fp_qmv_fast
@@ -134,16 +134,17 @@ instantiate_qmv_fast_narrow(bfloat16_t)
 
 #define instantiate_qvm_splitk(name, type, mode, group_size, bits, has_global_scale, split_k) \
   instantiate_kernel( \
-      #mode "_" #name "_" #type "_gs_" #group_size "_b_" #bits "_spk_" #split_k, \
-      fp_ ## name,    \
-      type,           \
-      group_size,     \
-      bits,           \
+      #mode "_" #name "_" #type "_gs_" #group_size "_b_" #bits "_hgs_" #has_global_scale "_spk_" #split_k, \
+      fp_ ## name,      \
+      type,             \
+      group_size,       \
+      bits,             \
+      has_global_scale, \
       split_k)
 
-#define instantiate_qvm_splitk_all_missing_global_scale(type, mode, group_size, bits) \
-  instantiate_qvm_splitk(qvm_splitk, type, mode, group_size, bits, 0, 8)              \
-  instantiate_qvm_splitk(qvm_splitk, type, mode, group_size, bits, 0, 32)
+#define instantiate_qvm_splitk_all(type, mode, group_size, bits, has_global_scale)    \
+  instantiate_qvm_splitk(qvm_splitk, type, mode, group_size, bits, has_global_scale, 8) \
+  instantiate_qvm_splitk(qvm_splitk, type, mode, group_size, bits, has_global_scale, 32)
 
 ///////////////////////////////////////////////////////////////////////////////
 // fp_gather_qmm_rhs
@@ -191,24 +192,25 @@ instantiate_qmv_fast_narrow(bfloat16_t)
 
 #define instantiate_qmv_wide(name, type, mode, group_size, bits, has_global_scale, vecs_per_tg, k_lanes, batched) \
   instantiate_kernel( \
-      #mode "_" #name "_" #type "_gs_" #group_size "_b_" #bits "_nv_" #vecs_per_tg "_kl_" #k_lanes "_batch_" #batched, \
-      fp_ ## name,    \
-      type,           \
-      group_size,     \
-      bits,           \
-      vecs_per_tg,    \
-      k_lanes,        \
+      #mode "_" #name "_" #type "_gs_" #group_size "_b_" #bits "_hgs_" #has_global_scale "_nv_" #vecs_per_tg "_kl_" #k_lanes "_batch_" #batched, \
+      fp_ ## name,      \
+      type,             \
+      group_size,       \
+      bits,             \
+      has_global_scale, \
+      vecs_per_tg,      \
+      k_lanes,          \
       batched)
 
 #define instantiate_qmv_wide_batched(name, type, mode, group_size, bits, has_global_scale, vecs_per_tg, k_lanes) \
   instantiate_qmv_wide(name, type, mode, group_size, bits, has_global_scale, vecs_per_tg, k_lanes, 0)            \
   instantiate_qmv_wide(name, type, mode, group_size, bits, has_global_scale, vecs_per_tg, k_lanes, 1)
 
-#define instantiate_qmv_wide_all_missing_global_scale(type, mode, group_size, bits) \
-  instantiate_qmv_wide_batched(qmv_wide, type, mode, group_size, bits, 0, 2, 16)    \
-  instantiate_qmv_wide_batched(qmv_wide, type, mode, group_size, bits, 0, 3, 16)    \
-  instantiate_qmv_wide_batched(qmv_wide, type, mode, group_size, bits, 0, 4, 16)    \
-  instantiate_qmv_wide_batched(qmv_wide, type, mode, group_size, bits, 0, 5, 16)
+#define instantiate_qmv_wide_all(type, mode, group_size, bits, has_global_scale)         \
+  instantiate_qmv_wide_batched(qmv_wide, type, mode, group_size, bits, has_global_scale, 2, 16) \
+  instantiate_qmv_wide_batched(qmv_wide, type, mode, group_size, bits, has_global_scale, 3, 16) \
+  instantiate_qmv_wide_batched(qmv_wide, type, mode, group_size, bits, has_global_scale, 4, 16) \
+  instantiate_qmv_wide_batched(qmv_wide, type, mode, group_size, bits, has_global_scale, 5, 16)
 
 ///////////////////////////////////////////////////////////////////////////////
 // fp_qmv_mma
@@ -216,20 +218,21 @@ instantiate_qmv_fast_narrow(bfloat16_t)
 
 #define instantiate_qmv_mma(name, type, mode, group_size, bits, has_global_scale, wk, bn, tm) \
   instantiate_kernel( \
-      #mode "_" #name "_" #type "_gs_" #group_size "_b_" #bits "_wk_" #wk "_bn_" #bn "_tm_" #tm, \
-      fp_ ## name,    \
-      type,           \
-      group_size,     \
-      bits,           \
-      wk,             \
-      bn,             \
+      #mode "_" #name "_" #type "_gs_" #group_size "_b_" #bits "_hgs_" #has_global_scale "_wk_" #wk "_bn_" #bn "_tm_" #tm, \
+      fp_ ## name,      \
+      type,             \
+      group_size,       \
+      bits,             \
+      has_global_scale, \
+      wk,               \
+      bn,               \
       tm)
 
-#define instantiate_qmv_mma_all_missing_global_scale(type, mode, group_size, bits) \
-  instantiate_qmv_mma(qmv_mma, type, mode, group_size, bits, 0, 4, 16, 1)          \
-  instantiate_qmv_mma(qmv_mma, type, mode, group_size, bits, 0, 4, 16, 2)          \
-  instantiate_qmv_mma(qmv_mma, type, mode, group_size, bits, 0, 8, 16, 1)          \
-  instantiate_qmv_mma(qmv_mma, type, mode, group_size, bits, 0, 8, 16, 2)
+#define instantiate_qmv_mma_all(type, mode, group_size, bits, has_global_scale)     \
+  instantiate_qmv_mma(qmv_mma, type, mode, group_size, bits, has_global_scale, 4, 16, 1) \
+  instantiate_qmv_mma(qmv_mma, type, mode, group_size, bits, has_global_scale, 4, 16, 2) \
+  instantiate_qmv_mma(qmv_mma, type, mode, group_size, bits, has_global_scale, 8, 16, 1) \
+  instantiate_qmv_mma(qmv_mma, type, mode, group_size, bits, has_global_scale, 8, 16, 2)
 
 ///////////////////////////////////////////////////////////////////////////////
 // Instantiation
@@ -239,15 +242,14 @@ instantiate_qmv_fast_narrow(bfloat16_t)
   instantiate_simple_all(type, mode, group_size, bits, has_global_scale)          \
   instantiate_qmm_all(type, mode, group_size, bits, has_global_scale)             \
   instantiate_qmv_all(type, mode, group_size, bits, has_global_scale)             \
+  instantiate_qmv_wide_all(type, mode, group_size, bits, has_global_scale)        \
+  instantiate_qmv_mma_all(type, mode, group_size, bits, has_global_scale)         \
   instantiate_qvm_all(type, mode, group_size, bits, has_global_scale)             \
+  instantiate_qvm_splitk_all(type, mode, group_size, bits, has_global_scale)      \
   instantiate_grouped_qmm_all(type, mode, group_size, bits, has_global_scale)
 
 #define instantiate_quantized_all_missing_global_scale(type, mode, group_size, bits) \
-  instantiate_qmm_all_missing_global_scale(type, mode, group_size, bits)             \
-  instantiate_qvm_splitk_all_missing_global_scale(type, mode, group_size, bits)      \
-  instantiate_qmv_quad_all_missing_global_scale(type, mode, group_size, bits)        \
-  instantiate_qmv_wide_all_missing_global_scale(type, mode, group_size, bits)        \
-  instantiate_qmv_mma_all_missing_global_scale(type, mode, group_size, bits)
+  instantiate_qmv_quad_all_missing_global_scale(type, mode, group_size, bits)
 
 #define instantiate_quantized_all_quants(type)     \
   instantiate_quantized_all(type, mxfp4, 32, 4, 0) \

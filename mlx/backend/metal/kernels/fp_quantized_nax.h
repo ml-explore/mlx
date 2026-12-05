@@ -244,7 +244,7 @@ METAL_FUNC void fp_qmm_t_impl(
       WM * WN * SIMD_SIZE,
       group_size,
       bits,
-      has_global_scale>;
+      false>;
 
   // Set the block
   const int K_w = K * bytes_per_pack / pack_factor;
@@ -260,7 +260,7 @@ METAL_FUNC void fp_qmm_t_impl(
   y += y_row * static_cast<int64_t>(N) + y_col;
 
   // Make the weight loader
-  loader_w_t loader_w(wl, scales, K, Ws, simd_gid, simd_lid, global_scale);
+  loader_w_t loader_w(wl, scales, K, Ws, simd_gid, simd_lid);
 
   constexpr short SM = BM / WM;
   constexpr short SN = BN / WN;
@@ -330,6 +330,14 @@ METAL_FUNC void fp_qmm_t_impl(
 
         x += BK;
         loader_w.next();
+      }
+
+      if constexpr (has_global_scale) {
+        const float inv_scale_enc = *global_scale / (F8E4M3_MAX * F4E2M1_MAX);
+        STEEL_PRAGMA_UNROLL
+        for (short i = 0; i < Dtile.kElemsPerTile; i++) {
+          Dtile.elems()[i] *= inv_scale_enc;
+        }
       }
 
       // Store results to device memory
@@ -466,6 +474,7 @@ template <
     typename T,
     int group_size,
     int bits,
+    bool has_global_scale,
     typename Wtype,
     typename U = T,
     int BM = 64,
@@ -475,6 +484,7 @@ template <
 METAL_FUNC void fp_qmm_t_nax_staged_impl(
     const device uint32_t* w,
     const device uint8_t* scales,
+    const device float* global_scale,
     const device T* x,
     device U* y,
     threadgroup Wtype* Ws,
@@ -626,6 +636,13 @@ METAL_FUNC void fp_qmm_t_nax_staged_impl(
 
   if (rows <= 0) {
     return;
+  }
+  if constexpr (has_global_scale) {
+    const float inv_scale_enc = *global_scale / (F8E4M3_MAX * F4E2M1_MAX);
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < Dtile.kElemsPerTile; i++) {
+      Dtile.elems()[i] *= inv_scale_enc;
+    }
   }
   y += (y_row + sm) * static_cast<int64_t>(N) + y_col;
   if (rows == SM) {
@@ -905,17 +922,19 @@ template <
         tid);
   }
   if constexpr (WN == 1) {
-    static_assert(aligned_N && !has_global_scale, "Staged impl");
+    static_assert(aligned_N, "Staged impl");
     fp_qmm_t_nax_staged_impl<
         T,
         group_size,
         bits,
+        has_global_scale,
         Wtype,
         T,
         BM,
         BK,
         BN,
-        BM / WM>(w, scales, x, y, Ws, K, N, M, K, tid, simd_gid, simd_lid);
+        BM / WM>(
+        w, scales, global_scale, x, y, Ws, K, N, M, K, tid, simd_gid, simd_lid);
   } else {
     fp_qmm_t_impl<
         T,
@@ -950,7 +969,7 @@ template <
     typename T,
     int group_size,
     int bits,
-    bool has_global_scale, // unimplemented
+    bool has_global_scale,
     bool aligned_N,
     bool batched, // unused
     int BM = 64,
@@ -962,6 +981,7 @@ template <
 [[kernel]] void fp_qmm_t_nax_splitk(
     const device uint32_t* w [[buffer(0)]],
     const device uint8_t* scales [[buffer(1)]],
+    const device float* global_scale [[buffer(2)]],
     const device T* x [[buffer(3)]],
     device float* y [[buffer(4)]],
     const constant int& K [[buffer(5)]],
@@ -992,6 +1012,7 @@ template <
         T,
         group_size,
         bits,
+        has_global_scale,
         Wtype,
         float,
         BM,
@@ -1000,6 +1021,7 @@ template <
         BM / WM>(
         (const device uint32_t*)wl,
         scales,
+        global_scale,
         x,
         y,
         Ws,
@@ -1015,7 +1037,7 @@ template <
         T,
         group_size,
         bits,
-        false,
+        has_global_scale,
         aligned_N,
         BM,
         BK,
@@ -1026,7 +1048,7 @@ template <
         float>(
         (const device uint32_t*)wl,
         scales,
-        nullptr,
+        global_scale,
         x,
         y,
         Ws,
@@ -1493,12 +1515,14 @@ template <
     typename T,
     int group_size,
     int bits,
+    bool has_global_scale,
     int WK = 8,
     int BN = 32,
     typename Wtype = bfloat>
 [[kernel]] void fp_qmv_nax(
     const device uint32_t* w,
     const device uint8_t* scales,
+    const device float* global_scale,
     const device T* x,
     device T* y,
     const constant int& K,
@@ -1628,6 +1652,13 @@ template <
       STEEL_PRAGMA_UNROLL
       for (short j = 0; j < Dtile.kNumFrags; j++) {
         Dtile.val_frags[j] += Ptile.val_frags[j];
+      }
+    }
+    if constexpr (has_global_scale) {
+      const float inv_scale_enc = *global_scale / (F8E4M3_MAX * F4E2M1_MAX);
+      STEEL_PRAGMA_UNROLL
+      for (short i = 0; i < Dtile.kElemsPerTile; i++) {
+        Dtile.elems()[i] *= inv_scale_enc;
       }
     }
     Dtile.store_rows(y, N, M);
