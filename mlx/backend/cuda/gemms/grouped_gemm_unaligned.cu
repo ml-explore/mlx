@@ -170,6 +170,18 @@ struct GemmConfiguration : public CommonGemmConfiguration<T, Arch, 1> {
   static const int kStages = 2;
 };
 
+// Tensor core GEMM configuration for sm80 and later.
+template <typename T, int kAlignmentC, int Stages>
+struct TensorOpGemmConfiguration
+    : public CommonGemmConfiguration<T, cutlass::arch::Sm80, kAlignmentC> {
+  using OpClass = cutlass::arch::OpClassTensorOp;
+  using ThreadblockShape = cutlass::gemm::GemmShape<256, 128, 32>;
+  using WarpShape = cutlass::gemm::GemmShape<64, 64, 32>;
+  using InstructionShape = cutlass::gemm::GemmShape<16, 8, 32 / sizeof(T)>;
+  static const int kAlignmentAB = 1;
+  static const int kStages = Stages;
+};
+
 // Specialized GEMM configuration for sm80 and later.
 template <typename T, typename Arch, int kAlignmentC>
 struct GemmConfiguration<
@@ -178,25 +190,15 @@ struct GemmConfiguration<
     kAlignmentC,
     true,
     std::enable_if_t<Arch::kMinComputeCapability >= 80 && sizeof(T) <= 4>>
-    : public CommonGemmConfiguration<T, cutlass::arch::Sm80, kAlignmentC> {
-  using OpClass = cutlass::arch::OpClassTensorOp;
-  using ThreadblockShape = cutlass::gemm::GemmShape<256, 128, 32>;
-  using WarpShape = cutlass::gemm::GemmShape<64, 64, 32>;
-  using InstructionShape = cutlass::gemm::GemmShape<16, 8, 32 / sizeof(T)>;
-  static const int kAlignmentAB = 1;
-  static const int kStages = 2;
-};
+    : public TensorOpGemmConfiguration<T, kAlignmentC, 2> {};
 
-// Specialized GEMM configuration for tf32 on sm80.
+// Specialized GEMM configuration for tf32 on sm80, with 3 stages to use
+// SM80_CP_ASYNC. That needs 144 KiB of shared memory, and sm86 and sm89 only
+// allow 99 KiB per block, so they fall back to 2 stages.
 template <int kAlignmentC>
 struct GemmConfiguration<float, cutlass::arch::Sm80, kAlignmentC, true>
-    : public CommonGemmConfiguration<float, cutlass::arch::Sm80, kAlignmentC> {
-  using OpClass = cutlass::arch::OpClassTensorOp;
-  using ThreadblockShape = cutlass::gemm::GemmShape<256, 128, 32>;
-  using WarpShape = cutlass::gemm::GemmShape<64, 64, 32>;
-  using InstructionShape = cutlass::gemm::GemmShape<16, 8, 8>;
-  static const int kAlignmentAB = 1;
-  static const int kStages = 3; // use SM80_CP_ASYNC
+    : public TensorOpGemmConfiguration<float, kAlignmentC, 3> {
+  using Fallback = TensorOpGemmConfiguration<float, kAlignmentC, 2>;
 };
 
 // Specialized GEMM configuration for 16-bit types with 128-bit loads on sm80
@@ -228,6 +230,101 @@ class GemmGroupedEncoder
   }
 };
 
+template <typename GemmConfiguration, typename LayoutA, typename LayoutB>
+using GroupedGemmKernel = typename cutlass::gemm::kernel::DefaultGemmGrouped<
+    typename GemmConfiguration::Element,
+    LayoutA,
+    cutlass::ComplexTransform::kNone,
+    GemmConfiguration::kAlignmentAB,
+    typename GemmConfiguration::Element,
+    LayoutB,
+    cutlass::ComplexTransform::kNone,
+    GemmConfiguration::kAlignmentAB,
+    typename GemmConfiguration::Accumulator,
+    cutlass::layout::RowMajor,
+    typename GemmConfiguration::Accumulator,
+    typename GemmConfiguration::OpClass,
+    typename GemmConfiguration::Arch,
+    typename GemmConfiguration::ThreadblockShape,
+    typename GemmConfiguration::WarpShape,
+    typename GemmConfiguration::InstructionShape,
+    typename GemmConfiguration::EpilogueOutputOp,
+    cutlass::gemm::threadblock::GemmBatchedIdentityThreadblockSwizzle,
+    GemmConfiguration::kStages>::GemmKernel;
+
+// A configuration that does not fit in the shared memory of every device can
+// name a smaller one as its Fallback.
+template <typename GemmConfiguration, typename = void>
+struct has_fallback : std::false_type {};
+
+template <typename GemmConfiguration>
+struct has_fallback<
+    GemmConfiguration,
+    std::void_t<typename GemmConfiguration::Fallback>> : std::true_type {};
+
+template <typename GemmConfiguration, typename LayoutA, typename LayoutB>
+void grouped_gemm_v2_launch(
+    int group_count,
+    ProblemSize* problem_sizes,
+    int64_t* a_lds,
+    int64_t* b_lds,
+    int64_t* out_lds,
+    void* a_ptrs,
+    void* b_ptrs,
+    void* out_ptrs,
+    cu::CommandEncoder& encoder) {
+  using GemmKernel = GroupedGemmKernel<GemmConfiguration, LayoutA, LayoutB>;
+  constexpr int smem_bytes = sizeof(typename GemmKernel::SharedStorage);
+  int max_smem_bytes = encoder.device().max_shared_memory_per_block_optin();
+  if (smem_bytes > max_smem_bytes) {
+    if constexpr (has_fallback<GemmConfiguration>::value) {
+      return grouped_gemm_v2_launch<
+          typename GemmConfiguration::Fallback,
+          LayoutA,
+          LayoutB>(
+          group_count,
+          problem_sizes,
+          a_lds,
+          b_lds,
+          out_lds,
+          a_ptrs,
+          b_ptrs,
+          out_ptrs,
+          encoder);
+    } else {
+      throw std::runtime_error(
+          fmt::format(
+              "[grouped_gemm] Kernel needs {} bytes of shared memory but the "
+              "device allows {}.",
+              smem_bytes,
+              max_smem_bytes));
+    }
+  }
+
+  using GemmGrouped = GemmGroupedEncoder<GemmKernel>;
+  static int threadblock_count = GemmGrouped::sufficient();
+  typename GemmGrouped::Arguments args(
+      problem_sizes,
+      group_count,
+      threadblock_count,
+      {/* alpha */ 1, /* beta */ 0},
+      reinterpret_cast<typename GemmGrouped::ElementA**>(a_ptrs),
+      reinterpret_cast<typename GemmGrouped::ElementB**>(b_ptrs),
+      reinterpret_cast<typename GemmGrouped::ElementC**>(out_ptrs),
+      reinterpret_cast<typename GemmGrouped::ElementC**>(out_ptrs),
+      a_lds,
+      b_lds,
+      out_lds,
+      out_lds);
+
+  GemmGrouped gemm;
+  CHECK_CUTLASS_ERROR(gemm.initialize(
+      args,
+      allocate_workspace(encoder, gemm.get_workspace_size(args)),
+      encoder.stream()));
+  gemm.encode(encoder);
+}
+
 // Invoke the grouped GEMM of CUTLASS 2.x API, which supports small alignments.
 template <typename GemmConfiguration>
 void grouped_gemm_v2(
@@ -252,49 +349,16 @@ void grouped_gemm_v2(
           b_transposed_tag.value,
           cutlass::layout::ColumnMajor,
           cutlass::layout::RowMajor>;
-      using GemmKernel = typename cutlass::gemm::kernel::DefaultGemmGrouped<
-          typename GemmConfiguration::Element,
-          LayoutA,
-          cutlass::ComplexTransform::kNone,
-          GemmConfiguration::kAlignmentAB,
-          typename GemmConfiguration::Element,
-          LayoutB,
-          cutlass::ComplexTransform::kNone,
-          GemmConfiguration::kAlignmentAB,
-          typename GemmConfiguration::Accumulator,
-          cutlass::layout::RowMajor,
-          typename GemmConfiguration::Accumulator,
-          typename GemmConfiguration::OpClass,
-          typename GemmConfiguration::Arch,
-          typename GemmConfiguration::ThreadblockShape,
-          typename GemmConfiguration::WarpShape,
-          typename GemmConfiguration::InstructionShape,
-          typename GemmConfiguration::EpilogueOutputOp,
-          cutlass::gemm::threadblock::GemmBatchedIdentityThreadblockSwizzle,
-          GemmConfiguration::kStages>::GemmKernel;
-      using GemmGrouped = GemmGroupedEncoder<GemmKernel>;
-
-      static int threadblock_count = GemmGrouped::sufficient();
-      typename GemmGrouped::Arguments args(
-          problem_sizes,
+      grouped_gemm_v2_launch<GemmConfiguration, LayoutA, LayoutB>(
           group_count,
-          threadblock_count,
-          {/* alpha */ 1, /* beta */ 0},
-          reinterpret_cast<typename GemmGrouped::ElementA**>(a_ptrs),
-          reinterpret_cast<typename GemmGrouped::ElementB**>(b_ptrs),
-          reinterpret_cast<typename GemmGrouped::ElementC**>(out_ptrs),
-          reinterpret_cast<typename GemmGrouped::ElementC**>(out_ptrs),
+          problem_sizes,
           a_lds,
           b_lds,
           out_lds,
-          out_lds);
-
-      GemmGrouped gemm;
-      CHECK_CUTLASS_ERROR(gemm.initialize(
-          args,
-          allocate_workspace(encoder, gemm.get_workspace_size(args)),
-          encoder.stream()));
-      gemm.encode(encoder);
+          a_ptrs,
+          b_ptrs,
+          out_ptrs,
+          encoder);
     });
   });
 }
