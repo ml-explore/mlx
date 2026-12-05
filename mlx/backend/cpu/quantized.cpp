@@ -615,8 +615,8 @@ void fp_qmm_t_simd(
       simd::Simd<float, S> acc(0);
       auto x_local = x;
       for (int k = 0; k < K; k += group_size) {
-        T scale =
-            dequantize_scale<T, group_size>(*scales_local++) * inv_scale_enc;
+        float scale = dequantize_scale<float, group_size>(*scales_local++) *
+            inv_scale_enc;
 
         simd::Simd<float, S> g_acc(0);
         for (int kw = 0; kw < packs_in_group; kw += packs_per_simd) {
@@ -1055,16 +1055,39 @@ void QuantizedMatmul::eval_cpu(const std::vector<array>& inputs, array& out) {
           out, x, w, scales, biases, group_size_, bits_, transpose_, acc);
     });
   } else {
+    bool has_global_scale =
+        (mode_ == QuantizationMode::Nvfp4 && inputs.size() == 4);
+    std::optional<array> global_scale;
+    if (has_global_scale) {
+      global_scale = ensure_row_contiguous(inputs[3], encoder, stream());
+      encoder.set_input_array(*global_scale);
+    }
     auto acc = qmm_accumulator(out, transpose_, encoder);
     encoder.dispatch([out = array::unsafe_weak_copy(out),
                       x = array::unsafe_weak_copy(x),
                       w = array::unsafe_weak_copy(w),
                       scales = array::unsafe_weak_copy(scales),
+                      global_scale = global_scale
+                          ? array::unsafe_weak_copy(*global_scale)
+                          : array({}, float32, nullptr, {}),
+                      has_global_scale,
                       acc = array::unsafe_weak_copy(acc),
                       group_size_ = group_size_,
                       bits_ = bits_,
                       transpose_ = transpose_]() mutable {
-      fp_qmm_dispatch(out, x, w, scales, group_size_, bits_, transpose_, acc);
+      float inv_scale_enc = has_global_scale
+          ? (*global_scale.data<float>() / (F8E4M3_MAX * F4E2M1_MAX))
+          : 1.0f;
+      fp_qmm_dispatch(
+          out,
+          x,
+          w,
+          scales,
+          group_size_,
+          bits_,
+          transpose_,
+          acc,
+          inv_scale_enc);
     });
   }
 }
