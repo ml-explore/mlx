@@ -1686,6 +1686,335 @@ class TestConv(mlx_tests.MLXTestCase):
                     f"C{Cin}->{Cout} k{kd}{kh}{kw} flip={flip}",
                 )
 
+    @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
+    def test_conv_3D_small_kd_stride_and_padding(self):
+        mx.random.seed(0)
+
+        cases = [
+            # (T, H, W, Cin, Cout, kdim, stride, padding)
+            # Temporal stride > 1 without padding
+            (7, 12, 12, 16, 32, (3, 3, 3), (2, 1, 1), (0, 0, 0)),
+            (8, 14, 14, 32, 32, (3, 3, 3), (2, 2, 2), (0, 0, 0)),
+            (9, 10, 10, 16, 16, (3, 3, 3), (3, 1, 1), (0, 0, 0)),
+            # Temporal padding > 0 with stride 1
+            (5, 16, 16, 32, 32, (3, 3, 3), (1, 1, 1), (1, 1, 1)),
+            (5, 12, 12, 16, 32, (3, 3, 3), (1, 1, 1), (2, 1, 1)),
+            (4, 10, 10, 16, 16, (3, 1, 1), (1, 1, 1), (3, 0, 0)),
+            # Asymmetric causal temporal padding (pad_lo=2, pad_hi=0)
+            (5, 16, 16, 32, 32, (3, 3, 3), (1, 1, 1), ([2, 1, 1], [0, 1, 1])),
+            # Combined temporal stride > 1 and padding > 0
+            (7, 16, 16, 32, 32, (3, 3, 3), (2, 1, 1), (1, 1, 1)),
+            (9, 16, 16, 32, 48, (3, 3, 3), (2, 2, 2), (1, 1, 1)),
+            (8, 12, 12, 16, 32, (3, 3, 3), (3, 1, 1), (2, 1, 1)),
+            (7, 14, 14, 32, 32, (3, 3, 3), (2, 1, 1), ([2, 1, 1], [0, 1, 1])),
+            # T=1 keyframes
+            (1, 64, 64, 32, 32, (3, 3, 3), (1, 1, 1), (1, 1, 1)),
+            (1, 64, 64, 32, 32, (3, 3, 3), (1, 1, 1), (2, 1, 1)),
+            (1, 64, 64, 32, 32, (3, 3, 3), (1, 1, 1), ([2, 1, 1], [0, 1, 1])),
+            # Edge cases: KD=1, KD=5, KD=7, OD=1, partially OOB taps
+            (6, 12, 12, 32, 16, (1, 3, 3), (2, 1, 1), (1, 1, 1)),
+            (6, 10, 10, 16, 32, (5, 3, 3), (2, 1, 1), (2, 1, 1)),
+            (8, 8, 8, 16, 16, (7, 1, 1), (2, 1, 1), (3, 0, 0)),
+            (2, 10, 10, 16, 16, (3, 3, 3), (3, 1, 1), (1, 1, 1)),
+            (2, 8, 8, 16, 16, (5, 1, 1), (3, 1, 1), (3, 0, 0)),
+        ]
+
+        for dtype, atol, rtol in (
+            (mx.float32, 1e-4, 1e-4),
+            (mx.float16, 2e-2, 2e-2),
+            (mx.bfloat16, 8e-2, 8e-2),
+        ):
+            for T, H, W, Cin, Cout, kdim, stride, padding in cases:
+                kd, kh, kw = kdim
+                scale = 1.0 / math.sqrt(kd * kh * kw * Cin)
+                x = mx.random.normal((1, T, H, W, Cin)).astype(dtype)
+                w = (mx.random.normal((Cout, kd, kh, kw, Cin)) * scale).astype(dtype)
+                flips = (False, True) if dtype == mx.float32 else (False,)
+                for flip in flips:
+                    with self.subTest(
+                        dtype=dtype,
+                        shape=(T, H, W, Cin, Cout),
+                        kdim=kdim,
+                        stride=stride,
+                        padding=padding,
+                        flip=flip,
+                    ):
+                        y_gpu = mx.conv_general(
+                            x, w, stride=stride, padding=padding, flip=flip
+                        )
+                        y_cpu = mx.conv_general(
+                            x,
+                            w,
+                            stride=stride,
+                            padding=padding,
+                            flip=flip,
+                            stream=mx.cpu,
+                        )
+                        mx.eval(y_gpu, y_cpu)
+                        self.assertEqual(y_gpu.shape, y_cpu.shape)
+                        self.assertTrue(
+                            mx.allclose(
+                                y_gpu.astype(mx.float32),
+                                y_cpu.astype(mx.float32),
+                                rtol=rtol,
+                                atol=atol,
+                            )
+                        )
+
+        # Winograd-sized 3D shapes (C=O=128, 3x3 spatial): verify T=1 keyframes
+        # match single-tap 2D Winograd bit-for-bit across all dtypes, strided
+        # Winograd matches CPU in float32, and implicit GEMM fallback matches
+        # CPU across float32/float16/bfloat16.
+        wg_cases = (
+            (1, 64, 64, 128, 128, (1, 1, 1), (1, 1, 1), 1),
+            (1, 64, 64, 128, 128, (1, 1, 1), ([2, 1, 1], [0, 1, 1]), 2),
+            (5, 48, 48, 128, 128, (2, 1, 1), (1, 1, 1), None),
+        )
+        for dtype, atol, rtol in (
+            (mx.float32, 1e-3, 1e-3),
+            (mx.float16, 2e-2, 2e-2),
+            (mx.bfloat16, 8e-2, 8e-2),
+        ):
+            for T, H, W, Cin, Cout, stride, padding, single_kd in wg_cases:
+                scale = 1.0 / math.sqrt(27 * Cin)
+                x = mx.random.normal((1, T, H, W, Cin)).astype(dtype)
+                w = (mx.random.normal((Cout, 3, 3, 3, Cin)) * scale).astype(dtype)
+                with self.subTest(
+                    path="winograd",
+                    dtype=dtype,
+                    shape=(T, H, W, Cin, Cout),
+                    stride=stride,
+                    padding=padding,
+                ):
+                    y_gpu = mx.conv_general(x, w, stride=stride, padding=padding)
+                    mx.eval(y_gpu)
+                    if single_kd is not None:
+                        y_2d = mx.conv2d(x[:, 0], w[:, single_kd], padding=(1, 1))[
+                            :, None
+                        ]
+                        mx.eval(y_2d)
+                        self.assertTrue(mx.array_equal(y_gpu, y_2d))
+                    if dtype == mx.float32:
+                        y_cpu = mx.conv_general(
+                            x, w, stride=stride, padding=padding, stream=mx.cpu
+                        )
+                        mx.eval(y_cpu)
+                        self.assertTrue(mx.allclose(y_gpu, y_cpu, rtol=rtol, atol=atol))
+                    else:
+                        with mx.config.scoped_update(MLX_CONV_WINOGRAD=0):
+                            y_ig = mx.conv_general(x, w, stride=stride, padding=padding)
+                            mx.eval(y_ig)
+                        y_cpu = mx.conv_general(
+                            x, w, stride=stride, padding=padding, stream=mx.cpu
+                        )
+                        mx.eval(y_cpu)
+                        self.assertTrue(
+                            mx.allclose(
+                                y_ig.astype(mx.float32),
+                                y_cpu.astype(mx.float32),
+                                rtol=rtol,
+                                atol=atol,
+                            )
+                        )
+
+        # Edge case where ALL temporal taps are out-of-bounds -> exact zeros.
+        for dtype in (mx.float32, mx.float16, mx.bfloat16):
+            x = mx.ones((1, 1, 8, 8, 16), dtype=dtype)
+            w = mx.ones((16, 2, 3, 3, 16), dtype=dtype)
+            y_gpu = mx.conv3d(x, w, stride=(5, 1, 1), padding=(3, 1, 1))
+            y_cpu = mx.conv3d(x, w, stride=(5, 1, 1), padding=(3, 1, 1), stream=mx.cpu)
+            mx.eval(y_gpu, y_cpu)
+            self.assertEqual(y_gpu.shape, y_cpu.shape)
+            self.assertEqual(y_gpu.shape, (1, 2, 8, 8, 16))
+            self.assertTrue(mx.array_equal(y_gpu, mx.zeros_like(y_gpu)))
+            self.assertTrue(mx.array_equal(y_gpu, y_cpu))
+
+        # Non-zero buffer offsets on contiguous sliced input and weight.
+        x_big = mx.random.normal((2, 7, 12, 12, 16))
+        w_big = mx.random.normal((32, 3, 3, 3, 16)) * 0.1
+        x_slice = x_big[1:2, 1:6]
+        w_slice = w_big[16:32]
+        y_gpu = mx.conv3d(x_slice, w_slice, stride=(2, 1, 1), padding=(1, 1, 1))
+        y_cpu = mx.conv3d(
+            x_slice, w_slice, stride=(2, 1, 1), padding=(1, 1, 1), stream=mx.cpu
+        )
+        mx.eval(y_gpu, y_cpu)
+        self.assertTrue(mx.allclose(y_gpu, y_cpu, rtol=1e-4, atol=1e-4))
+
+    @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
+    def test_conv_3D_small_kd_depth_tiling(self):
+        tile_key = "MLX_CONV_3D_TILE_DEPTH"
+        ws_key = "MLX_CONV_3D_WORKING_SET"
+
+        # Cover both Winograd (48x48, C=O=128) and implicit GEMM (16x16, strided)
+        cases = (
+            # (in_shape, wt_shape, stride, padding, flip, bit_exact)
+            (
+                (1, 8, 48, 48, 128),
+                (128, 3, 3, 3, 128),
+                (1, 1, 1),
+                (1, 1, 1),
+                False,
+                True,
+            ),
+            (
+                (1, 9, 48, 48, 128),
+                (128, 3, 3, 3, 128),
+                (2, 1, 1),
+                (1, 1, 1),
+                False,
+                True,
+            ),
+            (
+                (1, 7, 48, 48, 128),
+                (128, 3, 3, 3, 128),
+                (1, 1, 1),
+                ([2, 1, 1], [0, 1, 1]),
+                False,
+                True,
+            ),
+            ((1, 9, 16, 16, 32), (48, 3, 3, 3, 32), (2, 2, 2), (1, 1, 1), False, True),
+            ((1, 7, 12, 12, 16), (32, 5, 3, 3, 16), (1, 1, 1), (2, 1, 1), True, True),
+            ((1, 2, 10, 10, 16), (16, 3, 1, 1, 16), (1, 1, 1), (3, 0, 0), False, False),
+        )
+
+        def run(x, w, stride, padding, flip, env={}):
+            with mx.config.scoped_update(**env):
+                y = mx.conv_general(x, w, stride=stride, padding=padding, flip=flip)
+                mx.eval(y)
+                return np.array(y)
+
+        for in_shape, wt_shape, stride, padding, flip, bit_exact in cases:
+            np.random.seed(0)
+            scale = 1.0 / math.sqrt(np.prod(wt_shape[1:]))
+            x = mx.array(np.random.normal(size=in_shape).astype(np.float32))
+            w = mx.array((np.random.normal(size=wt_shape) * scale).astype(np.float32))
+            b = mx.zeros((wt_shape[0],))
+            mx.eval(x, w, b)
+
+            cpu_ref = np.array(
+                mx.conv_general(
+                    x, w, stride=stride, padding=padding, flip=flip, stream=mx.cpu
+                )
+            )
+            untiled = run(x, w, stride, padding, flip)
+            self.assertTrue(np.allclose(untiled, cpu_ref, atol=1e-3, rtol=1e-3))
+
+            for tile in (1, 2, 3):
+                with self.subTest(
+                    in_shape=in_shape,
+                    stride=stride,
+                    padding=padding,
+                    flip=flip,
+                    tile=tile,
+                ):
+                    tiled = run(x, w, stride, padding, flip, {tile_key: tile})
+                    if bit_exact:
+                        self.assertTrue(np.array_equal(untiled, tiled))
+                    else:
+                        self.assertTrue(
+                            np.allclose(tiled, cpu_ref, atol=1e-3, rtol=1e-3)
+                        )
+
+                    # Verify consumer op sees fenced tiled output.
+                    with mx.config.scoped_update(**{tile_key: tile}):
+                        fused = (
+                            mx.conv_general(
+                                x, w, stride=stride, padding=padding, flip=flip
+                            )
+                            + b
+                        )
+                        mx.eval(fused)
+                    self.assertTrue(np.allclose(untiled, fused, atol=1e-4))
+
+            # Mid-range working set forces the automatic selector itself to
+            # tile to ~2 frames while staying on the same 2D path.
+            if bit_exact and in_shape[1] >= 7:
+                _, iD, iH, iW, C = in_shape
+                OC, kD, kH, kW, _ = wt_shape
+                oD, oH, oW = untiled.shape[1:4]
+                out_frame = oH * oW * OC * 4
+                pH = 6 * ((max(iH + 1, oH + 2) - 2 + 5) // 6) + 2
+                pW = 6 * ((max(iW + 1, oW + 2) - 2 + 5) // 6) + 2
+                tiles_per_n = ((oH + 5) // 6) * ((oW + 5) // 6)
+                is_wg = (
+                    (not flip)
+                    and stride[1] == 1
+                    and stride[2] == 1
+                    and kH == 3
+                    and kW == 3
+                    and C % 32 == 0
+                    and OC % 32 == 0
+                    and (C + OC) >= 256
+                )
+                per_n = out_frame
+                if is_wg:
+                    per_n += pH * pW * C * 4 + 64 * tiles_per_n * (C + OC) * 4
+                with self.subTest(in_shape=in_shape, budget="auto_tiled"):
+                    auto_tiled = run(
+                        x, w, stride, padding, flip, {ws_key: int(20 * per_n)}
+                    )
+                    self.assertTrue(np.array_equal(untiled, auto_tiled))
+
+            # Very small working set forces minimum depth tile and implicit
+            # GEMM fallback.
+            with self.subTest(in_shape=in_shape, budget="tiny"):
+                constrained = run(x, w, stride, padding, flip, {ws_key: 1})
+                self.assertTrue(np.allclose(constrained, cpu_ref, atol=1e-3, rtol=1e-3))
+
+            # Verify agreement with direct 3D implicit GEMM fallback.
+            with self.subTest(in_shape=in_shape, path="vs_implicit_gemm_3d"):
+                ig3d = run(x, w, stride, padding, flip, {"MLX_CONV_3D_SMALL_KD": 0})
+                self.assertTrue(np.allclose(untiled, ig3d, atol=1e-3, rtol=1e-3))
+
+    @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
+    def test_conv_3D_small_kd_grad(self):
+        mx.random.seed(0)
+        grad_cases = (
+            ((1, 5, 10, 10, 16), (32, 3, 3, 3, 16), (1, 1, 1), (1, 1, 1), False),
+            ((1, 7, 10, 10, 16), (32, 3, 3, 3, 16), (2, 1, 1), (1, 1, 1), False),
+            ((1, 7, 12, 12, 16), (32, 3, 3, 3, 16), (2, 2, 2), (1, 1, 1), False),
+            ((1, 8, 10, 10, 16), (16, 3, 3, 3, 16), (3, 1, 1), (2, 1, 1), False),
+            (
+                (1, 5, 10, 10, 16),
+                (32, 3, 3, 3, 16),
+                (1, 1, 1),
+                ([2, 1, 1], [0, 1, 1]),
+                False,
+            ),
+            ((1, 7, 10, 10, 16), (16, 3, 3, 3, 16), (2, 1, 1), (1, 1, 1), True),
+        )
+        for in_shape, wt_shape, stride, padding, flip in grad_cases:
+            with self.subTest(
+                in_shape=in_shape,
+                wt_shape=wt_shape,
+                stride=stride,
+                padding=padding,
+                flip=flip,
+            ):
+                scale = 1.0 / math.sqrt(np.prod(wt_shape[1:]))
+                x = mx.random.normal(in_shape)
+                w = mx.random.normal(wt_shape) * scale
+
+                def f(a, b, stream):
+                    return mx.conv_general(
+                        a,
+                        b,
+                        stride=stride,
+                        padding=padding,
+                        flip=flip,
+                        stream=stream,
+                    )
+
+                out_cpu = f(x, w, mx.cpu)
+                cotan = mx.random.normal(out_cpu.shape)
+                _, grads_gpu = mx.vjp(lambda a, b: f(a, b, mx.gpu), [x, w], [cotan])
+                _, grads_cpu = mx.vjp(lambda a, b: f(a, b, mx.cpu), [x, w], [cotan])
+                mx.eval(grads_gpu, grads_cpu)
+                for g_gpu, g_cpu in zip(grads_gpu, grads_cpu):
+                    self.assertEqual(g_gpu.shape, g_cpu.shape)
+                    self.assertTrue(mx.allclose(g_gpu, g_cpu, atol=1e-4, rtol=1e-4))
+
     def test_grouped_conv_padding_stays_in_output(self):
         # groups takes the direct CPU kernel. Padding taller than the output
         # used to run the border loop past the buffer.
