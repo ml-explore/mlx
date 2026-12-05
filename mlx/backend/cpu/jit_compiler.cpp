@@ -14,6 +14,9 @@
 #if defined(_MSC_VER) && \
     (defined(_M_X64) || defined(_M_IX86) || defined(_M_AMD64))
 #include <intrin.h>
+#elif (defined(__GNUC__) || defined(__clang__)) && \
+    (defined(__x86_64__) || defined(__i386__) || defined(__amd64__))
+#include <cpuid.h>
 #endif
 
 namespace mlx::core {
@@ -157,8 +160,9 @@ bool supports_avx2_target() {
 
 #if defined(__x86_64__) || defined(__i386__) || defined(__amd64__)
   __builtin_cpu_init();
+  unsigned int eax, ebx, ecx, edx;
   return __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
-      __builtin_cpu_supports("f16c");
+      __get_cpuid(1, &eax, &ebx, &ecx, &edx) && (ecx & bit_F16C);
 #else
   return false;
 #endif
