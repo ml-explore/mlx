@@ -1640,6 +1640,174 @@ class TestBlas(mlx_tests.MLXTestCase):
         self.assertTrue(mx.allclose(dc1[0], dc2[0], atol=1e-4))
         self.assertTrue(mx.allclose(dc1[1], dc2[1], atol=1e-4))
 
+    def test_gather_mm_strided_batch(self):
+        # Operands whose matrices are packed but whose batch is not, e.g. one
+        # half of a fused [E, 2N, K] expert stack.
+        def check(a, b, rhs, sorted_indices, tol):
+            c1 = a @ b.reshape(-1, *b.shape[-2:])[rhs]
+            c2 = mx.gather_mm(a, b, rhs_indices=rhs, sorted_indices=sorted_indices)
+            self.assertEqual(c1.shape, c2.shape)
+            self.assertTrue(mx.allclose(c1, c2, rtol=tol, atol=tol))
+
+        # 16-bit CUDA cases are in test_gather_mm_unaligned_operands: before
+        # sm80 the CUDA gather kernel rounds each 16-bit product, so it does not
+        # match a 16-bit matmul to 1e-3.
+        dtypes = [(mx.float32, 1e-4)]
+        if mx.metal.is_available() and mx.default_device() == mx.gpu:
+            dtypes += [
+                (mx.float16, 1e-3),
+                (mx.bfloat16, 1e-2),
+            ]
+
+        E = 4
+        rhs_sorted = mx.array([0, 0, 1, 1, 1, 2, 3, 3], mx.uint32)
+        rhs_unsorted = mx.array([3, 1, 0, 2, 2, 0, 1, 3], mx.uint32)
+        # M = 16 reaches the tiled gather kernels on backends that use a
+        # matrix-vector kernel for small M.
+        for (N, K), M, sorted_indices, (dtype, tol) in product(
+            ((32, 64), (12, 64), (12, 36)), (1, 4, 16), (True, False), dtypes
+        ):
+            rhs = rhs_sorted if sorted_indices else rhs_unsorted
+            a = mx.random.normal((8, M, K), dtype=dtype)
+
+            def sub_test(name, a, b, idx=rhs):
+                with self.subTest(
+                    b=name, N=N, K=K, M=M, sorted_indices=sorted_indices, dtype=dtype
+                ):
+                    check(a, b, idx, sorted_indices, tol)
+
+            # [E, N, K] halves transposed to [E, K, N] as nn.SwitchLinear does
+            fused = mx.random.normal((E, 2 * N, K), dtype=dtype)
+            for i, w in enumerate(mx.split(fused, 2, axis=1)):
+                sub_test(f"transposed half {i}", a, w.swapaxes(-1, -2))
+            sub_test("transposed reversed", a, fused[::-1, :N].swapaxes(-1, -2))
+
+            # Row major [E, K, N] halves of a fused [E, 2K, N] stack
+            fused = mx.random.normal((E, 2 * K, N), dtype=dtype)
+            for i, b in enumerate(mx.split(fused, 2, axis=1)):
+                sub_test(f"row major half {i}", a, b)
+
+            # 4-D expert stacks, with and without a single batch stride
+            fused = mx.random.normal((2, 4, K, N), dtype=dtype)
+            sub_test("4d strided", a, fused[:, ::2])
+            sub_test("4d reversed", a, fused[::-1, ::2])
+            fused = mx.random.normal((4, 4, K, N), dtype=dtype)
+            idx = mx.array([0, 1, 3, 3, 4, 5, 6, 7], mx.uint32)
+            if not sorted_indices:
+                idx = idx[::-1]
+            sub_test("4d not strided", a, fused[:, :2], idx)
+
+            # One matrix broadcast over the experts (batch stride 0)
+            w = mx.random.normal((1, K, N), dtype=dtype)
+            sub_test("broadcast", a, mx.broadcast_to(w, (E, K, N)))
+            wt = mx.broadcast_to(w.swapaxes(-1, -2), (E, N, K))
+            sub_test("broadcast transposed", a, wt.swapaxes(-1, -2))
+
+            # A strided batch of a
+            b = mx.random.normal((E, K, N), dtype=dtype)
+            x = mx.random.normal((8, 2 * M, K), dtype=dtype)
+            sub_test("a strided", x[:, M:], b)
+
+            # Column major a
+            x = mx.random.normal((8, K, M), dtype=dtype)
+            sub_test("a transposed", x.swapaxes(-1, -2), b)
+
+            # A batch of a that broadcasts with the indices
+            sub_test("a broadcast", a[:1], b)
+
+    @unittest.skipIf(mx.default_device() != mx.gpu, "16-bit gather_mm needs a GPU")
+    def test_gather_mm_unaligned_operands(self):
+        # 16-bit operands whose contiguous axis, base pointer or batch stride
+        # does not allow 16-byte loads, and an aligned strided control.
+        E, K = 4, 64
+        dtype = mx.float16
+        rhs_sorted = mx.array([0, 0, 1, 1, 1, 2, 3, 3], mx.uint32)
+        rhs_unsorted = mx.array([3, 1, 0, 2, 2, 0, 1, 3], mx.uint32)
+        for M, sorted_indices in product((1, 4, 12), (True, False)):
+            rhs = rhs_sorted if sorted_indices else rhs_unsorted
+            a = mx.random.normal((8, M, K), dtype=dtype)
+
+            def sub_test(name, a, b):
+                with self.subTest(b=name, M=M, sorted_indices=sorted_indices):
+                    c1 = mx.gather_mm(
+                        a, b, rhs_indices=rhs, sorted_indices=sorted_indices
+                    )
+                    b32 = b.astype(mx.float32).reshape(-1, *b.shape[-2:])
+                    c2 = (a.astype(mx.float32) @ b32[rhs]).astype(dtype)
+                    self.assertTrue(mx.allclose(c1, c2, rtol=1e-2, atol=2e-2))
+
+            sub_test("row major N=12", a, mx.random.normal((E, K, 12), dtype=dtype))
+            x = mx.random.normal((8, K, M), dtype=dtype)
+            sub_test(
+                "a transposed",
+                x.swapaxes(-1, -2),
+                mx.random.normal((E, K, 32), dtype=dtype),
+            )
+            flat = mx.random.normal((E * K * 32 + 4,), dtype=dtype)
+            sub_test("offset 4", a, flat[4:].reshape(E, K, 32))
+            flat = mx.random.normal((E * (K * 32 + 4),), dtype=dtype)
+            sub_test(
+                "batch stride K*N+4",
+                a,
+                mx.as_strided(flat, (E, K, 32), (K * 32 + 4, 32, 1)),
+            )
+            fused = mx.random.normal((E, 64, K), dtype=dtype)
+            sub_test(
+                "transposed half 1", a, mx.split(fused, 2, axis=1)[1].swapaxes(-1, -2)
+            )
+
+    def test_matmul_negative_batch_strides(self):
+        # 2-D batches with a negative outer stride, against numpy.
+        np.random.seed(0)
+
+        def arr(*shape):
+            x = np.random.normal(size=shape).astype(np.float32)
+            return mx.array(x)[::-1, ::2]
+
+        for M, K, N in ((1, 64, 32), (4, 64, 32), (16, 64, 32), (16, 64, 1)):
+            with self.subTest(M=M, K=K, N=N):
+                a, b, c = arr(4, 4, M, K), arr(4, 4, K, N), arr(4, 4, M, N)
+                a_np, b_np, c_np = (np.array(x) for x in (a, b, c))
+                self.assertTrue(
+                    np.allclose(np.array(a @ b), a_np @ b_np, rtol=1e-4, atol=1e-4)
+                )
+                self.assertTrue(
+                    np.allclose(
+                        np.array(mx.addmm(c, a, b)),
+                        c_np + a_np @ b_np,
+                        rtol=1e-4,
+                        atol=1e-4,
+                    )
+                )
+
+    def test_block_masked_mm_negative_batch_strides(self):
+        np.random.seed(0)
+        bs, K, N = 32, 64, 64
+
+        def arr(*shape):
+            x = np.random.normal(size=shape).astype(np.float32)
+            return mx.array(x)[::-1, ::2]
+
+        def mask(*shape):
+            return mx.array(np.random.uniform(size=shape) < 0.6)[::-1, ::2]
+
+        def expand(m, rows, cols):
+            m = np.repeat(np.repeat(np.array(m), bs, axis=-2), bs, axis=-1)
+            return m[..., :rows, :cols]
+
+        for M in (1, 64):
+            with self.subTest(M=M):
+                tm = (M + bs - 1) // bs
+                a, b = arr(4, 4, M, K), arr(4, 4, K, N)
+                out_mask = mask(4, 4, tm, N // bs)
+                lhs_mask = mask(4, 4, tm, K // bs)
+                rhs_mask = mask(4, 4, K // bs, N // bs)
+                out = mx.block_masked_mm(a, b, bs, out_mask, lhs_mask, rhs_mask)
+                a_np = np.array(a) * expand(lhs_mask, M, K)
+                b_np = np.array(b) * expand(rhs_mask, K, N)
+                ref = (a_np @ b_np) * expand(out_mask, M, N)
+                self.assertTrue(np.allclose(np.array(out), ref, rtol=1e-4, atol=1e-4))
+
     def test_segmented_mm(self):
         def segmented_mm_ref(a, b, s):
             s = s.tolist()

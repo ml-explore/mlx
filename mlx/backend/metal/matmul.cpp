@@ -62,7 +62,7 @@ ensure_batch_contiguous(const array& x, metal::Device& d, const Stream& s) {
 
   bool rc = true;
   for (int i = 0; i < x.ndim() - 3; i++) {
-    rc &= x.strides()[i + 1] * x.shape(i) == x.strides()[i];
+    rc &= x.strides()[i + 1] * x.shape(i + 1) == x.strides()[i];
   }
   if (rc) {
     auto stx = x.strides()[x.ndim() - 2];
