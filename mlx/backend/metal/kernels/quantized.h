@@ -1861,6 +1861,7 @@ template <
     typename T,
     int group_size,
     int bits,
+    bool has_global_scale, // unused
     int vecs_per_tg,
     int k_lanes,
     bool batched>
@@ -1916,7 +1917,14 @@ template <
       simd_lid);
 }
 
-template <typename T, int group_size, int bits, int WK, int BN, int TM>
+template <
+    typename T,
+    int group_size,
+    int bits,
+    bool has_global_scale, // unused
+    int WK,
+    int BN,
+    int TM>
 [[kernel]] void affine_qmv_mma(
     const device uint32_t* w,
     const device T* scales,
@@ -2192,7 +2200,12 @@ template <
       simd_lid);
 }
 
-template <typename T, const int group_size, const int bits, int split_k = 32>
+template <
+    typename T,
+    const int group_size,
+    const int bits,
+    bool has_global_scale, // unused
+    int split_k = 32>
 [[kernel]] void affine_qvm_splitk(
     const device uint32_t* w [[buffer(0)]],
     const device T* scales [[buffer(1)]],

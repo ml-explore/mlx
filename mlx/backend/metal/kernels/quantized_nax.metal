@@ -89,14 +89,15 @@
 // affine_qmv_nax
 ///////////////////////////////////////////////////////////////////////////////
 
-#define instantiate_qmv_nax(type, group_size, bits)                            \
-  instantiate_kernel(                                                          \
-      "affine_qmv_nax_" #type "_gs_" #group_size "_b_" #bits "_wk_8_bn_32",    \
-      affine_qmv_nax,                                                          \
-      type,                                                                    \
-      group_size,                                                              \
-      bits,                                                                    \
-      8,                                                                       \
+#define instantiate_qmv_nax(type, group_size, bits)                                 \
+  instantiate_kernel(                                                               \
+      "affine_qmv_nax_" #type "_gs_" #group_size "_b_" #bits "_hgs_0_wk_8_bn_32",   \
+      affine_qmv_nax,                                                               \
+      type,                                                                         \
+      group_size,                                                                   \
+      bits,                                                                         \
+      false,                                                                        \
+      8,                                                                            \
       32)
 
 #define instantiate_qmv_nax_all(group_size, bits) \
