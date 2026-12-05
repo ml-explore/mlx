@@ -1756,6 +1756,58 @@ class TestBlas(mlx_tests.MLXTestCase):
                 "transposed half 1", a, mx.split(fused, 2, axis=1)[1].swapaxes(-1, -2)
             )
 
+    def test_matmul_negative_batch_strides(self):
+        # 2-D batches with a negative outer stride, against numpy.
+        np.random.seed(0)
+
+        def arr(*shape):
+            x = np.random.normal(size=shape).astype(np.float32)
+            return mx.array(x)[::-1, ::2]
+
+        for M, K, N in ((1, 64, 32), (4, 64, 32), (16, 64, 32), (16, 64, 1)):
+            with self.subTest(M=M, K=K, N=N):
+                a, b, c = arr(4, 4, M, K), arr(4, 4, K, N), arr(4, 4, M, N)
+                a_np, b_np, c_np = (np.array(x) for x in (a, b, c))
+                self.assertTrue(
+                    np.allclose(np.array(a @ b), a_np @ b_np, rtol=1e-4, atol=1e-4)
+                )
+                self.assertTrue(
+                    np.allclose(
+                        np.array(mx.addmm(c, a, b)),
+                        c_np + a_np @ b_np,
+                        rtol=1e-4,
+                        atol=1e-4,
+                    )
+                )
+
+    def test_block_masked_mm_negative_batch_strides(self):
+        np.random.seed(0)
+        bs, K, N = 32, 64, 64
+
+        def arr(*shape):
+            x = np.random.normal(size=shape).astype(np.float32)
+            return mx.array(x)[::-1, ::2]
+
+        def mask(*shape):
+            return mx.array(np.random.uniform(size=shape) < 0.6)[::-1, ::2]
+
+        def expand(m, rows, cols):
+            m = np.repeat(np.repeat(np.array(m), bs, axis=-2), bs, axis=-1)
+            return m[..., :rows, :cols]
+
+        for M in (1, 64):
+            with self.subTest(M=M):
+                tm = (M + bs - 1) // bs
+                a, b = arr(4, 4, M, K), arr(4, 4, K, N)
+                out_mask = mask(4, 4, tm, N // bs)
+                lhs_mask = mask(4, 4, tm, K // bs)
+                rhs_mask = mask(4, 4, K // bs, N // bs)
+                out = mx.block_masked_mm(a, b, bs, out_mask, lhs_mask, rhs_mask)
+                a_np = np.array(a) * expand(lhs_mask, M, K)
+                b_np = np.array(b) * expand(rhs_mask, K, N)
+                ref = (a_np @ b_np) * expand(out_mask, M, N)
+                self.assertTrue(np.allclose(np.array(out), ref, rtol=1e-4, atol=1e-4))
+
     def test_segmented_mm(self):
         def segmented_mm_ref(a, b, s):
             s = s.tolist()
