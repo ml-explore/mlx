@@ -397,8 +397,10 @@ def main():
         self_test()
         return 0
 
-    ops = collect_ops([(ROOT / h).read_text() for h in OP_HEADERS])
-    primitives = collect_primitives([(ROOT / h).read_text() for h in PRIMITIVE_HEADERS])
+    ops = collect_ops([(ROOT / h).read_text(encoding="utf-8") for h in OP_HEADERS])
+    primitives = collect_primitives(
+        [(ROOT / h).read_text(encoding="utf-8") for h in PRIMITIVE_HEADERS]
+    )
     files = [pathlib.Path(f) for f in args.files]
     if not files:
         for pattern in SOURCE_GLOBS:
@@ -406,7 +408,9 @@ def main():
 
     count = 0
     for path in files:
-        for line, op, function, last in check_text(path.read_text(), ops, primitives):
+        for line, op, function, last in check_text(
+            path.read_text(encoding="utf-8"), ops, primitives
+        ):
             count += 1
             rel = path.relative_to(ROOT) if path.is_relative_to(ROOT) else path
             last = " ".join(last.split())
