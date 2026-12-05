@@ -50,13 +50,32 @@ INSTANTIATE_LAPACK_REAL(getrf)
 INSTANTIATE_LAPACK_REAL(getri)
 INSTANTIATE_LAPACK_REAL(trtri)
 
+template <typename T>
+T lapack_arg(T arg) {
+  return arg;
+}
+
+#if defined(MLX_USE_ACCELERATE) && defined(__CLAPACK_H)
+inline __CLPK_complex* lapack_arg(std::complex<float>* arg) {
+  static_assert(sizeof(*arg) == sizeof(__CLPK_complex));
+  static_assert(alignof(std::complex<float>) >= alignof(__CLPK_complex));
+  return reinterpret_cast<__CLPK_complex*>(arg);
+}
+
+inline __CLPK_doublecomplex* lapack_arg(std::complex<double>* arg) {
+  static_assert(sizeof(*arg) == sizeof(__CLPK_doublecomplex));
+  static_assert(alignof(std::complex<double>) >= alignof(__CLPK_doublecomplex));
+  return reinterpret_cast<__CLPK_doublecomplex*>(arg);
+}
+#endif
+
 #define INSTANTIATE_LAPACK_COMPLEX(FUNC)                            \
   template <typename T, typename... Args>                           \
   void FUNC(Args... args) {                                         \
     if constexpr (std::is_same_v<T, std::complex<float>>) {         \
-      MLX_LAPACK_FUNC(c##FUNC)(std::forward<Args>(args)...);        \
+      MLX_LAPACK_FUNC(c##FUNC)(lapack_arg(args)...);                \
     } else if constexpr (std::is_same_v<T, std::complex<double>>) { \
-      MLX_LAPACK_FUNC(z##FUNC)(std::forward<Args>(args)...);        \
+      MLX_LAPACK_FUNC(z##FUNC)(lapack_arg(args)...);                \
     }                                                               \
   }
 
@@ -70,9 +89,9 @@ INSTANTIATE_LAPACK_COMPLEX(heevd)
     } else if constexpr (std::is_same_v<T, double>) {               \
       MLX_LAPACK_FUNC(d##FUNC)(std::forward<Args>(args)...);        \
     } else if constexpr (std::is_same_v<T, std::complex<float>>) {  \
-      MLX_LAPACK_FUNC(c##FUNC)(std::forward<Args>(args)...);        \
+      MLX_LAPACK_FUNC(c##FUNC)(lapack_arg(args)...);                \
     } else if constexpr (std::is_same_v<T, std::complex<double>>) { \
-      MLX_LAPACK_FUNC(z##FUNC)(std::forward<Args>(args)...);        \
+      MLX_LAPACK_FUNC(z##FUNC)(lapack_arg(args)...);                \
     }                                                               \
   }
 

@@ -1,5 +1,6 @@
 // Copyright © 2023-2026 Apple Inc.
 
+#include <array>
 #include <cstring>
 
 #include "mlx/backend/common/quantized.h"

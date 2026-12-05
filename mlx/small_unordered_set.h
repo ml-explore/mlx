@@ -28,8 +28,8 @@ class SmallUnorderedSet {
   using difference_type = std::ptrdiff_t;
   using reference = const T&;
   using const_reference = const T&;
-  using iterator = storage_type::iterator;
-  using const_iterator = storage_type::const_iterator;
+  using iterator = typename storage_type::iterator;
+  using const_iterator = typename storage_type::const_iterator;
 
   SmallUnorderedSet() = default;
 

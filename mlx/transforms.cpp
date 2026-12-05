@@ -4,8 +4,8 @@
 #include <deque>
 #include <future>
 #include <numeric>
-#include <ranges>
 #include <set>
+#include <span>
 #include <sstream>
 #include <stack>
 #include <unordered_map>
@@ -89,7 +89,8 @@ array make_tracer(const array& p, StreamOrDevice fallback_stream) {
 }
 
 auto get_inputs(auto& a) {
-  size_t count = a.inputs().size();
+  auto& inputs = a.inputs();
+  size_t count = inputs.size();
   if (a.has_primitive()) {
     // For CustomTransforms, trailing inputs are outputs.
     auto& p = a.primitive();
@@ -97,7 +98,7 @@ auto get_inputs(auto& a) {
       count -= a.outputs().size();
     }
   }
-  return std::views::take(a.inputs(), count);
+  return std::span(inputs).first(count);
 }
 
 } // namespace
@@ -532,7 +533,9 @@ std::pair<std::vector<array>, std::vector<array>> vjp(
       cache.insert(s.id());
     }
 
-    std::ranges::for_each(get_inputs(a), recurse);
+    for (auto& input : get_inputs(a)) {
+      recurse(input);
+    }
 
     // Stop grad
     if (a.has_primitive()) {
@@ -554,7 +557,9 @@ std::pair<std::vector<array>, std::vector<array>> vjp(
     }
   };
 
-  std::ranges::for_each(outputs, recurse);
+  for (auto& output : outputs) {
+    recurse(output);
+  }
 
   // Run the tape backwards, computing vector-jacobian
   // products for each primitive
@@ -698,7 +703,9 @@ std::pair<std::vector<array>, std::vector<array>> jvp(
       cache.insert(s.id());
     }
 
-    std::ranges::for_each(get_inputs(a), recurse);
+    for (auto& input : get_inputs(a)) {
+      recurse(input);
+    }
 
     // Stop grad
     if (a.has_primitive()) {
@@ -720,7 +727,9 @@ std::pair<std::vector<array>, std::vector<array>> jvp(
     }
   };
 
-  std::ranges::for_each(outputs, recurse);
+  for (auto& output : outputs) {
+    recurse(output);
+  }
 
   std::unordered_map<std::uintptr_t, array> tan_map;
   for (int i = 0; i < primals_.size(); ++i) {
@@ -926,7 +935,9 @@ std::vector<array> vmap_replace(
     }
 
     // Recurse on inputs
-    std::ranges::for_each(get_inputs(a), recurse);
+    for (auto& input : get_inputs(a)) {
+      recurse(input);
+    }
 
     // If any input needs a vmap, then the outputs also need
     // a vmap

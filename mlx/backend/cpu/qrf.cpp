@@ -10,8 +10,8 @@ namespace mlx::core {
 
 template <typename T>
 void qrf_impl(const array& a, array& q, array& r, Stream stream) {
-  const int M = a.shape(-2);
-  const int N = a.shape(-1);
+  int M = a.shape(-2);
+  int N = a.shape(-1);
 
   // Nothing to factorize when either dimension is zero; LAPACK rejects lda = 0.
   if (M == 0 || N == 0) {
@@ -20,7 +20,7 @@ void qrf_impl(const array& a, array& q, array& r, Stream stream) {
     return;
   }
 
-  const int lda = M;
+  int lda = M;
   size_t num_matrices = a.size() / (M * N);
 
   // Copy A to inplace input and make it col-contiguous
@@ -46,7 +46,7 @@ void qrf_impl(const array& a, array& q, array& r, Stream stream) {
   encoder.set_input_array(in);
   encoder.set_output_array(q);
   encoder.set_output_array(r);
-  encoder.dispatch([in_ptr, q_ptr, r_ptr, M, N, lda, num_matrices]() {
+  encoder.dispatch([in_ptr, q_ptr, r_ptr, M, N, lda, num_matrices]() mutable {
     int num_reflectors = std::min(M, N);
     auto tau = allocator::malloc(sizeof(T) * num_matrices * num_reflectors);
 
