@@ -545,11 +545,15 @@ void init_fft(nb::module_& parent_module) {
       )pbdoc");
   m.def(
       "fftfreq",
-      [](int n, double d, mx::StreamOrDevice s) {
-        return mx::fft::fftfreq(n, d, s);
+      [](int n,
+         double d,
+         const std::optional<mx::Dtype>& dtype,
+         mx::StreamOrDevice s) {
+        return mx::fft::fftfreq(n, d, dtype.value_or(mx::float32), s);
       },
       "n"_a,
       "d"_a = 1.0,
+      "dtype"_a = nb::none(),
       "stream"_a = nb::none(),
       R"pbdoc(
         Return the discrete Fourier Transform sample frequencies.
@@ -557,17 +561,23 @@ void init_fft(nb::module_& parent_module) {
         Args:
             n (int): Window length.
             d (float, optional): Sample spacing. The default is ``1.0``.
+            dtype (dtype, optional): The desired data type of the output array.
+            The default is ``float32``.
 
         Returns:
-            array: The sample frequencies as a one-dimensional array of type ``float32``.
+            array: The sample frequencies as a one-dimensional array of type ``dtype``.
       )pbdoc");
   m.def(
       "rfftfreq",
-      [](int n, double d, mx::StreamOrDevice s) {
-        return mx::fft::rfftfreq(n, d, s);
+      [](int n,
+         double d,
+         const std::optional<mx::Dtype>& dtype,
+         mx::StreamOrDevice s) {
+        return mx::fft::rfftfreq(n, d, dtype.value_or(mx::float32), s);
       },
       "n"_a,
       "d"_a = 1.0,
+      "dtype"_a = nb::none(),
       "stream"_a = nb::none(),
       R"pbdoc(
         Return the discrete Fourier Transform sample frequencies
@@ -579,9 +589,11 @@ void init_fft(nb::module_& parent_module) {
         Args:
             n (int): Window length.
             d (float, optional): Sample spacing. The default is ``1.0``.
+            dtype (dtype, optional): The desired data type of the output array.
+            The default is ``float32``.
 
         Returns:
-            array: The sample frequencies as a one-dimensional array of type ``float32``.
+            array: The sample frequencies as a one-dimensional array of type ``dtype``.
       )pbdoc");
   m.def(
       "fftshift",

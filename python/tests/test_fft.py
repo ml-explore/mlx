@@ -397,6 +397,12 @@ class TestFFT(mlx_tests.MLXTestCase):
         with self.assertRaises(ValueError):
             mx.fft.fftfreq(4, d=0.0)
 
+        # Test dtype argument
+        out = mx.fft.fftfreq(8, d=1.0, dtype=mx.float16)
+        expected = np.fft.fftfreq(8, d=1.0).astype(np.float16)
+        self.assertEqual(out.dtype, mx.float16)
+        np.testing.assert_allclose(out, expected, atol=0.0, rtol=0.0)
+
     def test_rfftfreq(self):
         for n, d in [(1, 1.0), (4, 0.5), (5, 0.25), (8, -0.5), (6, 1.0)]:
             out = mx.fft.rfftfreq(n, d=d)
@@ -417,6 +423,12 @@ class TestFFT(mlx_tests.MLXTestCase):
 
         with self.assertRaises(ValueError):
             mx.fft.rfftfreq(4, d=0.0)
+
+        # Test dtype argument
+        out = mx.fft.rfftfreq(7, d=0.3, dtype=mx.float16)
+        expected = np.fft.rfftfreq(7, d=0.3).astype(np.float16)
+        self.assertEqual(out.dtype, mx.float16)
+        np.testing.assert_allclose(out, expected, atol=0.0, rtol=0.0)
 
     def test_fftshift(self):
         # Test 1D arrays
