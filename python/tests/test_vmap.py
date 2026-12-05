@@ -949,6 +949,13 @@ class TestVmap(mlx_tests.MLXTestCase):
         out = mx.vmap(gconv, in_axes=(0, 0))(x, w)
         self.assertTrue(mx.allclose(expected, out))
 
+        # vmap with groups but it only maps over weights
+        x = mx.random.uniform(shape=(2, 5, 8))
+
+        expected = mx.stack([gconv(x, wi) for wi in w])
+        out = mx.vmap(gconv, in_axes=(None, 0))(x, w)
+        self.assertTrue(mx.allclose(expected, out))
+
     def test_vmap_pad(self):
         def pad2d(x, value=0.0):
             return mx.pad(x, ((1, 2), (0, 1)), constant_values=value)
