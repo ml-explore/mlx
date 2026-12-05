@@ -217,7 +217,8 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
         vec_size);
     auto kernel = mod.get_kernel(kernel_name);
 
-    uint32_t n_vec = cuda::ceil_div(slice_size, static_cast<uint32_t>(vec_size));
+    uint32_t n_vec =
+        cuda::ceil_div(slice_size, static_cast<uint32_t>(vec_size));
     uint32_t max_block_dim = 256;
     uint32_t block_dim = std::min(n_vec, max_block_dim);
     constexpr uint32_t max_grid_yz_dim = 65535;
