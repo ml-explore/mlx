@@ -2,23 +2,104 @@
 
 #pragma once
 
+#include <iterator>
+#include <memory>
+#include <type_traits>
+#include <unordered_set>
+#include <utility>
+#include <vector>
+
 #include "mlx/small_vector.h"
 
 namespace mlx::core {
 
+namespace detail {
+
+template <typename T>
+struct is_shared_ptr : std::false_type {};
+
+template <typename T>
+struct is_shared_ptr<std::shared_ptr<T>> : std::true_type {};
+
+} // namespace detail
+
 // Like std::unordered_set but store elements in a SmallVector.
+//
+// Small sets are searched linearly, which is faster than hashing. Once a set
+// holds more than kHashThreshold elements they move into a std::unordered_set,
+// so large sets (e.g. the visited sets of graph walks) don't become quadratic.
+// Iteration follows insertion order before the switch and std::unordered_set's
+// order after it; clear() goes back to the linear storage.
+//
+// Only integral, enum, pointer and std::shared_ptr keys compared with std::less
+// switch, since std::hash agrees with std::less for them.
 template <
     typename T,
     size_t kSize = 8,
     typename Allocator = std::allocator<T>,
-    typename Compare = std::less<T>>
+    typename Compare = std::less<T>,
+    size_t kHashThreshold = 32>
 class SmallUnorderedSet {
+  static constexpr bool kCanSwitch = std::is_same_v<Compare, std::less<T>> &&
+      (std::is_integral_v<T> || std::is_enum_v<T> || std::is_pointer_v<T> ||
+       detail::is_shared_ptr<T>::value);
+
+  // A std::vector stands in when the set never switches.
+  using hash_set_type = std::conditional_t<
+      kCanSwitch,
+      std::unordered_set<T, std::hash<T>, std::equal_to<T>, Allocator>,
+      std::vector<T, Allocator>>;
+
  public:
   // Passing kSize=0 would select std::vector as backend.
   using storage_type = std::conditional_t<
       kSize == 0,
       std::vector<T, Allocator>,
       SmallVector<T, kSize, Allocator>>;
+
+  // Iterates the elements in either representation.
+  class const_iterator {
+   public:
+    using iterator_category = std::forward_iterator_tag;
+    using value_type = T;
+    using difference_type = std::ptrdiff_t;
+    using pointer = const T*;
+    using reference = const T&;
+
+    const_iterator() = default;
+    reference operator*() const {
+      return switched_ ? *it_ : *ptr_;
+    }
+    pointer operator->() const {
+      return &**this;
+    }
+    const_iterator& operator++() {
+      if (switched_) {
+        ++it_;
+      } else {
+        ++ptr_;
+      }
+      return *this;
+    }
+    const_iterator operator++(int) {
+      auto old = *this;
+      ++*this;
+      return old;
+    }
+    bool operator==(const const_iterator& other) const {
+      return switched_ ? it_ == other.it_ : ptr_ == other.ptr_;
+    }
+
+   private:
+    friend class SmallUnorderedSet;
+    explicit const_iterator(const T* ptr) : ptr_(ptr) {}
+    explicit const_iterator(typename hash_set_type::const_iterator it)
+        : it_(it), switched_(true) {}
+
+    const T* ptr_{nullptr};
+    typename hash_set_type::const_iterator it_{};
+    bool switched_{false};
+  };
 
   using key_type = T;
   using value_type = T;
@@ -28,18 +109,17 @@ class SmallUnorderedSet {
   using difference_type = std::ptrdiff_t;
   using reference = const T&;
   using const_reference = const T&;
-  using iterator = storage_type::iterator;
-  using const_iterator = storage_type::const_iterator;
+  using iterator = const_iterator;
 
   SmallUnorderedSet() = default;
 
   explicit SmallUnorderedSet(
       const Compare& compare,
       const Allocator& allocator = Allocator())
-      : storage_(allocator), compare_(compare) {}
+      : storage_(allocator), compare_(compare), allocator_(allocator) {}
 
   explicit SmallUnorderedSet(const Allocator& allocator)
-      : storage_(allocator) {}
+      : storage_(allocator), allocator_(allocator) {}
 
   template <
       typename InputIt,
@@ -49,41 +129,58 @@ class SmallUnorderedSet {
       InputIt last,
       const Compare& compare = Compare(),
       const Allocator& allocator = Allocator())
-      : storage_(first, last, allocator), compare_(compare) {}
+      : SmallUnorderedSet(compare, allocator) {
+    insert(first, last);
+  }
 
   SmallUnorderedSet(
       std::initializer_list<T> init,
       const Compare& compare = Compare(),
       const Allocator& allocator = Allocator())
-      : storage_(init.begin(), init.end(), allocator), compare_(compare) {}
+      : SmallUnorderedSet(init.begin(), init.end(), compare, allocator) {}
 
-  iterator begin() {
-    return storage_.begin();
+  SmallUnorderedSet(const SmallUnorderedSet& other)
+      : storage_(other.storage_),
+        compare_(other.compare_),
+        allocator_(other.allocator_),
+        set_(
+            other.set_ ? std::make_unique<hash_set_type>(*other.set_)
+                       : nullptr) {}
+  SmallUnorderedSet(SmallUnorderedSet&&) = default;
+
+  SmallUnorderedSet& operator=(const SmallUnorderedSet& other) {
+    if (this != &other) {
+      SmallUnorderedSet copy(other);
+      swap(copy);
+    }
+    return *this;
   }
+  SmallUnorderedSet& operator=(SmallUnorderedSet&&) = default;
+
   const_iterator begin() const {
-    return storage_.cbegin();
+    return set_ ? const_iterator(set_->cbegin())
+                : const_iterator(storage_.data());
   }
   const_iterator cbegin() const {
-    return storage_.cbegin();
-  }
-  iterator end() {
-    return storage_.end();
+    return begin();
   }
   const_iterator end() const {
-    return storage_.cend();
+    return set_ ? const_iterator(set_->cend())
+                : const_iterator(storage_.data() + storage_.size());
   }
   const_iterator cend() const {
-    return storage_.cend();
+    return end();
   }
 
   bool empty() const {
-    return storage_.empty();
+    return size() == 0;
   }
   size_type size() const {
-    return storage_.size();
+    return set_ ? set_->size() : storage_.size();
   }
   void clear() {
     storage_.clear();
+    set_.reset();
   }
 
   std::pair<iterator, bool> insert(const T& value) {
@@ -115,34 +212,39 @@ class SmallUnorderedSet {
     erase(it);
     return 1;
   }
-  iterator erase(iterator pos) {
-    return erase(pos, pos + 1);
+  iterator erase(const_iterator pos) {
+    return erase(pos, std::next(pos));
   }
-  iterator erase(iterator first, iterator last) {
-    return storage_.erase(first, last);
+  iterator erase(const_iterator first, const_iterator last) {
+    if (set_) {
+      return iterator(set_->erase(first.it_, last.it_));
+    }
+    auto it = storage_.erase(
+        storage_.begin() + (first.ptr_ - storage_.data()),
+        storage_.begin() + (last.ptr_ - storage_.data()));
+    return iterator(storage_.data() + (it - storage_.begin()));
   }
 
   void swap(SmallUnorderedSet& other) {
     using std::swap;
     swap(storage_, other.storage_);
     swap(compare_, other.compare_);
+    swap(allocator_, other.allocator_);
+    swap(set_, other.set_);
   }
 
-  iterator find(const T& value) {
-    for (auto it = begin(); it != end(); ++it) {
-      if (equivalent(*it, value)) {
-        return it;
+  const_iterator find(const T& value) const {
+    if constexpr (kCanSwitch) {
+      if (set_) {
+        return const_iterator(set_->find(value));
+      }
+    }
+    for (auto& x : storage_) {
+      if (equivalent(x, value)) {
+        return const_iterator(&x);
       }
     }
     return end();
-  }
-  const_iterator find(const T& value) const {
-    for (auto it = cbegin(); it != cend(); ++it) {
-      if (equivalent(*it, value)) {
-        return it;
-      }
-    }
-    return cend();
   }
   size_type count(const T& value) const {
     return find(value) == end() ? 0 : 1;
@@ -158,16 +260,47 @@ class SmallUnorderedSet {
 
   template <typename Value>
   std::pair<iterator, bool> insert_value(Value&& value) {
+    if constexpr (kCanSwitch) {
+      if (set_) {
+        auto [it, inserted] = set_->insert(std::forward<Value>(value));
+        return {iterator(it), inserted};
+      }
+    }
     auto pos = find(value);
     if (pos != end()) {
       return {pos, false};
     }
+    if constexpr (kCanSwitch) {
+      if (storage_.size() == kHashThreshold) {
+        return switch_to_set(std::forward<Value>(value));
+      }
+    }
     storage_.push_back(std::forward<Value>(value));
-    return {end() - 1, true};
+    return {iterator(&storage_.back()), true};
+  }
+
+  // Build the std::unordered_set completely before committing, so an
+  // exception leaves the set unchanged.
+  template <typename Value>
+  std::pair<iterator, bool> switch_to_set(Value&& value) {
+    auto set = std::make_unique<hash_set_type>(
+        storage_.begin(),
+        storage_.end(),
+        0,
+        std::hash<T>(),
+        std::equal_to<T>(),
+        allocator_);
+    auto it = set->insert(std::forward<Value>(value)).first;
+    set_ = std::move(set);
+    storage_.clear();
+    return {iterator(it), true};
   }
 
   storage_type storage_;
   Compare compare_;
+  [[no_unique_address]] Allocator allocator_;
+  // Null until the set grows past kHashThreshold.
+  std::unique_ptr<hash_set_type> set_;
 };
 
 } // namespace mlx::core

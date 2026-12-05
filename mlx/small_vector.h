@@ -31,8 +31,16 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cstddef>
+#include <cstdint>
+#include <initializer_list>
+#include <iterator>
+#include <memory>
+#include <new>
+#include <stdexcept>
 #include <type_traits>
 #include <utility>
+#include <vector>
 
 namespace mlx::core {
 
@@ -166,11 +174,18 @@ class SmallVector {
     }
     size_t other_size = other.size();
     if (capacity() < other_size) {
-      // Create large-enough heap-allocated storage.
+      // Create large-enough heap-allocated storage, and only release the old
+      // one once the copy has succeeded.
+      T* storage = allocator_.allocate(other_size);
+      try {
+        std::uninitialized_copy(other.begin_, other.end_, storage);
+      } catch (...) {
+        allocator_.deallocate(storage, other_size);
+        throw;
+      }
       free_storage();
-      begin_ = allocator_.allocate(other_size);
+      begin_ = storage;
       end_of_storage_ = begin_ + other_size;
-      std::uninitialized_copy(other.begin_, other.end_, begin_);
     } else if constexpr (kHasTrivialElement) {
       std::copy(other.begin_, other.end_, begin_);
     } else {
