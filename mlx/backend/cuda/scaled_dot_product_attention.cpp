@@ -75,7 +75,8 @@ constexpr int kv_cache_step = 256; // number is from mlx-lm
 // If |kv| is kv_cache[..., :offset, :] of a contiguous kv cache, return the
 // capacity of the cache, otherwise 0.
 int64_t kv_cache_capacity(const array& kv) {
-  if (kv.offset() != 0 || kv.shape(2) == 0 || kv.strides(2) != kv.shape(3)) {
+  if (kv.offset() != 0 || kv.shape(2) == 0 || kv.strides(2) == 0 ||
+      kv.strides(2) != kv.shape(3)) {
     return 0;
   }
   int64_t T_kv = kv.strides(1) / kv.strides(2);

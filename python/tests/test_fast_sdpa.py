@@ -1896,10 +1896,11 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
 
         D = 128
         scale = D**-0.5
-        k_cache = mx.random.normal((2, 2, 768, D))
-        v_cache = mx.random.normal((2, 2, 768, D))
+        k_cache_ = mx.random.normal((2, 2, 768, D))
+        v_cache_ = mx.random.normal((2, 2, 768, D))
 
-        def check(q, start, kL, mask, window, dtype, sinks=None):
+        def check(q, start, kL, mask, window, dtype, sinks=None, caches=None):
+            k_cache, v_cache = caches or (k_cache_, v_cache_)
             ref_mask = None
             if window > 0:
                 ref_mask = make_window_mask(q.shape[2], kL, window)
@@ -1932,6 +1933,7 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                 force_fused=True,
             )
             tol = 1e-3 if dtype == mx.float16 else 1e-2
+            self.assertTrue(mx.isfinite(out).all())
             self.assertTrue(mx.allclose(ref, out, atol=tol, rtol=tol))
 
         # Queries attending to the first kL keys of a preallocated kv cache, as
@@ -1959,6 +1961,20 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                 q = mx.random.normal((2, 8, qL, D)).astype(mx.float16)
                 s = mx.random.normal((8,)).astype(mx.float16)
                 check(q, 0, kL, "causal", window, mx.float16, sinks=s)
+
+        # The rows past the visible length hold whatever the buffer had, which
+        # need not be finite. They must not reach the output.
+        for qL, kL, mask, fill in product(
+            (1, 4), (300, 767), (None, "causal"), (float("nan"), float("inf"))
+        ):
+            with self.subTest(fill_qL=qL, fill_kL=kL, fill_mask=mask, fill=fill):
+                pad = mx.full((2, 2, 768 - kL, D), fill)
+                caches = tuple(
+                    mx.concatenate([c[..., :kL, :], pad], axis=2)
+                    for c in (k_cache_, v_cache_)
+                )
+                q = mx.random.normal((2, 8, qL, D)).astype(mx.float16)
+                check(q, 0, kL, mask, -1, mx.float16, caches=caches)
 
     @unittest.skipIf(not mx.cuda.is_available(), "CUDA kernel path only")
     def test_sdpa_kv_cache_growth_cuda(self):
