@@ -92,10 +92,6 @@ bool GatedDeltaUpdate::use_fallback(
   return !supported_gated_delta_shape(Hk, Dk, Hv, Dv);
 }
 
-bool GatedDeltaUpdate::supports_state_steps(Stream s) {
-  return true;
-}
-
 void GatedDeltaUpdate::eval_gpu(
     const std::vector<array>& inputs,
     std::vector<array>& outputs) {

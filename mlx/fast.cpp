@@ -1134,12 +1134,6 @@ std::vector<array> gated_delta_update(
   }
   // 0: final state only; c: states after c and T steps; T: every step.
   int state_step = intermediate_states ? T : state_at.value_or(0);
-  if (state_step > 0 && s.device == Device::gpu &&
-      !GatedDeltaUpdate::supports_state_steps(s)) {
-    throw std::invalid_argument(
-        "[gated_delta_update] state_at and intermediate_states are not supported on "
-        "this GPU backend yet.");
-  }
 
   auto h0 = initial_state.has_value() ? astype(*initial_state, float32, s)
                                       : zeros({B, Hv, Dv, Dk}, float32, s);
