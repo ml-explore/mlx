@@ -568,14 +568,14 @@ template <
   }
 
   if (vector_batch_ndim > 1) {
-    in_vec += elem_to_loc(
+    in_vec += elem_to_loc<int64_t>(
         indx_vec, vector_batch_shape, vector_batch_stride, vector_batch_ndim);
   } else {
     in_vec += indx_vec * vector_batch_stride[0];
   }
 
   if (matrix_batch_ndim > 1) {
-    mat += elem_to_loc(
+    mat += elem_to_loc<int64_t>(
         indx_mat, matrix_batch_shape, matrix_batch_stride, matrix_batch_ndim);
   } else {
     mat += indx_mat * matrix_batch_stride[0];
@@ -734,14 +734,14 @@ template <
   }
 
   if (vector_batch_ndim > 1) {
-    in_vec += elem_to_loc(
+    in_vec += elem_to_loc<int64_t>(
         indx_vec, vector_batch_shape, vector_batch_stride, vector_batch_ndim);
   } else {
     in_vec += indx_vec * vector_batch_stride[0];
   }
 
   if (matrix_batch_ndim > 1) {
-    mat += elem_to_loc(
+    mat += elem_to_loc<int64_t>(
         indx_mat, matrix_batch_shape, matrix_batch_stride, matrix_batch_ndim);
   } else {
     mat += indx_mat * matrix_batch_stride[0];
@@ -1010,14 +1010,14 @@ template <typename T, const int vecs_per_tg, const int k_lanes>
   }
 
   if (vector_batch_ndim > 1) {
-    in_vec += elem_to_loc(
+    in_vec += elem_to_loc<int64_t>(
         indx_vec, vector_batch_shape, vector_batch_stride, vector_batch_ndim);
   } else {
     in_vec += indx_vec * vector_batch_stride[0];
   }
 
   if (matrix_batch_ndim > 1) {
-    mat += elem_to_loc(
+    mat += elem_to_loc<int64_t>(
         indx_mat, matrix_batch_shape, matrix_batch_stride, matrix_batch_ndim);
   } else {
     mat += indx_mat * matrix_batch_stride[0];

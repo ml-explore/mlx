@@ -1,6 +1,9 @@
 // Copyright © 2025 Apple Inc.
 
 #pragma once
+
+#include <cstdint>
+
 namespace mlx::core {
 
 namespace cu {
@@ -14,6 +17,7 @@ void cutlass_grouped_gemm_unaligned(
     int lda,
     bool b_transposed,
     int ldb,
+    int64_t b_batch_stride,
     int group_count,
     const array& a,
     const array& b,

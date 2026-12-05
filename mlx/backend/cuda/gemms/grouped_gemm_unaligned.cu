@@ -34,9 +34,9 @@ __global__ void prepare_grouped_mm_data(
     int8_t* a_start,
     int8_t* b_start,
     int8_t* out_start,
-    int a_batch_stride,
-    int b_batch_stride,
-    int out_batch_stride,
+    int64_t a_batch_stride,
+    int64_t b_batch_stride,
+    int64_t out_batch_stride,
     ProblemSize* problem_sizes,
     int64_t* a_lds,
     int64_t* b_lds,
@@ -351,6 +351,7 @@ void cutlass_grouped_gemm_unaligned(
     int lda,
     bool b_transposed,
     int ldb,
+    int64_t b_batch_stride,
     int group_count,
     const array& a,
     const array& b,
@@ -408,9 +409,9 @@ void cutlass_grouped_gemm_unaligned(
       gpu_ptr<int8_t>(a),
       gpu_ptr<int8_t>(b),
       gpu_ptr<int8_t>(out),
-      a.shape(-2) * a.shape(-1), // a_batch_stride
-      b.shape(-2) * b.shape(-1), // b_batch_stride
-      out.shape(-2) * out.shape(-1), // out_batch_stride
+      int64_t(a.shape(-2)) * a.shape(-1), // a_batch_stride
+      b_batch_stride,
+      int64_t(out.shape(-2)) * out.shape(-1), // out_batch_stride
       problem_sizes,
       a_lds,
       b_lds,
@@ -426,8 +427,8 @@ void cutlass_grouped_gemm_unaligned(
   encoder.set_output_array(out);
   // Use 128-bit loads when the rows of all groups are 16-byte aligned.
   bool aligned = !a_transposed && K % 8 == 0 && N % 8 == 0 && lda % 8 == 0 &&
-      ldb % 8 == 0 && is_16_byte_aligned(a) && is_16_byte_aligned(b) &&
-      is_16_byte_aligned(out);
+      ldb % 8 == 0 && b_batch_stride % 8 == 0 && is_16_byte_aligned(a) &&
+      is_16_byte_aligned(b) && is_16_byte_aligned(out);
   auto* fun = get_grouped_mm_funcion<128, 256, 4>(
       a.dtype(), N, aligned, encoder.device());
   fun(a_transposed,
