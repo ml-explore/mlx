@@ -2469,7 +2469,12 @@ std::vector<array> FFT::jvp(
   auto& tan = tangents[0];
   std::vector<int> axes(axes_.begin(), axes_.end());
   if (real_ & inverse_) {
-    return {fft::irfftn(tan, axes, fft::FFTNorm::Backward, stream())};
+    Shape n;
+    for (auto ax : axes_) {
+      n.push_back(tan.shape(ax));
+    }
+    n.back() = (n.back() - 1) * 2 + odd_out_;
+    return {fft::irfftn(tan, n, axes, fft::FFTNorm::Backward, stream())};
   } else if (real_) {
     return {fft::rfftn(tan, axes, fft::FFTNorm::Backward, stream())};
   } else if (inverse_) {

@@ -29,11 +29,6 @@ array_api_tests/test_linalg.py::test_vecdot_conj
 array_api_tests/test_linalg.py::test_vector_norm
 array_api_tests/test_linalg.py::test_eigvals
 
-# test_fft.py
-## Missing Extensions (linalg, fft)
-array_api_tests/test_fft.py::test_hfft
-array_api_tests/test_fft.py::test_ihfft
-
 # test_has_names.py
 ## Missing Functions
 array_api_tests/test_has_names.py::test_has_names[linalg-diagonal]
@@ -47,8 +42,6 @@ array_api_tests/test_has_names.py::test_has_names[linalg-tensordot]
 array_api_tests/test_has_names.py::test_has_names[linalg-trace]
 array_api_tests/test_has_names.py::test_has_names[linalg-vecdot]
 array_api_tests/test_has_names.py::test_has_names[linalg-vector_norm]
-array_api_tests/test_has_names.py::test_has_names[fft-hfft]
-array_api_tests/test_has_names.py::test_has_names[fft-ihfft]
 array_api_tests/test_has_names.py::test_has_names[elementwise-copysign]
 array_api_tests/test_has_names.py::test_has_names[elementwise-hypot]
 array_api_tests/test_has_names.py::test_has_names[elementwise-nextafter]
@@ -84,8 +77,6 @@ array_api_tests/test_signatures.py::test_extension_func_signature[linalg.tensord
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.trace]
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.vecdot]
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.vector_norm]
-array_api_tests/test_signatures.py::test_extension_func_signature[fft.hfft]
-array_api_tests/test_signatures.py::test_extension_func_signature[fft.ihfft]
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.cholesky]
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.det]
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.eigh]
