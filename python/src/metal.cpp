@@ -1,12 +1,12 @@
 // Copyright © 2023-2024 Apple Inc.
-#include <iostream>
-
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/optional.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/unordered_map.h>
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
+
+#include <iostream>
 
 #include "mlx/backend/metal/metal.h"
 #include "mlx/device.h"
@@ -32,6 +32,12 @@ void init_metal(nb::module_& m) {
       &mx::metal::is_available,
       R"pbdoc(
       Check if the Metal back-end is available.
+      )pbdoc");
+  metal.def(
+      "is_nax_available",
+      &mx::metal::is_nax_available,
+      R"pbdoc(
+      Check if MLX kernels can use the GPU neural accelerators (NAX).
       )pbdoc");
   metal.def("get_active_memory", []() {
     DEPRECATE("mx.metal.get_active_memory", "mx.get_active_memory");

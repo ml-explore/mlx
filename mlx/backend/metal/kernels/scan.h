@@ -6,12 +6,12 @@
 
 #define DEFINE_SIMD_SCAN()                                               \
   template <typename T, metal::enable_if_t<sizeof(T) < 8, bool> = true>  \
-  T simd_scan(T val) {                                                   \
+  T simd_scan(T val) thread {                                            \
     return simd_scan_impl(val);                                          \
   }                                                                      \
                                                                          \
   template <typename T, metal::enable_if_t<sizeof(T) == 8, bool> = true> \
-  T simd_scan(T val) {                                                   \
+  T simd_scan(T val) thread {                                            \
     for (int i = 1; i <= 16; i *= 2) {                                   \
       val = operator()(val, simd_shuffle_and_fill_up(val, init, i));     \
     }                                                                    \
@@ -20,12 +20,12 @@
 
 #define DEFINE_SIMD_EXCLUSIVE_SCAN()                                     \
   template <typename T, metal::enable_if_t<sizeof(T) < 8, bool> = true>  \
-  T simd_exclusive_scan(T val) {                                         \
+  T simd_exclusive_scan(T val) thread {                                  \
     return simd_exclusive_scan_impl(val);                                \
   }                                                                      \
                                                                          \
   template <typename T, metal::enable_if_t<sizeof(T) == 8, bool> = true> \
-  T simd_exclusive_scan(T val) {                                         \
+  T simd_exclusive_scan(T val) thread {                                  \
     val = simd_scan(val);                                                \
     return simd_shuffle_and_fill_up(val, init, 1);                       \
   }
@@ -38,15 +38,15 @@ struct CumSum {
   static constexpr constant U init = static_cast<U>(0);
 
   template <typename T>
-  U operator()(U a, T b) {
+  U operator()(U a, T b) thread {
     return a + b;
   }
 
-  U simd_scan_impl(U x) {
+  U simd_scan_impl(U x) thread {
     return simd_prefix_inclusive_sum(x);
   }
 
-  U simd_exclusive_scan_impl(U x) {
+  U simd_exclusive_scan_impl(U x) thread {
     return simd_prefix_exclusive_sum(x);
   }
 };
@@ -59,15 +59,15 @@ struct CumProd {
   static constexpr constant U init = static_cast<U>(1.0f);
 
   template <typename T>
-  U operator()(U a, T b) {
+  U operator()(U a, T b) thread {
     return a * b;
   }
 
-  U simd_scan_impl(U x) {
+  U simd_scan_impl(U x) thread {
     return simd_prefix_inclusive_product(x);
   }
 
-  U simd_exclusive_scan_impl(U x) {
+  U simd_exclusive_scan_impl(U x) thread {
     return simd_prefix_exclusive_product(x);
   }
 };
@@ -77,11 +77,11 @@ struct CumProd<bool> {
   static constexpr constant bool init = true;
 
   template <typename T>
-  bool operator()(bool a, T b) {
+  bool operator()(bool a, T b) thread {
     return a & static_cast<bool>(b);
   }
 
-  bool simd_scan(bool x) {
+  bool simd_scan(bool x) thread {
     for (int i = 1; i <= 16; i *= 2) {
       bool other = simd_shuffle_and_fill_up(x, init, i);
       x &= other;
@@ -89,7 +89,7 @@ struct CumProd<bool> {
     return x;
   }
 
-  bool simd_exclusive_scan(bool x) {
+  bool simd_exclusive_scan(bool x) thread {
     x = simd_scan(x);
     return simd_shuffle_and_fill_up(x, init, 1);
   }
@@ -99,20 +99,29 @@ template <typename U>
 struct CumMax {
   static constexpr constant U init = Limits<U>::min;
 
-  template <typename T>
-  U operator()(U a, T b) {
+  static U combine(U a, U b) {
+    if constexpr (metal::is_floating_point_v<U>) {
+      if (metal::isnan(a) || metal::isnan(b)) {
+        return metal::numeric_limits<U>::quiet_NaN();
+      }
+    }
     return (a >= b) ? a : b;
   }
 
-  U simd_scan(U x) {
+  template <typename T>
+  U operator()(U a, T b) thread {
+    return combine(a, static_cast<U>(b));
+  }
+
+  U simd_scan(U x) thread {
     for (int i = 1; i <= 16; i *= 2) {
       U other = simd_shuffle_and_fill_up(x, init, i);
-      x = (x >= other) ? x : other;
+      x = combine(x, other);
     }
     return x;
   }
 
-  U simd_exclusive_scan(U x) {
+  U simd_exclusive_scan(U x) thread {
     x = simd_scan(x);
     return simd_shuffle_and_fill_up(x, init, 1);
   }
@@ -122,20 +131,29 @@ template <typename U>
 struct CumMin {
   static constexpr constant U init = Limits<U>::max;
 
-  template <typename T>
-  U operator()(U a, T b) {
+  static U combine(U a, U b) {
+    if constexpr (metal::is_floating_point_v<U>) {
+      if (metal::isnan(a) || metal::isnan(b)) {
+        return metal::numeric_limits<U>::quiet_NaN();
+      }
+    }
     return (a <= b) ? a : b;
   }
 
-  U simd_scan(U x) {
+  template <typename T>
+  U operator()(U a, T b) thread {
+    return combine(a, static_cast<U>(b));
+  }
+
+  U simd_scan(U x) thread {
     for (int i = 1; i <= 16; i *= 2) {
       U other = simd_shuffle_and_fill_up(x, init, i);
-      x = (x <= other) ? x : other;
+      x = combine(x, other);
     }
     return x;
   }
 
-  U simd_exclusive_scan(U x) {
+  U simd_exclusive_scan(U x) thread {
     x = simd_scan(x);
     return simd_shuffle_and_fill_up(x, init, 1);
   }
@@ -146,11 +164,11 @@ struct CumLogaddexp {
   static constexpr constant U init = Limits<U>::min;
 
   template <typename T>
-  U operator()(U a, T b) {
+  U operator()(U a, T b) thread {
     return LogAddExp{}(a, static_cast<U>(b));
   }
 
-  U simd_scan(U x) {
+  U simd_scan(U x) thread {
     for (int i = 1; i <= 16; i *= 2) {
       U other = simd_shuffle_and_fill_up(x, init, i);
       x = LogAddExp{}(x, other);
@@ -158,7 +176,7 @@ struct CumLogaddexp {
     return x;
   }
 
-  U simd_exclusive_scan(U x) {
+  U simd_exclusive_scan(U x) thread {
     x = simd_scan(x);
     return simd_shuffle_and_fill_up(x, init, 1);
   }
@@ -181,8 +199,8 @@ template <typename T, typename U, int N_READS, bool reverse>
 inline void load_safe(
     U values[N_READS],
     const device T* input,
-    int start,
-    int total,
+    size_t start,
+    size_t total,
     U init) {
   if (reverse) {
     for (int i = 0; i < N_READS; i++) {
@@ -210,7 +228,8 @@ inline void write_unsafe(U values[N_READS], device U* out) {
 }
 
 template <typename U, int N_READS, bool reverse>
-inline void write_safe(U values[N_READS], device U* out, int start, int total) {
+inline void
+write_safe(U values[N_READS], device U* out, size_t start, size_t total) {
   if (reverse) {
     for (int i = 0; i < N_READS; i++) {
       if (start + N_READS - i - 1 < total) {
@@ -326,6 +345,10 @@ template <
       values[i] = op(values[i], prev_thread);
     }
 
+    // Write the block's first value here, so the scan can work in place.
+    uint block_start = r * lsize.x * N_READS;
+    uint block_end = min(block_start + lsize.x * N_READS, uint(axis_size));
+
     // Write the values
     if (reverse) {
       if (inclusive) {
@@ -337,10 +360,10 @@ template <
               values, out + axis_size - offset - N_READS, offset, axis_size);
         }
       } else {
-        if (lid.x == 0 && offset == 0) {
-          out[axis_size - 1] = Op::init;
+        if (lid.x == 0) {
+          out[axis_size - 1 - block_start] = prefix;
         }
-        if ((offset + N_READS + 1) < axis_size) {
+        if ((offset + N_READS) < block_end) {
           write_unsafe<U, N_READS, reverse>(
               values, out + axis_size - offset - 1 - N_READS);
         } else {
@@ -348,7 +371,7 @@ template <
               values,
               out + axis_size - offset - 1 - N_READS,
               offset + 1,
-              axis_size);
+              block_end);
         }
       }
     } else {
@@ -360,14 +383,14 @@ template <
               values, out + offset, offset, axis_size);
         }
       } else {
-        if (lid.x == 0 && offset == 0) {
-          out[0] = Op::init;
+        if (lid.x == 0) {
+          out[block_start] = prefix;
         }
-        if ((offset + N_READS + 1) < axis_size) {
+        if ((offset + N_READS) < block_end) {
           write_unsafe<U, N_READS, reverse>(values, out + offset + 1);
         } else {
           write_safe<U, N_READS, reverse>(
-              values, out + offset + 1, offset + 1, axis_size);
+              values, out + offset + 1, offset + 1, block_end);
         }
       }
     }
@@ -393,8 +416,9 @@ template <
     const device T* in [[buffer(0)]],
     device U* out [[buffer(1)]],
     const constant size_t& axis_size [[buffer(2)]],
-    const constant size_t& stride [[buffer(3)]],
-    const constant size_t& stride_blocks [[buffer(4)]],
+    const constant int64_t& stride [[buffer(3)]],
+    const constant int64_t& stride_blocks [[buffer(4)]],
+    const constant int64_t& data_size [[buffer(5)]],
     uint3 gid [[threadgroup_position_in_grid]],
     uint3 gsize [[threadgroups_per_grid]],
     uint3 lid [[thread_position_in_threadgroup]],
@@ -416,15 +440,17 @@ template <
   }
 
   // Compute offsets
-  size_t full_gid = gid.y + gsize.y * size_t(gid.z);
-  size_t offset = full_gid / stride_blocks * axis_size * stride;
-  size_t global_index_x = full_gid % stride_blocks * BN;
+  int64_t full_gid = gid.y + int64_t(gsize.y) * gid.z;
+  int64_t offset = full_gid / stride_blocks * axis_size * stride;
+  int64_t global_index_x = full_gid % stride_blocks * BN;
   uint read_offset_y = (lid.x * N_READS) / BN;
   uint read_offset_x = (lid.x * N_READS) % BN;
   uint scan_offset_y = simd_lane_id;
   uint scan_offset_x = simd_group_id * n_scans;
 
-  uint stride_limit = stride - global_index_x;
+  int64_t stride_limit =
+      min(stride - global_index_x, data_size - offset - global_index_x);
+
   in += offset + global_index_x + read_offset_x;
   out += offset + global_index_x + read_offset_x;
   threadgroup U* read_into =
@@ -467,7 +493,12 @@ template <
     for (int i = 0; i < n_scans; i++) {
       values[i] = op.simd_scan(values[i]);
       values[i] = op(values[i], prefix[i]);
-      prefix[i] = simd_shuffle(values[i], simd_size - 1);
+      U total = simd_shuffle(values[i], simd_size - 1);
+      if (!inclusive) {
+        // Shift by one row in registers, so the scan can work in place.
+        values[i] = simd_shuffle_and_fill_up(values[i], prefix[i], 1);
+      }
+      prefix[i] = total;
     }
 
     // Write to SM
@@ -477,28 +508,6 @@ template <
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     // Write to device memory
-    if (!inclusive) {
-      if (check_index_y == 0) {
-        if ((read_offset_x + N_READS) < stride_limit) {
-          for (int i = 0; i < N_READS; i++) {
-            out[index_y * stride + i] = Op::init;
-          }
-        } else {
-          for (int i = 0; i < N_READS; i++) {
-            if ((read_offset_x + i) < stride_limit) {
-              out[index_y * stride + i] = Op::init;
-            }
-          }
-        }
-      }
-      if (reverse) {
-        index_y -= 1;
-        check_index_y += 1;
-      } else {
-        index_y += 1;
-        check_index_y += 1;
-      }
-    }
     if (check_index_y < axis_size && (read_offset_x + N_READS) < stride_limit) {
       for (int i = 0; i < N_READS; i++) {
         out[index_y * stride + i] = read_into[i];

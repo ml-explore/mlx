@@ -68,6 +68,10 @@ def log_softmax(x, axis=-1):
 
     Applies :math:`x - \log \sum_i e^{x_i}` element wise.
     """
+    # Shift by the max first. Subtracting the logsumexp of x directly loses the
+    # normalizer, since adding it to a large max rounds away before the
+    # subtraction happens.
+    x = x - mx.stop_gradient(mx.max(x, axis=axis, keepdims=True))
     return x - mx.logsumexp(x, axis=axis, keepdims=True)
 
 
@@ -176,10 +180,16 @@ def gelu_approx(x):
 
     .. math::
 
-        x = 0.5 * x * \left(1 + \text{Tanh}\left(\sqrt{2 / \pi} * \left(x + 0.044715 * x^3\right)\right)\right)
+        x = 0.5 * x * \left(1 + \text{Tanh}\left(\sqrt{2 / \pi} * \left(x + 0.044715 *
+        x^3\right)\right)\right)
 
     """
-    return 0.5 * x * (1 + mx.tanh(math.sqrt(2 / math.pi) * (x + 0.044715 * x**3)))
+    # The clip does not change the output (tanh is +-1 for |x| >= 10). Taking the
+    # tanh gradient through t keeps float16 gradients free of inf * 0.
+    t = mx.clip(x, -10, 10)
+    u = 1 + mx.tanh(math.sqrt(2 / math.pi) * (t + 0.044715 * t**3))
+    v = mx.stop_gradient(u)
+    return 0.5 * x * v + 0.5 * t * (u - v)
 
 
 @partial(mx.compile, shapeless=True)
@@ -225,7 +235,8 @@ def step(x: mx.array, threshold: float = 0.0):
     r"""Applies the Step Activation Function.
 
     This function implements a binary step activation, where the output is set
-    to 1 if the input is greater than a specified threshold, and 0 otherwise.
+    to 1 if the input is greater than or equal to a specified threshold, and 0
+    otherwise.
 
     .. math::
         \text{step}(x) = \begin{cases}
@@ -234,7 +245,7 @@ def step(x: mx.array, threshold: float = 0.0):
         \end{cases}
 
     Args:
-        threshold: The value to threshold at.
+        threshold: The value to threshold at. Default: ``0.0``.
     """
 
     return mx.where(x >= threshold, 1, 0)
@@ -552,7 +563,8 @@ class GELU(Module):
     However, if ``approx`` is set to 'precise' or 'fast' it applies
 
     .. math::
-        \textrm{GELUApprox}(x) &= 0.5 * x * \left(1 + \text{Tanh}\left(\sqrt{2 / \pi} * \left(x + 0.044715 * x^3\right)\right)\right) \\
+        \textrm{GELUApprox}(x) &= 0.5 * x * \left(1 + \text{Tanh}\left(\sqrt{2 / \pi} *
+        \left(x + 0.044715 * x^3\right)\right)\right) \\
         \textrm{GELUFast}(x) &= x * \sigma\left(1.702 * x\right)
 
     respectively.
@@ -606,7 +618,8 @@ class Step(Module):
     r"""Applies the Step Activation Function.
 
     This function implements a binary step activation, where the output is set
-    to 1 if the input is greater than a specified threshold, and 0 otherwise.
+    to 1 if the input is greater than or equal to a specified threshold, and 0
+    otherwise.
 
     .. math::
         \text{step}(x) = \begin{cases}
@@ -615,7 +628,7 @@ class Step(Module):
         \end{cases}
 
     Args:
-        threshold: The value to threshold at.
+        threshold: The value to threshold at. Default: ``0.0``.
     """
 
     def __init__(self, threshold: float = 0.0):
@@ -642,7 +655,6 @@ class HardTanh(Module):
     """
 
 
-@_make_activation_module(hard_shrink)
 class HardShrink(Module):
     r"""Applies the HardShrink function.
 
@@ -651,6 +663,13 @@ class HardShrink(Module):
     Args:
         lambd: the :math:`\lambda` value for Hardshrink. Default: ``0.5``
     """
+
+    def __init__(self, lambd=0.5):
+        super().__init__()
+        self.lambd = lambd
+
+    def __call__(self, x):
+        return hard_shrink(x, self.lambd)
 
 
 @_make_activation_module(softmin)

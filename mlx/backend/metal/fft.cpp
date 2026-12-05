@@ -4,6 +4,7 @@
 #include <map>
 #include <numeric>
 #include <set>
+#include <sstream>
 
 #include "mlx/3rdparty/pocketfft.h"
 #include "mlx/backend/common/utils.h"
@@ -26,6 +27,10 @@ using MTLFC = std::tuple<const void*, MTL::DataType, NS::UInteger>;
 #define MIN_THREADGROUP_MEM_SIZE 256
 // For strided reads/writes, coalesce at least this many complex64s
 #define MIN_COALESCE_WIDTH 4
+// Precomputed radix twiddles pay off for the largest batched fused plan.
+constexpr int BLUESTEIN_TWIDDLE_TABLE_FFT_SIZE = 4096;
+constexpr int BLUESTEIN_TWIDDLE_TABLE_SIZE = 584;
+constexpr int MIN_BLUESTEIN_TWIDDLE_TABLE_BATCH = 1024;
 
 inline const std::vector<int> supported_radices() {
   // Ordered by preference in decomposition.
@@ -127,6 +132,21 @@ FFTPlan plan_fft(int n) {
     // Rough heuristic for choosing faster powers of two when we can
     plan.n2 = n > 65536 ? 1024 : 64;
     plan.n1 = n / plan.n2;
+    // Each step is a single threadgroup FFT, so neither factor can be larger
+    // than the largest Stockham size. The no transpose kernels cannot
+    // decompose a step any further, so grow n2 instead of nesting four step.
+    if (plan.n1 > MAX_STOCKHAM_FFT_SIZE) {
+      plan.n1 = MAX_STOCKHAM_FFT_SIZE;
+      plan.n2 = n / plan.n1;
+    }
+    if (plan.n2 > MAX_STOCKHAM_FFT_SIZE) {
+      std::ostringstream msg;
+      msg << "[FFT] GPU FFT is not supported for size " << n
+          << ", the largest supported size is "
+          << MAX_STOCKHAM_FFT_SIZE * MAX_STOCKHAM_FFT_SIZE
+          << ". Run the FFT on the CPU stream instead.";
+      throw std::runtime_error(msg.str());
+    }
     return plan;
   } else if (n > MAX_STOCKHAM_FFT_SIZE) {
     // Otherwise we use a multi-upload Bluestein's
@@ -300,7 +320,10 @@ std::tuple<array, array, array> compute_raders_constants(
 }
 
 // Bluestein
-std::pair<array, array> compute_bluestein_constants(int n, int bluestein_n) {
+std::pair<array, array> compute_bluestein_constants(
+    int n,
+    int bluestein_n,
+    int radix_twiddle_size = 0) {
   // We need to calculate the Bluestein twiddle factors
   // in double precision for the overall numerical stability
   // of Bluestein's FFT algorithm to be acceptable.
@@ -327,7 +350,7 @@ std::pair<array, array> compute_bluestein_constants(int n, int bluestein_n) {
   w_k.set_data(allocator::malloc(w_k.nbytes()));
   std::copy(w_k_vec.begin(), w_k_vec.end(), w_k.data<complex64_t>());
 
-  array w_q({bluestein_n}, complex64, nullptr, {});
+  array w_q({bluestein_n + radix_twiddle_size}, complex64, nullptr, {});
   w_q.set_data(allocator::malloc(w_q.nbytes()));
   auto w_q_ptr =
       reinterpret_cast<std::complex<float>*>(w_q.data<complex64_t>());
@@ -519,7 +542,11 @@ void fft_op(
 
   size_t n = out.dtype() == float32 ? out.shape(axis) : in.shape(axis);
   if (n == 1) {
-    out.copy_shared_buffer(in);
+    if (in.dtype() == out.dtype()) {
+      out.copy_shared_buffer(in);
+    } else {
+      copy_gpu(in, out, CopyType::General, s);
+    }
     return;
   }
 
@@ -593,6 +620,10 @@ void fft_op(
         out_data_size,
         out_strides,
         in_contiguous.flags());
+  } else {
+    // Reuse the buffer with this step's layout.
+    out.copy_shared_buffer(
+        out, out_strides, in_contiguous.flags(), out_data_size);
   }
 
   auto radices = supported_radices();
@@ -633,18 +664,28 @@ void fft_op(
     size = out.size();
   }
   int total_batch_size = size / n;
+  static const std::vector<int> bluestein_twiddle_table_plan = {
+      0, 0, 4, 0, 0, 0, 0, 0, 0};
+  bool use_bluestein_twiddle_table = !real &&
+      plan.bluestein_n == BLUESTEIN_TWIDDLE_TABLE_FFT_SIZE &&
+      plan.stockham == bluestein_twiddle_table_plan &&
+      total_batch_size >= MIN_BLUESTEIN_TWIDDLE_TABLE_BATCH;
+  if (plan.bluestein_n > 0 && !real) {
+    func_consts.push_back(make_bool(&use_bluestein_twiddle_table, 22));
+  }
   int threads_per_fft = (fft_size + elems_per_thread - 1) / elems_per_thread;
 
   // We batch among threadgroups for improved efficiency when n is small
   int threadgroup_batch_size = std::max(MIN_THREADGROUP_MEM_SIZE / fft_size, 1);
   if (four_step_params.required) {
-    // Require a threadgroup batch size of at least 4 for four step FFT
-    // so we can coalesce the memory accesses.
-    threadgroup_batch_size =
-        std::max(threadgroup_batch_size, MIN_COALESCE_WIDTH);
+    // Batch the four step FFT so we can coalesce the memory accesses, but
+    // never past what fits in threadgroup memory.
+    threadgroup_batch_size = std::max(
+        threadgroup_batch_size,
+        std::min(MIN_COALESCE_WIDTH, MAX_STOCKHAM_FFT_SIZE / fft_size));
   }
   int threadgroup_mem_size = next_power_of_2(threadgroup_batch_size * fft_size);
-  // FFTs up to 2^20 are currently supported
+  // The plan keeps every step within the threadgroup memory limit
   assert(threadgroup_mem_size <= MAX_STOCKHAM_FFT_SIZE);
 
   // ceil divide
@@ -685,6 +726,9 @@ void fft_op(
     std::string base_name = kname.str();
     // We use a specialized kernel for each FFT size
     kname << "_n" << fft_size << "_inv_" << inverse;
+    if (use_bluestein_twiddle_table) {
+      kname << "_precomputed";
+    }
     std::string hash_name = kname.str();
     auto template_def = func_name == "four_step_fft" ? get_template_definition(
                                                            base_name,
@@ -703,15 +747,34 @@ void fft_op(
     auto kernel =
         get_fft_kernel(d, base_name, hash_name, func_consts, template_def);
 
-    compute_encoder.set_compute_pipeline_state(kernel);
-    compute_encoder.set_input_array(in_contiguous, 0);
-    compute_encoder.set_output_array(out, 1);
-
     if (plan.bluestein_n > 0) {
       // Precomputed twiddle factors for Bluestein's
-      auto [w_k, w_q] = compute_bluestein_constants(n, plan.bluestein_n);
+      auto [w_k, w_q] = use_bluestein_twiddle_table
+          ? compute_bluestein_constants(
+                n, plan.bluestein_n, BLUESTEIN_TWIDDLE_TABLE_SIZE)
+          : compute_bluestein_constants(n, plan.bluestein_n);
       copies.push_back(w_q);
       copies.push_back(w_k);
+
+      if (use_bluestein_twiddle_table) {
+        auto twiddle_kernel =
+            get_fft_twiddle_kernel(d, base_name, template_def);
+        compute_encoder.set_compute_pipeline_state(twiddle_kernel);
+        compute_encoder.set_output_array(
+            w_q,
+            0,
+            plan.bluestein_n * static_cast<int64_t>(sizeof(complex64_t)));
+        auto twiddle_group_size = std::min(
+            static_cast<NS::UInteger>(BLUESTEIN_TWIDDLE_TABLE_SIZE),
+            twiddle_kernel->maxTotalThreadsPerThreadgroup());
+        compute_encoder.dispatch_threads(
+            MTL::Size(BLUESTEIN_TWIDDLE_TABLE_SIZE, 1, 1),
+            MTL::Size(twiddle_group_size, 1, 1));
+      }
+
+      compute_encoder.set_compute_pipeline_state(kernel);
+      compute_encoder.set_input_array(in_contiguous, 0);
+      compute_encoder.set_output_array(out, 1);
 
       compute_encoder.set_input_array(w_q, 2); // w_q
       compute_encoder.set_input_array(w_k, 3); // w_k
@@ -719,6 +782,10 @@ void fft_op(
       compute_encoder.set_bytes(plan.bluestein_n, 5);
       compute_encoder.set_bytes(total_batch_size, 6);
     } else if (plan.rader_n > 1) {
+      compute_encoder.set_compute_pipeline_state(kernel);
+      compute_encoder.set_input_array(in_contiguous, 0);
+      compute_encoder.set_output_array(out, 1);
+
       auto [b_q, g_q, g_minus_q] = compute_raders_constants(plan.rader_n, s);
       copies.push_back(b_q);
       copies.push_back(g_q);
@@ -731,10 +798,18 @@ void fft_op(
       compute_encoder.set_bytes(total_batch_size, 6);
       compute_encoder.set_bytes(plan.rader_n, 7);
     } else if (four_step_params.required) {
+      compute_encoder.set_compute_pipeline_state(kernel);
+      compute_encoder.set_input_array(in_contiguous, 0);
+      compute_encoder.set_output_array(out, 1);
+
       compute_encoder.set_bytes(four_step_params.n1, 2);
       compute_encoder.set_bytes(four_step_params.n2, 3);
       compute_encoder.set_bytes(total_batch_size, 4);
     } else {
+      compute_encoder.set_compute_pipeline_state(kernel);
+      compute_encoder.set_input_array(in_contiguous, 0);
+      compute_encoder.set_output_array(out, 1);
+
       compute_encoder.set_bytes(n, 2);
       compute_encoder.set_bytes(total_batch_size, 3);
     }
@@ -759,6 +834,15 @@ void fft_op(
   fft_op(in, out, axis, inverse, real, FourStepParams(), inplace, s);
 }
 
+// The n == 1 and multi upload Bluestein paths replace the buffer of out.
+bool fft_supports_inplace(int n) {
+  if (n == 1) {
+    return false;
+  }
+  auto plan = plan_fft(n);
+  return !plan.four_step || plan.bluestein_n == -1;
+}
+
 void nd_fft_op(
     const array& in,
     array& out,
@@ -766,26 +850,48 @@ void nd_fft_op(
     bool inverse,
     bool real,
     const Stream& s) {
+  // Skip identity transforms so temporaries cannot alias the input or output.
+  std::vector<size_t> filtered_axes;
+  for (auto axis : axes) {
+    if (in.shape(axis) != 1 || (real && axis == axes.back())) {
+      filtered_axes.push_back(axis);
+    }
+  }
+  if (filtered_axes.empty()) {
+    out.copy_shared_buffer(in);
+    return;
+  }
+  if (filtered_axes.size() == 1) {
+    fft_op(in, out, filtered_axes[0], inverse, real, /*inplace=*/false, s);
+    return;
+  }
+
   // Perform ND FFT on GPU as a series of 1D FFTs
   auto temp_shape = inverse ? in.shape() : out.shape();
   std::vector<array> temp_arrs;
   temp_arrs.emplace_back(temp_shape, complex64, nullptr, std::vector<array>{});
-  if (axes.size() > 2) {
+  if (filtered_axes.size() > 2) {
     temp_arrs.emplace_back(
         temp_shape, complex64, nullptr, std::vector<array>{});
   }
-  for (int i = axes.size() - 1; i >= 0; i--) {
-    int reverse_index = axes.size() - i - 1;
-    // For 5D and above, we don't want to reallocate our two temporary arrays
-    bool inplace = reverse_index >= 3 && i != 0;
+  for (int i = filtered_axes.size() - 1; i >= 0; i--) {
+    int reverse_index = filtered_axes.size() - i - 1;
+    // Reuse the two temporaries once both exist.
+    bool inplace = reverse_index >= 2 && i != 0;
     // Opposite order for fft vs ifft
     int index = inverse ? reverse_index : i;
-    size_t axis = axes[index];
+    size_t axis = filtered_axes[index];
     // Mirror np.fft.(i)rfftn and perform a real transform
     // only on the final axis.
-    bool step_real = (real && index == axes.size() - 1);
-    const array& in_arr = i == axes.size() - 1 ? in : temp_arrs[i % 2];
+    bool step_real = (real && index == filtered_axes.size() - 1);
+    const array& in_arr = i == filtered_axes.size() - 1 ? in : temp_arrs[i % 2];
     array& out_arr = i == 0 ? out : temp_arrs[1 - i % 2];
+    if (inplace && !fft_supports_inplace(in_arr.shape(axis))) {
+      // Earlier kernels still read the old buffer.
+      metal::get_command_encoder(s).add_temporary(out_arr);
+      out_arr = array(temp_shape, complex64, nullptr, {});
+      inplace = false;
+    }
     fft_op(in_arr, out_arr, axis, inverse, step_real, inplace, s);
   }
 
@@ -795,6 +901,11 @@ void nd_fft_op(
 void FFT::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto& s = stream();
   auto& in = inputs[0];
+
+  if (out.size() == 0) {
+    out.set_data(allocator::malloc(0));
+    return;
+  }
 
   if (axes_.size() > 1) {
     nd_fft_op(in, out, axes_, inverse_, real_, s);

@@ -82,7 +82,9 @@ instantiate_gemv_bs_blocks(complex64, complex64_t);
   instantiate_gemv_t(name, itype, 1, 2,  8, 4, 4, 4) \
   instantiate_gemv_t(name, itype, 1, 4,  8, 4, 4, 4) \
   instantiate_gemv_t(name, itype, 1, 16, 8, 4, 4, 4) \
-  instantiate_gemv_t(name, itype, 1, 16, 4, 8, 4, 4) // clang-format on
+  instantiate_gemv_t(name, itype, 1, 16, 4, 8, 4, 4) \
+  instantiate_gemv_t(name, itype, 1, 8,  8, 4, 4, 4) \
+  instantiate_gemv_t(name, itype, 4, 2,  8, 4, 4, 4) // clang-format on
 
 // clang-format off
 instantiate_gemv_t_blocks(float32, float);
@@ -110,3 +112,30 @@ instantiate_gemv_t_bs_blocks(float32, float);
 instantiate_gemv_t_bs_blocks(float16, half);
 instantiate_gemv_t_bs_blocks(bfloat16, bfloat16_t);
 instantiate_gemv_t_bs_blocks(complex64, complex64_t); // clang-format on
+
+// Batch addressing and axpby are function constants. M == 1 stays with
+// gemv, so tiles start at two vectors.
+// clang-format off
+#define instantiate_gemv_wide_helper(name, itype, nv, kl) \
+  instantiate_kernel(                                     \
+      "gemv_wide_" #name "_nv" #nv "_kl" #kl,             \
+      gemv_wide, itype, nv, kl)                           \
+  instantiate_kernel(                                     \
+      "gemv_wide_gather_" #name "_nv" #nv "_kl" #kl,      \
+      gemv_wide_gather, itype, nv, kl)
+
+#define instantiate_gemv_wide_nv(name, itype, nv)   \
+  instantiate_gemv_wide_helper(name, itype, nv, 16) \
+  instantiate_gemv_wide_helper(name, itype, nv, 32)
+
+#define instantiate_gemv_wide_nv_2_3_4(name, itype) \
+  instantiate_gemv_wide_nv(name, itype, 2)  \
+  instantiate_gemv_wide_nv(name, itype, 3)  \
+  instantiate_gemv_wide_nv(name, itype, 4)
+// clang-format on
+
+instantiate_gemv_wide_nv_2_3_4(float16, half);
+instantiate_gemv_wide_nv(float16, half, 5);
+instantiate_gemv_wide_nv_2_3_4(bfloat16, bfloat16_t);
+instantiate_gemv_wide_nv(bfloat16, bfloat16_t, 5);
+instantiate_gemv_wide_nv_2_3_4(float32, float);

@@ -6,6 +6,7 @@
 
 #include "mlx/api.h"
 #include "mlx/array.h"
+#include "mlx/small_unordered_set.h"
 
 namespace mlx::core::detail {
 
@@ -27,15 +28,19 @@ MLX_API ArrayFnWithExtra compile(
     bool shapeless,
     std::vector<uint64_t> constants);
 
-// Erase cached compile functions
-MLX_API void compile_erase(std::uintptr_t fun_id);
+// Get the compiler cache of current thread.
+class CompileCache;
+using CompileCacheWeakPtr = std::weak_ptr<CompileCache>;
+MLX_API CompileCacheWeakPtr compile_cache();
+
+// Erase cached compile function.
+MLX_API void compile_erase(
+    const CompileCacheWeakPtr& cache,
+    std::uintptr_t fun_id);
 
 // Clear the compiler cache causing a recompilation of all compiled functions
 // when called again.
-MLX_API void compile_clear_cache();
-
-// Return true if the cache is empty.
-MLX_API bool compile_cache_empty();
+MLX_API void compile_clear_cache(const CompileCacheWeakPtr& cache);
 
 bool compile_available_for_device(const Device& device);
 
@@ -69,5 +74,34 @@ std::vector<array> compile_replace(
     bool shapeless);
 
 void compile_validate_shapeless(const std::vector<array>& tape);
+
+// Kinds of primitives. Fusion uses them to decide what can be in a kernel.
+bool is_unary(const Primitive& p);
+bool is_binary(const Primitive& p);
+bool is_ternary(const Primitive& p);
+bool is_broadcast(const Primitive& p);
+bool is_noop(const Primitive& p);
+bool is_fusable(const Primitive& p);
+
+// Helpers to edit the graph with the tape and the parents map
+void merge_one(array& dst, array& src, ParentsMap& parents_map);
+void merge(array& dst, array& src, ParentsMap& parents_map);
+array split_one(
+    const array& x,
+    ParentsMap& parents_map,
+    const SmallUnorderedSet<uintptr_t>& divider);
+
+// Recompute cheap forward values in the backward instead of keeping them
+void compile_recompute(
+    std::vector<array>& tape,
+    ParentsMap& parents_map,
+    const std::vector<array>& outputs);
+
+// Fuse arrays into Compiled primitives
+void compile_fuse(
+    std::vector<array>& tape,
+    ParentsMap& parents_map,
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs);
 
 } // namespace mlx::core::detail

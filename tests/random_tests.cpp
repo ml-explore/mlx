@@ -1,6 +1,7 @@
 // Copyright © 2023 Apple Inc.
 
 #include <numeric>
+#include <thread>
 
 #include "doctest/doctest.h"
 
@@ -36,6 +37,27 @@ TEST_CASE("test global rng") {
   CHECK_EQ(y.item<uint32_t>(), b.item<uint32_t>());
 }
 
+TEST_CASE("test default key per thread") {
+  // Threads that do not call seed() must not get the same bits.
+  constexpr int n_threads = 4;
+  std::vector<uint32_t> results(n_threads);
+  std::vector<std::thread> threads;
+  for (int i = 0; i < n_threads; ++i) {
+    threads.emplace_back([&results, i]() {
+      results[i] =
+          random::bits({}, 4, std::nullopt, Device::cpu).item<uint32_t>();
+    });
+  }
+  for (auto& t : threads) {
+    t.join();
+  }
+  for (int i = 0; i < n_threads; ++i) {
+    for (int j = i + 1; j < n_threads; ++j) {
+      CHECK_NE(results[i], results[j]);
+    }
+  }
+}
+
 TEST_CASE("test random split") {
   auto [key, subkey] = random::split(random::key(0));
   CHECK(array_equal(key, array({4146024105u, 967050713u})).item<bool>());
@@ -51,6 +73,22 @@ TEST_CASE("test random split") {
        1946702221u},
       {3, 2});
   CHECK(array_equal(keys, expected).item<bool>());
+}
+
+TEST_CASE("test random bits with keys at unaligned offsets") {
+  auto keys = random::split(random::key(0), 4);
+  for (int width : {1, 2}) {
+    CAPTURE(width);
+    auto fn = [width](array k) {
+      return random::bits({3}, width, k, Device::cpu);
+    };
+    auto out = vmap(fn)(keys);
+    for (int i = 0; i < keys.shape(0); ++i) {
+      CAPTURE(i);
+      auto expected = random::bits({3}, width, take(keys, i, 0), Device::cpu);
+      CHECK(array_equal(take(out, i, 0), expected).item<bool>());
+    }
+  }
 }
 
 TEST_CASE("test random bits") {
@@ -297,7 +335,7 @@ TEST_CASE("test random uniform") {
   //   print(jax.prng.threefry_prng_impl.random_bits(key, 32, shape))
 
   constexpr auto to_float = [](uint32_t n) {
-    return static_cast<float>(n) / UINT32_MAX;
+    return float(n) / float(UINT32_MAX);
   };
 
   {
@@ -642,6 +680,19 @@ TEST_CASE("test categorical") {
   CHECK_EQ(categorical(logits, -1, 7).shape(), Shape{5, 4, 7});
   CHECK_EQ(categorical(logits, -2, 7).shape(), Shape{5, 3, 7});
   CHECK_EQ(categorical(logits, -3, 7).shape(), Shape{4, 3, 7});
+
+  // Infinities mean the same thing when several samples are drawn
+  logits = array({1.0f, -2.0f, inf, 4.0f, 3.0f});
+  CHECK(all(equal(categorical(logits, 0, 5), array(2u))).item<bool>());
+
+  logits = array({-inf, -2.0f, -inf, -inf});
+  CHECK(all(equal(categorical(logits, 0, 5), array(1u))).item<bool>());
+
+  // A -inf category carries no mass and is never drawn
+  logits = array({-inf, 0.0f, -inf, 0.0f});
+  out = categorical(logits, 0, 100);
+  CHECK(all(logical_or(equal(out, array(1u)), equal(out, array(3u))))
+            .item<bool>());
 }
 
 TEST_CASE("test laplace") {

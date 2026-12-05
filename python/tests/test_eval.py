@@ -1,7 +1,6 @@
 # Copyright © 2023 Apple Inc.
 
 import unittest
-from functools import partial
 
 import mlx.core as mx
 import mlx_tests
@@ -115,10 +114,10 @@ class TestEval(mlx_tests.MLXTestCase):
             mx.eval(a)
             return a
 
-        out = mx.vjp(fn, (x,), (y,))
-        out = mx.vjp(fn, (x,), (y,))
+        _out = mx.vjp(fn, (x,), (y,))
+        _out = mx.vjp(fn, (x,), (y,))
         peak_mem = mx.get_peak_memory()
-        out = mx.vjp(fn, (x,), (y,))
+        _out = mx.vjp(fn, (x,), (y,))
         self.assertEqual(peak_mem, mx.get_peak_memory())
 
     def test_async_eval_with_multiple_streams(self):
@@ -128,7 +127,7 @@ class TestEval(mlx_tests.MLXTestCase):
         b = mx.array([1.0])
 
         d = mx.default_device()
-        s2 = mx.new_stream(d)
+        _s2 = mx.new_stream(d)
 
         for _ in range(50):
             for _ in range(20):
@@ -138,7 +137,6 @@ class TestEval(mlx_tests.MLXTestCase):
 
     def test_donation_for_noops(self):
         def fun(x):
-            s = x.shape
             for _ in range(10):
                 x = mx.abs(x)
                 x = mx.reshape(x, (-1,))
@@ -194,6 +192,173 @@ class TestEval(mlx_tests.MLXTestCase):
         z = mx.abs(y, stream=s2)
         mx.eval(z)
         mx.set_memory_limit(old_limit)
+
+    @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
+    def test_eval_exception_does_not_corrupt_state(self):
+        # An exception thrown from inside a primitive's eval (here a Metal
+        # compile error raised lazily at eval time) must not corrupt arrays
+        # evaluated earlier in the same batch: they are already marked
+        # evaluated, so their pending command buffers must still be
+        # committed before the exception propagates.
+        a = mx.full((1024,), 3.0)
+        b = a * 2.0  # encoded in the same eval batch as the failing kernel
+
+        kernel = mx.fast.metal_kernel(
+            name="test_eval_exception_bad_kernel",
+            input_names=["inp"],
+            output_names=["out"],
+            source="this is not metal code {",
+        )
+        with self.assertRaises(Exception):
+            (y,) = kernel(
+                inputs=[b],
+                output_shapes=[b.shape],
+                output_dtypes=[b.dtype],
+                grid=(1, 1, 1),
+                threadgroup=(1, 1, 1),
+            )
+            mx.eval(y)
+
+        self.assertTrue(mx.all(b == 6.0).item())
+
+        # Fresh computations after the failure stay correct.
+        x = mx.full((512,), 2.0)
+        self.assertEqual((x + 1.0).sum().item(), 512.0 * 3.0)
+
+    @unittest.skipIf(
+        mx.cuda.is_available(), "CUDA backend waits cpu stream synchronously"
+    )
+    def test_async_eval_error_in_synchronize(self):
+        a = mx.linalg.inv(mx.array([[1.0, 2.0], [2.0, 4.0]]), stream=mx.cpu)
+        mx.async_eval(a)
+        with self.assertRaises(RuntimeError):
+            mx.synchronize(mx.cpu)
+
+    @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
+    def test_eval_exception_after_cross_stream_wait(self):
+        # gather_qqmm has no CPU kernel. It fails in eval after the CPU
+        # stream waits for x from the GPU.
+        x = mx.multiply(
+            mx.full((2, 64), 3.0, stream=mx.gpu),
+            2.0,
+            stream=mx.gpu,
+        )
+        wq, scales = mx.quantize(
+            mx.ones((32, 64), stream=mx.gpu),
+            mode="nvfp4",
+            stream=mx.gpu,
+        )[:2]
+        y = mx.gather_qqmm(x, wq, scales, mode="nvfp4", stream=mx.cpu)
+        with self.assertRaises(RuntimeError):
+            mx.eval(y)
+
+        self.assertTrue(mx.all(x == 6.0).item())
+        self.assertEqual((mx.ones((4,), stream=mx.cpu) + 1).sum().item(), 8.0)
+
+    def test_empty_outputs(self):
+        # Read each output on the CPU, so an output with no data fails
+        def check(outs):
+            outs = outs if isinstance(outs, (list, tuple)) else [outs]
+            mx.eval(outs)
+            for o in outs:
+                self.assertTrue(mx.array_equal(o, o, stream=mx.cpu).item())
+
+        z = mx.zeros
+
+        def q(w):
+            return mx.quantize(w, 64, 4)
+
+        for s in [mx.cpu, mx.gpu]:
+            if not mx.is_available(s):
+                continue
+            with self.subTest(stream=s), mx.stream(s):
+                check(mx.matmul(z((0, 32)), z((32, 16)), stream=s))
+                check(mx.matmul(z((0, 32)), z((32,)), stream=s))
+                check(mx.addmm(z((0, 16)), z((0, 32)), z((32, 16)), stream=s))
+                check(mx.block_masked_mm(z((0, 64)), z((64, 64)), 32, stream=s))
+                idx = mx.array([], dtype=mx.uint32)
+                check(mx.gather_mm(z((2, 4, 8)), z((2, 8, 5)), idx, idx, stream=s))
+                check(mx.pad(z((0, 4)), [(0, 0), (1, 1)], stream=s))
+                check(mx.quantize(z((0, 64)), 64, 4, stream=s))
+                if s == mx.gpu:
+                    check(mx.dequantize(*q(z((0, 64))), 64, 4, stream=s))
+                check(mx.quantized_matmul(z((0, 64)), *q(z((32, 64))), stream=s))
+                check(mx.conv2d(z((0, 8, 8, 4)), z((2, 3, 3, 4)), stream=s))
+                check(mx.conv2d(z((2, 8, 8, 4)), z((0, 3, 3, 4)), stream=s))
+                check(mx.fft.rfft(z((0, 8)), stream=s))
+                check(mx.softmax(z((4, 0)), axis=-1, stream=s))
+                check(mx.fast.rms_norm(z((0, 4)), z((4,)), 1e-5, stream=s))
+                check(
+                    mx.fast.rope(
+                        z((0, 4, 8)),
+                        8,
+                        traditional=False,
+                        base=1e4,
+                        scale=1.0,
+                        offset=0,
+                        stream=s,
+                    )
+                )
+                qkv = z((0, 2, 4, 64))
+                check(
+                    mx.fast.scaled_dot_product_attention(
+                        qkv, qkv, qkv, scale=1.0, stream=s
+                    )
+                )
+                keys = z((0, 2), mx.uint32)
+                check(mx.vmap(lambda k: mx.random.uniform(shape=(3,), key=k))(keys))
+                idx = mx.array([0, 1])
+                check(z((4, 0)).at[idx].add(z((2, 0))))
+                a = z((4, 4))
+                a[a > 1] = z((0,))
+                check(a)
+
+                # Compiled kernel with empty output
+                f = mx.compile(lambda a, b: mx.exp(a) * b)
+                check(f(z((17, 0)), z((0,))))
+
+                # Empty input with non-empty output must give zeros
+                out = mx.conv2d(z((2, 8, 8, 0)), z((2, 3, 3, 0)), stream=s)
+                self.assertTrue(mx.array_equal(out, z((2, 6, 6, 2))))
+                out = mx.segmented_mm(
+                    z((4, 0)), z((0, 5)), mx.array([[0, 0]], dtype=mx.uint32)
+                )
+                self.assertTrue(mx.array_equal(out, z((1, 4, 5))))
+                o = mx.ones
+                out = mx.quantized_matmul(o((4, 0)), *q(o((32, 0))), stream=s)
+                self.assertTrue(mx.array_equal(out, z((4, 32))))
+
+                # Gradient of a weight with an empty input is zero
+                w = mx.ones((4,))
+                g = mx.grad(lambda w: mx.fast.rms_norm(z((0, 4)), w, 1e-5).sum())(w)
+                self.assertTrue(mx.array_equal(g, z((4,))))
+
+    def test_empty_lu(self):
+        p, lower, upper = mx.linalg.lu(mx.zeros((2, 3, 0)), stream=mx.cpu)
+        self.assertTrue(mx.array_equal(p, mx.array([[0, 1, 2], [0, 1, 2]])))
+        self.assertEqual(lower.shape, (2, 3, 0))
+        self.assertEqual(upper.shape, (2, 0, 0))
+
+    @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
+    def test_custom_kernel_empty_and_nonempty_outputs(self):
+        kernel = mx.fast.metal_kernel(
+            name="empty_and_nonempty",
+            input_names=["a"],
+            output_names=["out0", "out1"],
+            source="uint e = thread_position_in_grid.x; out1[e] = a[e];",
+        )
+        a = mx.ones((4,))
+        out0, out1 = kernel(
+            inputs=[a],
+            grid=(4, 1, 1),
+            threadgroup=(4, 1, 1),
+            output_shapes=[(0,), (4,)],
+            output_dtypes=[mx.float32, mx.float32],
+            init_value=0,
+        )
+        mx.eval(out0, out1)
+        self.assertTrue(mx.array_equal(out0, out0, stream=mx.cpu))
+        self.assertTrue(mx.array_equal(out1, a))
 
 
 if __name__ == "__main__":

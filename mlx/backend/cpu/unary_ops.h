@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <cmath>
 #include <complex>
+#include <type_traits>
 
 #include "mlx/backend/cpu/simd/simd.h"
 
@@ -100,6 +101,18 @@ struct Sign {
   SINGLE()
 };
 
+struct SignBit {
+  template <typename T>
+  bool operator()(T x) {
+    return simd::signbit(Simd<T, 1>(x)).value;
+  }
+
+  template <typename T, int N>
+  Simd<bool, N> operator()(Simd<T, N> x) {
+    return simd::signbit(x);
+  }
+};
+
 struct Square {
   template <int N, typename T>
   Simd<T, N> operator()(Simd<T, N> x) {
@@ -117,13 +130,36 @@ Simd<uint32_t, N> fp32_to_bits(Simd<float, N> x) {
   return *(Simd<uint32_t, N>*)(&x);
 }
 
+// Narrow double to float with round-to-odd: when the conversion is inexact,
+// pick the neighboring float whose last mantissa bit is set. Rounding that
+// float to a much narrower format (fp8) then gives the same result as
+// rounding the double directly. Plain round-to-nearest can land exactly on an
+// fp8 tie and round the wrong way, e.g. 1.0625 + 2^-30 must encode as 1.125,
+// not 1.0.
+template <int N>
+Simd<float, N> narrow_round_to_odd(Simd<double, N> x) {
+  Simd<float, N> f = x;
+  Simd<double, N> back = f;
+  auto bits = fp32_to_bits(f);
+  auto needs_fix = (back != x) && ((bits & 1u) == 0u);
+  // f is the neighbor on one side of x; step one ulp to the other side.
+  auto overshot = abs(back) > abs(x);
+  auto fixed = select(overshot, bits - 1u, bits + 1u);
+  return fp32_from_bits(select(needs_fix, fixed, bits));
+}
+
 struct ToFP8 {
   template <typename T, int N>
   Simd<uint8_t, N> operator()(Simd<T, N> f) {
     uint32_t fp8_max = 543 << 21;
     auto denorm_mask = Simd<uint32_t, N>(141 << 23);
     Simd<uint32_t, N> f_bits;
-    Simd<float, N> f32 = f;
+    Simd<float, N> f32;
+    if constexpr (std::is_same_v<T, double>) {
+      f32 = narrow_round_to_odd(f);
+    } else {
+      f32 = f;
+    }
     f_bits = fp32_to_bits(f32);
     Simd<uint8_t, N> result = 0u;
     auto sign = f_bits & 0x80000000;
@@ -141,7 +177,9 @@ struct ToFP8 {
     result = select(f_bits < (121 << 23), result_low, result_high);
 
     auto result_sat = Simd<uint8_t, N>(0x7E);
-    result = select(f_bits >= fp8_max, result_sat, result);
+    auto result_nan = Simd<uint8_t, N>(0x7F);
+    auto overflow = select(f_bits > 0x7F800000, result_nan, result_sat);
+    result = select(f_bits >= fp8_max, overflow, result);
     return result | Simd<uint8_t, N>(sign >> 24);
   }
 
@@ -154,19 +192,20 @@ struct ToFP8 {
 struct FromFP8 {
   template <int N>
   Simd<float, N> operator()(Simd<uint8_t, N> x) {
-    auto v = Simd<uint16_t, N>(x & 127) << 7;
+    auto v = Simd<uint16_t, N>(x & 127);
+    auto sign_bit = Simd<uint16_t, N>((x >> 7) & 1) << 15;
+    auto u = (v << 7) | (((v + 1) >> 7) << 14) | sign_bit;
     Simd<float, N> out;
     if constexpr (simd::max_size<float16_t> >= N) {
-      auto converted = *(Simd<float16_t, N>*)(&v);
+      auto converted = *(Simd<float16_t, N>*)(&u);
       out = converted * 256.0;
     } else {
       for (int i = 0; i < N; ++i) {
-        auto converted = *(float16_t*)(&v[i]);
+        auto converted = *(float16_t*)(&u[i]);
         out[i] = converted * 256.0;
       }
     }
-    auto sign = Simd<bool, N>(x & 128);
-    return select(sign, -out, out);
+    return out;
   }
   float operator()(uint8_t x) {
     return (*this)(Simd<uint8_t, 1>(x)).value;

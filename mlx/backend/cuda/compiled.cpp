@@ -228,6 +228,15 @@ void Compiled::eval_gpu(
   nvtx3::scoped_range r("Compiled::eval_gpu");
   auto& s = stream();
 
+  // All outputs have the same shape
+  if (outputs[0].size() == 0) {
+    auto& encoder = cu::get_command_encoder(s);
+    for (auto& out : outputs) {
+      out.set_data(cu::malloc_async(0, encoder));
+    }
+    return;
+  }
+
   // Determine the work per thread for the vectorized reads/writes. We take it
   // as 16 over the max itemsize for the outputs. Another heuristic could be
   // over the max itemsize of all arrays.
@@ -285,11 +294,12 @@ void Compiled::eval_gpu(
 
   // Collapse contiguous dims to route to a faster kernel if possible. Also
   // handle all broadcasting.
-  auto [contiguous, shape, strides_vec] =
+  auto [contiguous, negative_strides, shape, strides_vec] =
       compiled_collapse_contiguous_dims(inputs, outputs[0], is_constant_);
 
-  // Whether to use large index.
-  bool large = compiled_use_large_index(inputs, outputs, contiguous);
+  // Whether to use large index (also true for negative strides).
+  bool large =
+      negative_strides || compiled_use_large_index(inputs, outputs, contiguous);
 
   cu::KernelArgs args;
   // Put inputs.

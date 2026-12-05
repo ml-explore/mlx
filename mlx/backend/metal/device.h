@@ -6,13 +6,14 @@
 #include <functional>
 #include <mutex>
 #include <shared_mutex>
-#include <string>
 #include <unordered_map>
-#include <unordered_set>
 
 #include "mlx/array.h"
+#include "mlx/backend/common/custom_kernel.h"
+#include "mlx/backend/metal/metal.h"
 #include "mlx/backend/metal/resident.h"
 #include "mlx/device.h"
+#include "mlx/small_unordered_set.h"
 
 namespace mlx::core::metal {
 
@@ -20,11 +21,10 @@ using MTLFCList =
     std::vector<std::tuple<const void*, MTL::DataType, NS::UInteger>>;
 
 class Device;
-class EventImpl;
 
 class MLX_API CommandEncoder {
  public:
-  CommandEncoder(Device& d, int index, ResidencySet& residency_set);
+  CommandEncoder(Device& d, int index, ResidencySets& residency_sets);
   ~CommandEncoder();
 
   CommandEncoder(const CommandEncoder&) = delete;
@@ -63,8 +63,13 @@ class MLX_API CommandEncoder {
 
   template <typename Vec, typename = std::enable_if_t<is_vector_v<Vec>>>
   void set_vector_bytes(const Vec& vec, size_t nelems, int idx) {
-    get_command_encoder()->setBytes(
-        vec.data(), nelems * sizeof(typename Vec::value_type), idx);
+    using T = typename Vec::value_type;
+    if (nelems > 0) {
+      get_command_encoder()->setBytes(vec.data(), nelems * sizeof(T), idx);
+    } else {
+      T val{};
+      get_command_encoder()->setBytes(&val, sizeof(T), idx);
+    }
   }
   template <typename Vec, typename = std::enable_if_t<is_vector_v<Vec>>>
   void set_vector_bytes(const Vec& vec, int idx) {
@@ -90,12 +95,18 @@ class MLX_API CommandEncoder {
   }
 
   void barrier();
-  void end_encoding();
-  void wait_event(std::shared_ptr<EventImpl> event, uint64_t value);
-  void signal_event(std::shared_ptr<EventImpl> event, uint64_t value);
+  void end_encoding(bool wait_in_flight = false);
+  void wait_event(Event event, uint64_t value);
+  void signal_event(Event event, uint64_t value);
   bool needs_commit() const;
   void commit(std::function<void()> completion = nullptr);
   void synchronize();
+#ifndef NDEBUG
+  void verify_graph(
+      const char* primitive_name,
+      const std::vector<array>& inputs,
+      const std::vector<array>& outputs);
+#endif
 
   MTL::CommandBuffer* get_command_buffer() const {
     return buffer_.get();
@@ -113,12 +124,16 @@ class MLX_API CommandEncoder {
   int buffer_ops_{0};
   size_t buffer_sizes_{0};
 
+  // The residency set and how many of its sets this queue has attached.
+  ResidencySets& residency_sets_;
+  uint64_t sets_attached_{0};
+
   // The events hooked to current command buffer.
-  std::vector<std::shared_ptr<EventImpl>> wait_events_;
-  std::vector<std::tuple<std::shared_ptr<EventImpl>, uint64_t>> signal_events_;
+  std::vector<Event> wait_events_;
+  std::vector<std::tuple<Event, uint64_t>> signal_events_;
 
   // Error from previous commited command buffer.
-  std::shared_ptr<std::string> error_;
+  Error error_;
 
   // Encoder for issuing GPU commands.
   // The members are used within a single ComputeCommandEncoder and will be
@@ -128,13 +143,16 @@ class MLX_API CommandEncoder {
   bool needs_barrier_{false};
   bool concurrent_{false};
   std::vector<array> temporaries_;
-  std::unordered_set<MTL::Resource*> prev_inputs_;
-  std::unordered_set<MTL::Resource*> prev_outputs_;
-  std::unordered_set<MTL::Resource*> next_inputs_;
-  std::unordered_set<MTL::Resource*> next_outputs_;
-  std::unordered_set<MTL::Resource*> concurrent_outputs_;
-  std::unordered_set<const void*> all_inputs_;
-  std::unordered_set<const void*> all_outputs_;
+  SmallUnorderedSet<MTL::Resource*> prev_inputs_;
+  SmallUnorderedSet<MTL::Resource*> prev_outputs_;
+  SmallUnorderedSet<MTL::Resource*> next_inputs_;
+  SmallUnorderedSet<MTL::Resource*> next_outputs_;
+  SmallUnorderedSet<MTL::Resource*> concurrent_outputs_;
+  SmallUnorderedSet<const void*> all_inputs_;
+  SmallUnorderedSet<const void*> all_outputs_;
+#ifndef NDEBUG
+  std::vector<void*> registered_data_ptrs_;
+#endif
 
   // A map of prior command encoder outputs to their corresponding fence.
   std::unordered_map<const void*, NS::SharedPtr<MTL::Fence>> prev_ce_outputs_;
@@ -158,7 +176,7 @@ class MLX_API Device {
   int get_architecture_gen() const {
     return arch_gen_;
   }
-  std::tuple<int, int> get_max_ops_mb_per_buffer() const {
+  std::tuple<int, int> get_default_max_ops_mb_per_buffer() const {
     return std::make_tuple(max_ops_per_buffer_, max_mb_per_buffer_);
   }
 
@@ -168,7 +186,14 @@ class MLX_API Device {
 
   MTL::Library* get_library(
       const std::string& name,
+      const fast::CompileOptions& compile_options,
       const std::function<std::string(void)>& builder);
+
+  MTL::Library* get_library(
+      const std::string& name,
+      const std::function<std::string(void)>& builder) {
+    return get_library(name, {}, builder);
+  }
 
   void clear_library(const std::string& name);
 
@@ -185,12 +210,14 @@ class MLX_API Device {
       const MTLFCList& func_consts = {},
       const std::vector<MTL::Function*>& linked_functions = {});
 
-  ResidencySet& residency_set() {
-    return residency_set_;
+  ResidencySets& residency_sets() {
+    return residency_sets_;
   }
 
  private:
-  NS::SharedPtr<MTL::Library> build_library_(const std::string& source_string);
+  NS::SharedPtr<MTL::Library> build_library_(
+      const std::string& source_string,
+      const fast::CompileOptions& compile_options = {});
 
   NS::SharedPtr<MTL::Function> get_function_(
       const std::string& name,
@@ -220,7 +247,7 @@ class MLX_API Device {
       const std::vector<MTL::Function*>& linked_functions = {});
 
   NS::SharedPtr<MTL::Device> device_;
-  ResidencySet residency_set_;
+  ResidencySets residency_sets_;
 
   std::shared_mutex kernel_mtx_;
   std::shared_mutex library_mtx_;
@@ -243,6 +270,7 @@ std::unordered_map<int, CommandEncoder>& get_command_encoders();
 std::unordered_map<int, CommandEncoder>& get_global_command_encoders();
 NS::SharedPtr<NS::AutoreleasePool> new_scoped_memory_pool();
 
-bool is_nax_available();
+// Number of GPU cores, or 0 when it is not known.
+int gpu_core_count();
 
 } // namespace mlx::core::metal

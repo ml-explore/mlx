@@ -60,13 +60,11 @@ std::vector<array> array::make_arrays(
 array array::unsafe_weak_copy(const array& other) {
   auto cpy = array(other.shape(), other.dtype(), nullptr, {});
   cpy.set_data(
-      other.buffer(),
+      Data(other.buffer(), nullptr),
       other.data_size(),
       other.strides(),
       other.flags(),
-      0,
-      [](auto) {});
-  cpy.array_desc_->offset = other.array_desc_->offset;
+      other.offset());
   return cpy;
 }
 
@@ -93,25 +91,27 @@ array::array(
     const std::function<void(void*)>& deleter)
     : array_desc_(std::make_shared<ArrayDesc>(std::move(shape), dtype)) {
   auto buffer = allocator::make_buffer(data, nbytes());
-  if (buffer.ptr() == nullptr) {
+  if (buffer.ptr() == nullptr) { // require copying to managed buffer
     set_data(allocator::malloc(nbytes()));
     auto ptr = static_cast<char*>(data);
     std::copy(ptr, ptr + nbytes(), this->data<char>());
-    deleter(data);
+    if (deleter) {
+      deleter(data);
+    }
+    allocator::move_to_device_memory(this->buffer());
   } else {
     auto wrapped_deleter = [deleter](allocator::Buffer buffer) {
       auto ptr = buffer.raw_ptr();
       allocator::release(buffer);
       return deleter(ptr);
     };
-    set_data(buffer, std::move(wrapped_deleter));
+    set_data(Data(buffer, std::move(wrapped_deleter)));
   }
 }
 
-/* Build an array from a shared buffer */
-array::array(allocator::Buffer data, Shape shape, Dtype dtype, Deleter deleter)
+array::array(allocator::Data data, Shape shape, Dtype dtype)
     : array_desc_(std::make_shared<ArrayDesc>(std::move(shape), dtype)) {
-  set_data(data, deleter);
+  set_data(std::move(data));
 }
 
 void array::detach() {
@@ -166,8 +166,8 @@ bool array::is_tracer() const {
       detail::retain_graph();
 }
 
-void array::set_data(allocator::Buffer buffer, Deleter d) {
-  array_desc_->data = std::make_shared<Data>(buffer, d);
+void array::set_data(allocator::Data data) {
+  array_desc_->data = std::make_shared<Data>(std::move(data));
   array_desc_->offset = 0;
   array_desc_->data_size = size();
   array_desc_->flags.contiguous = true;
@@ -177,13 +177,12 @@ void array::set_data(allocator::Buffer buffer, Deleter d) {
 }
 
 void array::set_data(
-    allocator::Buffer buffer,
+    allocator::Data data,
     size_t data_size,
     Strides strides,
     Flags flags,
-    int64_t offset,
-    Deleter d) {
-  array_desc_->data = std::make_shared<Data>(buffer, d);
+    int64_t offset) {
+  array_desc_->data = std::make_shared<Data>(std::move(data));
   array_desc_->offset = offset;
   array_desc_->data_size = data_size;
   array_desc_->strides = std::move(strides);
@@ -208,34 +207,33 @@ void array::copy_shared_buffer(const array& other) {
   copy_shared_buffer(other, other.strides(), other.flags(), other.data_size());
 }
 
-array::~array() {
-  if (array_desc_ == nullptr) {
+void array::release(std::shared_ptr<ArrayDesc> desc) {
+  if (desc == nullptr) {
     return;
   }
 
   // Detached/detaching
-  if (array_desc_->primitive == nullptr) {
+  if (desc->primitive == nullptr) {
     return;
   }
 
   // Break circular reference for non-detached arrays with siblings
-  if (auto n = siblings().size(); n > 0) {
+  if (auto n = desc->siblings.size(); n > 0) {
     bool do_detach = true;
     // If all siblings have siblings.size() references except
-    // the one we are currently destroying (which has siblings.size() + 1)
+    // the one we are currently releasing (which has siblings.size() + 1)
     // then there are no more external references
-    do_detach &= (array_desc_.use_count() == (n + 1));
-    for (auto& s : siblings()) {
+    do_detach &= (desc.use_count() == (n + 1));
+    for (auto& s : desc->siblings) {
       do_detach &= (s.array_desc_.use_count() == n);
       if (!do_detach) {
         break;
       }
     }
     if (do_detach) {
-      for (auto& s : siblings()) {
+      for (auto& s : desc->siblings) {
         for (auto& ss : s.siblings()) {
-          // Set to null here to avoid descending into array destructor
-          // for siblings
+          // Set to null here to avoid descending into reset() for siblings
           ss.array_desc_ = nullptr;
         }
         s.array_desc_->siblings.clear();
@@ -254,6 +252,7 @@ void array::ArrayDesc::init() {
   for (const auto& in : inputs) {
     is_tracer |= in.is_tracer();
   }
+  is_backward = detail::InBackward::in_backward();
 }
 
 array::ArrayDesc::ArrayDesc(Shape shape, Dtype dtype)

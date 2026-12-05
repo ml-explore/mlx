@@ -63,6 +63,18 @@ def cross_entropy(
         >>> targets = mx.array([[0.9, 0.1], [0.1, 0.9]])
         >>> nn.losses.cross_entropy(logits, targets)
         array([0.348587, 0.348587], dtype=float32)
+        >>>
+        >>> # Half precision logits with class indices as targets. On the GPU a
+        >>> # fused kernel accumulates the reduction in float32:
+        >>> logits = mx.array([[2.0, -1.0], [-1.0, 2.0]], mx.bfloat16)
+        >>> targets = mx.array([0, 1])
+        >>> nn.losses.cross_entropy(logits, targets)
+        array([0.048584, 0.048584], dtype=bfloat16)
+        >>>
+        >>> # The CPU reduces in the dtype of the logits, so upcast them to get
+        >>> # the same accuracy:
+        >>> nn.losses.cross_entropy(logits.astype(mx.float32), targets)
+        array([0.0485873, 0.0485873], dtype=float32)
     """
     if label_smoothing < 0 or label_smoothing >= 1:
         raise ValueError(f"Label smoothing must be in [0, 1), got {label_smoothing}.")
@@ -83,26 +95,55 @@ def cross_entropy(
             f"Targets shape {targets.shape} does not match logits shape {logits.shape}."
         )
 
-    if targets_as_probs:
-        score = mx.sum(logits * targets, axis=axis)
+    # TODO: also fix softmax collapse in use_fast path (i.e. metal, cuda)
+    use_fast = (
+        mx.default_device() == mx.gpu
+        and not targets_as_probs
+        and label_smoothing == 0
+        and axis in (-1, logits.ndim - 1)
+        and mx.issubdtype(logits.dtype, mx.floating)
+        and mx.issubdtype(targets.dtype, mx.integer)
+    )
+
+    if use_fast:
+        loss = mx.fast.cross_entropy(logits, targets).astype(logits.dtype)
     else:
-        score = mx.take_along_axis(logits, mx.expand_dims(targets, axis), axis).squeeze(
-            axis
-        )
+        max_idx = mx.stop_gradient(mx.argmax(logits, axis=axis, keepdims=True))
+        max_logit = mx.take_along_axis(
+            logits, max_idx, axis=axis
+        )  # avoide redundant reduce
+        index_shape = [1] * logits.ndim
+        index_shape[axis] = logits.shape[axis]
+        indices = mx.arange(logits.shape[axis]).reshape(index_shape)
+        is_max = indices == max_idx
 
-    logsumexp_logits = mx.logsumexp(logits, axis=axis)
-    if label_smoothing > 0:
-        # Adjust the true class score with label smoothing
-        adjusted_score = (1 - label_smoothing) * score
+        # shifted logits and exact 0.0 at argmax
+        logits = mx.where(is_max, 0.0, logits - max_logit)
 
-        # Calculate the mean logit across the classes for smoothed loss
-        mean_logits = logits.mean(axis=axis)
-        smoothed_loss = -mean_logits * label_smoothing
+        # Softmax collapse fix ref https://arxiv.org/abs/2610.31642
+        if targets_as_probs:
+            # Apply log-softmax style fix for softmax collapse
+            # TODO: verify softmax cancellation bug
+            # (this requires target logits instead of target probabilities)
+            score = mx.sum(logits * targets, axis=axis)
 
-        # Combine the adjusted score and smoothed loss with the logsumexp logits
-        loss = logsumexp_logits - adjusted_score + smoothed_loss
-    else:
-        loss = logsumexp_logits - score
+            non_max_exps = mx.where(is_max, 0.0, mx.exp(logits))
+
+            loss = mx.log1p(mx.sum(non_max_exps, axis=axis)) - score
+        else:
+            # Apply fix for softmax collapse
+            score = mx.take_along_axis(
+                logits, mx.expand_dims(targets, axis), axis
+            ).squeeze(axis)
+
+            target_idx = mx.expand_dims(targets, axis)
+            non_target_logits = mx.where(indices == target_idx, -float("inf"), logits)
+            other_logsumexp = mx.logsumexp(non_target_logits, axis=axis)
+
+            loss = mx.logaddexp(other_logsumexp - score, 0.0)  # softplus
+
+        if label_smoothing > 0:
+            loss = loss + label_smoothing * (score - logits.mean(axis=axis))
 
     # Apply weights if provided
     if weights is not None:
@@ -136,8 +177,8 @@ def binary_cross_entropy(
         inputs (array): The predicted values. If ``with_logits`` is ``True``, then
             ``inputs`` are unnormalized logits. Otherwise, ``inputs`` are probabilities.
         targets (array): The binary target values in {0, 1}.
-        with_logits (bool, optional): Whether ``inputs`` are logits. Default: ``True``.
         weights (array, optional): Optional weights for each target. Default: ``None``.
+        with_logits (bool, optional): Whether ``inputs`` are logits. Default: ``True``.
         reduction (str, optional): Specifies the reduction to apply to the output:
           ``'none'`` | ``'mean'`` | ``'sum'``. Default: ``'mean'``.
 
@@ -155,7 +196,9 @@ def binary_cross_entropy(
 
         >>> probs = mx.array([0.1, 0.1, 0.4, 0.4])
         >>> targets = mx.array([0, 0, 1, 1])
-        >>> loss = nn.losses.binary_cross_entropy(probs, targets, with_logits=False, reduction="mean")
+        >>> loss = nn.losses.binary_cross_entropy(
+        ...     probs, targets, with_logits=False, reduction="mean",
+        ... )
         >>> loss
         array(0.510826, dtype=float32)
     """
@@ -281,8 +324,8 @@ def gaussian_nll_loss(
         inputs (array): The predicted expectation of the Gaussian distribution.
         targets (array): The target values (samples from the Gaussian distribution).
         vars (array): The predicted variance of the Gaussian distribution.
-        full (bool, optional): Whether to include the constant term in the loss calculation.
-            Default: ``False``.
+        full (bool, optional): Whether to include the constant term in the loss
+            calculation. Default: ``False``.
         eps (float, optional): Small positive constant for numerical stability.
             Default: ``1e-6``.
         reduction (str, optional): Specifies the reduction to apply to the output:
@@ -321,7 +364,7 @@ def kl_div_loss(
 
     .. code-block:: python
 
-        mx.exp(targets) * (targets - inputs).sum(axis)
+        (mx.exp(targets) * (targets - inputs)).sum(axis)
 
     Args:
         inputs (array): Log probabilities for the predicted distribution.
@@ -416,8 +459,9 @@ def triplet_loss(
           ``'none'`` | ``'mean'`` | ``'sum'``. Default: ``'none'``.
 
     Returns:
-        array: Computed triplet loss. If reduction is "none", returns a tensor of the same shape as input;
-                  if reduction is "mean" or "sum", returns a scalar tensor.
+        array: Computed triplet loss. If reduction is ``"none"``, returns a tensor with
+          the same shape as the inputs but with the ``axis`` dimension removed;
+          if reduction is ``"mean"`` or ``"sum"``, returns a scalar tensor.
     """
     pos_dist = mx.power(
         mx.power(mx.abs(anchors - positives), p).sum(axis) + eps, 1.0 / p
@@ -474,8 +518,8 @@ def huber_loss(
     Args:
         inputs (array): The predicted values.
         targets (array): The target values.
-        delta (float, optional): The threshold at which to change between L1 and L2 loss.
-          Default: ``1.0``.
+        delta (float, optional): The threshold at which to change between L1 and L2
+          loss. Default: ``1.0``.
         reduction (str, optional): Specifies the reduction to apply to the output:
           ``'none'`` | ``'mean'`` | ``'sum'``. Default: ``'none'``.
 
@@ -504,8 +548,7 @@ def log_cosh_loss(
     .. math::
 
        \text{logcosh}(y_{\text{true}}, y_{\text{pred}}) =
-            \frac{1}{n} \sum_{i=1}^{n}
-            \log(\cosh(y_{\text{pred}}^{(i)} - y_{\text{true}}^{(i)}))
+            \log(\cosh(y_{\text{pred}} - y_{\text{true}}))
 
 
     Args:
@@ -540,8 +583,8 @@ def cosine_similarity_loss(
         \frac{x_1 \cdot x_2}{\max(\|x_1\|  \cdot \|x_2\|, \epsilon)}
 
     Args:
-        x1 (mx.array): The first set of inputs.
-        x2 (mx.array): The second set of inputs.
+        x1 (array): The first set of inputs.
+        x2 (array): The second set of inputs.
         axis (int, optional): The embedding axis. Default: ``1``.
         eps (float, optional): The minimum value of the denominator used for
           numerical stability. Default: ``1e-8``.
@@ -549,7 +592,7 @@ def cosine_similarity_loss(
           ``'none'`` | ``'mean'`` | ``'sum'``. Default: ``'none'``.
 
     Returns:
-        mx.array: The computed cosine similarity loss.
+        array: The computed cosine similarity loss.
     """
     x1_norm = mx.linalg.norm(x1, axis=axis)
     x2_norm = mx.linalg.norm(x2, axis=axis)
@@ -567,22 +610,22 @@ def margin_ranking_loss(
     reduction: Reduction = "none",
 ) -> mx.array:
     r"""
-    Calculate the margin ranking loss that loss given inputs :math:`x_1`, :math:`x_2` and a label
-    :math:`y` (containing 1 or -1).
+    Calculate the margin ranking loss that loss given inputs :math:`x_1`, :math:`x_2`
+    and a label :math:`y` (containing 1 or -1).
 
     The loss is given by:
 
     .. math::
         \text{loss} = \max (0, -y * (x_1 - x_2) + \text{margin})
 
-    Where :math:`y` represents ``targets``, :math:`x_1` represents ``inputs1`` and :math:`x_2`
-    represents ``inputs2``.
+    Where :math:`y` represents ``targets``, :math:`x_1` represents ``inputs1`` and
+    :math:`x_2` represents ``inputs2``.
 
     Args:
         inputs1 (array): Scores for the first input.
         inputs2 (array): Scores for the second input.
-        targets (array): Labels indicating whether samples in ``inputs1`` should be ranked higher
-            than samples in ``inputs2``. Values should be 1 or -1.
+        targets (array): Labels indicating whether samples in ``inputs1`` should be
+            ranked higher than samples in ``inputs2``. Values should be 1 or -1.
         margin (float, optional): The margin by which the scores should be separated.
             Default: ``0.0``.
         reduction (str, optional): Specifies the reduction to apply to the output:

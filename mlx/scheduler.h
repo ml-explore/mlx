@@ -3,66 +3,20 @@
 #pragma once
 
 #include <atomic>
-#include <future>
 #include <queue>
+#include <set>
 #include <shared_mutex>
-#include <thread>
 #include <unordered_map>
 
 #include "mlx/api.h"
 #include "mlx/backend/gpu/eval.h"
 #include "mlx/device.h"
 #include "mlx/stream.h"
+#include "mlx/utils.h"
 
 namespace mlx::core::scheduler {
 
-struct StreamThread {
-  std::mutex mtx;
-  std::queue<std::function<void()>> q;
-  std::condition_variable cond;
-  bool stop;
-  std::thread thread;
-
-  StreamThread() : stop(false), thread(&StreamThread::thread_fn, this) {}
-
-  ~StreamThread() {
-    {
-      std::lock_guard<std::mutex> lk(mtx);
-      stop = true;
-    }
-    cond.notify_one();
-    thread.join();
-  }
-
-  void thread_fn() {
-    while (true) {
-      std::function<void()> task;
-      {
-        std::unique_lock<std::mutex> lk(mtx);
-        cond.wait(lk, [this] { return !this->q.empty() || this->stop; });
-        if (q.empty() && stop) {
-          return;
-        }
-        task = std::move(q.front());
-        q.pop();
-      }
-
-      task();
-    }
-  }
-
-  void enqueue(std::function<void()> f) {
-    {
-      std::lock_guard<std::mutex> lk(mtx);
-      if (stop) {
-        throw std::runtime_error(
-            "Cannot enqueue work after stream is stopped.");
-      }
-      q.emplace(std::move(f));
-    }
-    cond.notify_one();
-  }
-};
+class StreamThread;
 
 class MLX_API Scheduler {
  public:
@@ -76,56 +30,54 @@ class MLX_API Scheduler {
   Scheduler& operator=(Scheduler&&) = delete;
 
   void enqueue(Stream s, std::function<void()> task);
+  void wait_event(Stream s, Event event, std::function<void(Event&)> task);
+  void signal_event(Stream s, Event event, std::function<void(Event&)> task);
+  void check_error(Stream s);
 
   void notify_new_task(const Stream& stream) {
-    {
-      std::lock_guard<std::mutex> lk(mtx);
-      n_active_tasks_++;
-    }
-    completion_cv.notify_all();
+    n_active_tasks_.fetch_add(1);
   }
 
   void notify_task_completion(const Stream& stream) {
-    {
-      std::lock_guard<std::mutex> lk(mtx);
-      n_active_tasks_--;
-    }
-    completion_cv.notify_all();
+    n_active_tasks_.fetch_sub(1);
+    n_active_tasks_.notify_all();
   }
 
-  int n_active_tasks() const {
-    return n_active_tasks_;
-  }
-
-  void wait_for_one() {
-    std::unique_lock<std::mutex> lk(mtx);
-    int n_tasks_old = n_active_tasks();
-    if (n_tasks_old > 1) {
-      completion_cv.wait(lk, [this, n_tasks_old] {
-        return this->n_active_tasks() < n_tasks_old;
-      });
-    }
-  }
+  // Block the caller when too many tasks or too much memory is in flight.
+  // Commits the GPU streams in open_streams first so that tasks can finish.
+  void wait_for_capacity(const std::set<Stream>& open_streams);
 
  private:
   friend Stream mlx::core::new_stream(Device d);
 
-  int n_active_tasks_{0};
+  StreamThread& get_thread(Stream s);
+
+  std::atomic<int> n_active_tasks_{0};
   std::unordered_map<int, std::unique_ptr<StreamThread>> threads_;
   std::shared_mutex threads_mtx_;
-  std::condition_variable completion_cv;
-  std::mutex mtx;
 };
 
 MLX_API Scheduler& scheduler();
 
 template <typename F>
-void enqueue(const Stream& stream, F&& f) {
-  scheduler().enqueue(stream, std::forward<F>(f));
+inline void enqueue(Stream s, F&& f) {
+  scheduler().enqueue(s, std::forward<F>(f));
 }
 
-inline int n_active_tasks() {
-  return scheduler().n_active_tasks();
+// Like enqueue but the task is used for processing the passed event.
+template <typename F>
+inline void wait_event(Stream s, Event event, F&& f) {
+  scheduler().wait_event(s, std::move(event), std::forward<F>(f));
+}
+
+template <typename F>
+inline void signal_event(Stream s, Event event, F&& f) {
+  scheduler().signal_event(s, std::move(event), std::forward<F>(f));
+}
+
+// Throw and clear the error stored in the stream, if any.
+inline void check_error(Stream s) {
+  scheduler().check_error(s);
 }
 
 inline void notify_new_task(const Stream& stream) {
@@ -136,8 +88,8 @@ inline void notify_task_completion(const Stream& stream) {
   scheduler().notify_task_completion(stream);
 }
 
-inline void wait_for_one() {
-  scheduler().wait_for_one();
+inline void wait_for_capacity(const std::set<Stream>& open_streams) {
+  scheduler().wait_for_capacity(open_streams);
 }
 
 } // namespace mlx::core::scheduler

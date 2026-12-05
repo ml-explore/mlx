@@ -1,7 +1,10 @@
 // Copyright © 2023-2024 Apple Inc.
 
 #include <cassert>
+#include <cstring>
 #include <numeric>
+#include <type_traits>
+#include <utility>
 
 #include "mlx/backend/cpu/copy.h"
 #include "mlx/backend/cpu/encoder.h"
@@ -29,6 +32,8 @@ void slow_conv_1D(
     const std::vector<int>& in_dilation,
     bool flip,
     Stream stream) {
+  using AccT = std::conditional_t<std::is_same_v<T, double>, double, float>;
+
   auto& encoder = cpu::get_command_encoder(stream);
   encoder.set_input_array(in);
   encoder.set_input_array(wt);
@@ -73,7 +78,7 @@ void slow_conv_1D(
         for (int g = 0; g < groups; ++g) {
           for (int o = g * O_per_group; o < (g + 1) * O_per_group; ++o) {
             const T* filter_wt_ptr = start_wt_ptr + o * wt_stride_O;
-            float r = 0.;
+            AccT r = 0;
 
             for (int wh = 0; wh < wH; ++wh) {
               const T* wt_ptr = filter_wt_ptr + wh * wt_stride_H;
@@ -86,9 +91,9 @@ void slow_conv_1D(
               if (ih >= 0 && ih < iH && ih_div.rem == 0) {
                 for (int c = g * C_per_group; c < (g + 1) * C_per_group; ++c) {
                   r +=
-                      static_cast<float>(
+                      static_cast<AccT>(
                           in_ptr[ih_div.quot * in_stride_H + c * in_stride_C]) *
-                      static_cast<float>(
+                      static_cast<AccT>(
                           wt_ptr[(c % C_per_group) * wt_stride_C]);
                 } // c
 
@@ -118,6 +123,8 @@ void slow_conv_2D(
     const std::vector<int>& in_dilation,
     bool flip,
     Stream stream) {
+  using AccT = std::conditional_t<std::is_same_v<T, double>, double, float>;
+
   auto& encoder = cpu::get_command_encoder(stream);
   encoder.set_input_array(in);
   encoder.set_input_array(wt);
@@ -173,7 +180,7 @@ void slow_conv_2D(
 
               for (int g = 0; g < groups; ++g) {
                 for (int o = g * O_per_group; o < (g + 1) * O_per_group; ++o) {
-                  float r = 0.;
+                  AccT r = 0;
 
                   for (int wh = 0; wh < wH; ++wh) {
                     for (int ww = 0; ww < wW; ++ww) {
@@ -189,8 +196,8 @@ void slow_conv_2D(
 
                       for (int c = g * C_per_group; c < (g + 1) * C_per_group;
                            ++c) {
-                        r += static_cast<float>(in_ptr_pt[c * in_stride_C]) *
-                            static_cast<float>(
+                        r += static_cast<AccT>(in_ptr_pt[c * in_stride_C]) *
+                            static_cast<AccT>(
                                  wt_ptr_pt[(c % C_per_group) * wt_stride_C]);
                       } // c
                     } // ww
@@ -258,7 +265,7 @@ void slow_conv_2D(
 
               for (int g = 0; g < groups; ++g) {
                 for (int o = g * O_per_group; o < (g + 1) * O_per_group; ++o) {
-                  float r = 0.;
+                  AccT r = 0;
 
                   for (int wh = wh_base; wh < wH; wh += f_wgt_jump_h) {
                     for (int ww = ww_base; ww < wW; ww += f_wgt_jump_w) {
@@ -279,8 +286,8 @@ void slow_conv_2D(
 
                         for (int c = g * C_per_group; c < (g + 1) * C_per_group;
                              ++c) {
-                          r += static_cast<float>(in_ptr_pt[c * in_stride_C]) *
-                              static_cast<float>(
+                          r += static_cast<AccT>(in_ptr_pt[c * in_stride_C]) *
+                              static_cast<AccT>(
                                    wt_ptr_pt[(c % C_per_group) * wt_stride_C]);
                         } // c
 
@@ -299,18 +306,20 @@ void slow_conv_2D(
         int oH_border_1 = is_idil_one
             ? ((padding_lo[0] + wt_strides[0] - 1) / wt_strides[0])
             : oH;
-        int oH_border_2 = std::max(
-            oH_border_1,
-            (iH + padding_lo[0] - wH * wt_dilation[0]) / wt_strides[0]);
+        oH_border_1 = std::min(std::max(oH_border_0, oH_border_1), oH);
+        int oH_border_2 =
+            (iH + padding_lo[0] - wH * wt_dilation[0]) / wt_strides[0];
+        oH_border_2 = std::min(std::max(oH_border_1, oH_border_2), oH);
         int oH_border_3 = oH;
 
         int oW_border_0 = 0;
         int oW_border_1 = is_idil_one
             ? ((padding_lo[1] + wt_strides[1] - 1) / wt_strides[1])
             : oW;
-        int oW_border_2 = std::max(
-            oW_border_1,
-            (iW + padding_lo[1] - wW * wt_dilation[1]) / wt_strides[1]);
+        oW_border_1 = std::min(std::max(oW_border_0, oW_border_1), oW);
+        int oW_border_2 =
+            (iW + padding_lo[1] - wW * wt_dilation[1]) / wt_strides[1];
+        oW_border_2 = std::min(std::max(oW_border_1, oW_border_2), oW);
         int oW_border_3 = oW;
 
         for (int n = 0; n < N; ++n) {
@@ -366,6 +375,8 @@ void slow_conv_3D(
     const std::vector<int>& in_dilation,
     bool flip,
     Stream stream) {
+  using AccT = std::conditional_t<std::is_same_v<T, double>, double, float>;
+
   auto& encoder = cpu::get_command_encoder(stream);
   encoder.set_input_array(in);
   encoder.set_input_array(wt);
@@ -430,7 +441,7 @@ void slow_conv_3D(
       int iw_base = ow * wt_strides[2] - padding_lo[2];
 
       for (int o = 0; o < O; ++o) {
-        float r = 0.;
+        AccT r = 0;
 
         for (int wd = 0; wd < wD; ++wd) {
           for (int wh = 0; wh < wH; ++wh) {
@@ -448,8 +459,8 @@ void slow_conv_3D(
                   ih * in_stride_H + iw * in_stride_W;
 
               for (int c = 0; c < C; ++c) {
-                r += static_cast<float>(in_ptr_pt[0]) *
-                    static_cast<float>(wt_ptr_pt[0]);
+                r += static_cast<AccT>(in_ptr_pt[0]) *
+                    static_cast<AccT>(wt_ptr_pt[0]);
                 in_ptr_pt += in_stride_C;
                 wt_ptr_pt += wt_stride_C;
               } // c
@@ -540,7 +551,7 @@ void slow_conv_3D(
       int ww_base = base_w[ow % f_out_jump_w];
 
       for (int o = 0; o < O; ++o) {
-        float r = 0.;
+        AccT r = 0;
 
         for (int wd = wd_base; wd < wD; wd += f_wgt_jump_d) {
           for (int wh = wh_base; wh < wH; wh += f_wgt_jump_h) {
@@ -565,8 +576,8 @@ void slow_conv_3D(
                     ih_dil * in_stride_H + iw_dil * in_stride_W;
 
                 for (int c = 0; c < C; ++c) {
-                  r += static_cast<float>(in_ptr_pt[0]) *
-                      static_cast<float>(wt_ptr_pt[0]);
+                  r += static_cast<AccT>(in_ptr_pt[0]) *
+                      static_cast<AccT>(wt_ptr_pt[0]);
                   in_ptr_pt += in_stride_C;
                   wt_ptr_pt += wt_stride_C;
                 } // c
@@ -586,27 +597,30 @@ void slow_conv_3D(
     int oD_border_1 = is_idil_one
         ? ((padding_lo[0] + wt_strides[0] - 1) / wt_strides[0])
         : oD;
-    int oD_border_2 = std::max(
-        oD_border_1,
-        (iD + padding_lo[0] - wD * wt_dilation[0]) / wt_strides[0]);
+    oD_border_1 = std::min(std::max(oD_border_0, oD_border_1), oD);
+    int oD_border_2 =
+        (iD + padding_lo[0] - wD * wt_dilation[0]) / wt_strides[0];
+    oD_border_2 = std::min(std::max(oD_border_1, oD_border_2), oD);
     int oD_border_3 = oD;
 
     int oH_border_0 = 0;
     int oH_border_1 = is_idil_one
         ? ((padding_lo[1] + wt_strides[1] - 1) / wt_strides[1])
         : oH;
-    int oH_border_2 = std::max(
-        oH_border_1,
-        (iH + padding_lo[1] - wH * wt_dilation[1]) / wt_strides[1]);
+    oH_border_1 = std::min(std::max(oH_border_0, oH_border_1), oH);
+    int oH_border_2 =
+        (iH + padding_lo[1] - wH * wt_dilation[1]) / wt_strides[1];
+    oH_border_2 = std::min(std::max(oH_border_1, oH_border_2), oH);
     int oH_border_3 = oH;
 
     int oW_border_0 = 0;
     int oW_border_1 = is_idil_one
         ? ((padding_lo[2] + wt_strides[2] - 1) / wt_strides[2])
         : oW;
-    int oW_border_2 = std::max(
-        oW_border_1,
-        (iW + padding_lo[2] - wW * wt_dilation[2]) / wt_strides[2]);
+    oW_border_1 = std::min(std::max(oW_border_0, oW_border_1), oW);
+    int oW_border_2 =
+        (iW + padding_lo[2] - wW * wt_dilation[2]) / wt_strides[2];
+    oW_border_2 = std::min(std::max(oW_border_1, oW_border_2), oW);
     int oW_border_3 = oW;
 
     for (int n = 0; n < N; ++n) {
@@ -670,6 +684,27 @@ void slow_conv_3D(
   });
 }
 
+template <typename F>
+void dispatch_slow_conv_type(Dtype dtype, F&& f) {
+  switch (dtype) {
+    case float32:
+      f.template operator()<float>();
+      break;
+    case float64:
+      f.template operator()<double>();
+      break;
+    case float16:
+      f.template operator()<float16_t>();
+      break;
+    case bfloat16:
+      f.template operator()<bfloat16_t>();
+      break;
+    default:
+      throw std::invalid_argument(
+          "[Convolution::eval] got unsupported data type.");
+  }
+}
+
 void dispatch_slow_conv_1D(
     const array& in,
     const array& wt,
@@ -681,8 +716,8 @@ void dispatch_slow_conv_1D(
     const std::vector<int>& in_dilation,
     bool flip,
     Stream stream) {
-  if (in.dtype() == float32) {
-    return slow_conv_1D<float>(
+  dispatch_slow_conv_type(in.dtype(), [&]<typename T>() {
+    slow_conv_1D<T>(
         in,
         wt,
         out,
@@ -693,34 +728,7 @@ void dispatch_slow_conv_1D(
         in_dilation,
         flip,
         stream);
-  } else if (in.dtype() == float16) {
-    return slow_conv_1D<float16_t>(
-        in,
-        wt,
-        out,
-        padding_lo,
-        padding_hi,
-        wt_strides,
-        wt_dilation,
-        in_dilation,
-        flip,
-        stream);
-  } else if (in.dtype() == bfloat16) {
-    return slow_conv_1D<bfloat16_t>(
-        in,
-        wt,
-        out,
-        padding_lo,
-        padding_hi,
-        wt_strides,
-        wt_dilation,
-        in_dilation,
-        flip,
-        stream);
-  } else {
-    throw std::invalid_argument(
-        "[Convolution::eval] got unsupported data type.");
-  }
+  });
 }
 
 void dispatch_slow_conv_2D(
@@ -734,8 +742,8 @@ void dispatch_slow_conv_2D(
     const std::vector<int>& in_dilation,
     bool flip,
     Stream stream) {
-  if (in.dtype() == float32) {
-    return slow_conv_2D<float>(
+  dispatch_slow_conv_type(in.dtype(), [&]<typename T>() {
+    slow_conv_2D<T>(
         in,
         wt,
         out,
@@ -746,34 +754,7 @@ void dispatch_slow_conv_2D(
         in_dilation,
         flip,
         stream);
-  } else if (in.dtype() == float16) {
-    return slow_conv_2D<float16_t>(
-        in,
-        wt,
-        out,
-        padding_lo,
-        padding_hi,
-        wt_strides,
-        wt_dilation,
-        in_dilation,
-        flip,
-        stream);
-  } else if (in.dtype() == bfloat16) {
-    return slow_conv_2D<bfloat16_t>(
-        in,
-        wt,
-        out,
-        padding_lo,
-        padding_hi,
-        wt_strides,
-        wt_dilation,
-        in_dilation,
-        flip,
-        stream);
-  } else {
-    throw std::invalid_argument(
-        "[Convolution::eval] got unsupported data type.");
-  }
+  });
 }
 
 void dispatch_slow_conv_3D(
@@ -787,8 +768,8 @@ void dispatch_slow_conv_3D(
     const std::vector<int>& in_dilation,
     bool flip,
     Stream stream) {
-  if (in.dtype() == float32) {
-    return slow_conv_3D<float>(
+  dispatch_slow_conv_type(in.dtype(), [&]<typename T>() {
+    slow_conv_3D<T>(
         in,
         wt,
         out,
@@ -799,34 +780,7 @@ void dispatch_slow_conv_3D(
         in_dilation,
         flip,
         stream);
-  } else if (in.dtype() == float16) {
-    return slow_conv_3D<float16_t>(
-        in,
-        wt,
-        out,
-        padding_lo,
-        padding_hi,
-        wt_strides,
-        wt_dilation,
-        in_dilation,
-        flip,
-        stream);
-  } else if (in.dtype() == bfloat16) {
-    return slow_conv_3D<bfloat16_t>(
-        in,
-        wt,
-        out,
-        padding_lo,
-        padding_hi,
-        wt_strides,
-        wt_dilation,
-        in_dilation,
-        flip,
-        stream);
-  } else {
-    throw std::invalid_argument(
-        "[Convolution::eval] got unsupported data type.");
-  }
+  });
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -853,6 +807,16 @@ void flip_spatial_dims_inplace(
   }
 }
 
+template <typename T, typename... Args>
+void conv_gemm(Args&&... args) {
+  if constexpr (std::is_same_v<T, double>) {
+    cblas_dgemm(std::forward<Args>(args)...);
+  } else {
+    cblas_sgemm(std::forward<Args>(args)...);
+  }
+}
+
+template <typename T>
 void explicit_gemm_conv_1D_cpu(
     const array& in,
     const array& wt,
@@ -873,11 +837,15 @@ void explicit_gemm_conv_1D_cpu(
   const int C_per_group = wt.shape(2);
   const int O_per_group = O / groups;
 
-  auto conv_dtype = float32;
+  constexpr auto conv_dtype = std::is_same_v<T, double> ? float64 : float32;
   auto& encoder = cpu::get_command_encoder(stream);
 
   // Pad input
-  Shape padded_shape = {N, iH + padding_lo[0] + padding_hi[0], C};
+  Shape padded_shape = {
+      N,
+      safe_cast(
+          static_cast<int64_t>(iH) + padding_lo[0] + padding_hi[0], "conv"),
+      C};
   array in_padded(padded_shape, conv_dtype, nullptr, {});
 
   // Fill with zeros
@@ -937,19 +905,19 @@ void explicit_gemm_conv_1D_cpu(
         wt.flags(),
         wt.size(),
         0);
-    gemm_wt = array(wt_transpose.shape(), float32, nullptr, {});
+    gemm_wt = array(wt_transpose.shape(), conv_dtype, nullptr, {});
     copy_cpu(wt_transpose, gemm_wt, CopyType::General, stream);
     temps.push_back(gemm_wt);
-  } else if (wt.dtype() != float32 || !wt.flags().row_contiguous) {
+  } else if (wt.dtype() != conv_dtype || !wt.flags().row_contiguous) {
     auto ctype =
         wt.flags().row_contiguous ? CopyType::Vector : CopyType::General;
-    gemm_wt = array(wt.shape(), float32, nullptr, {});
+    gemm_wt = array(wt.shape(), conv_dtype, nullptr, {});
     copy_cpu(wt, gemm_wt, ctype, stream);
     temps.push_back(gemm_wt);
   }
 
-  if (out.dtype() != float32) {
-    gemm_out = array(out.shape(), float32, nullptr, {});
+  if (out.dtype() != conv_dtype) {
+    gemm_out = array(out.shape(), conv_dtype, nullptr, {});
     gemm_out.set_data(allocator::malloc(gemm_out.nbytes()));
     temps.push_back(gemm_out);
   }
@@ -958,9 +926,9 @@ void explicit_gemm_conv_1D_cpu(
   encoder.set_input_array(gemm_wt);
   encoder.set_output_array(gemm_out);
 
-  encoder.dispatch([in_strided_ptr = in_strided.data<float>(),
-                    gemm_wt_ptr = gemm_wt.data<float>(),
-                    gemm_out_ptr = gemm_out.data<float>(),
+  encoder.dispatch([in_strided_ptr = in_strided.data<T>(),
+                    gemm_wt_ptr = gemm_wt.data<T>(),
+                    gemm_out_ptr = gemm_out.data<T>(),
                     groups,
                     strided_reshape = strided_reshape[0],
                     O,
@@ -970,19 +938,19 @@ void explicit_gemm_conv_1D_cpu(
                     C_per_group]() {
     for (int g = 0; g < groups; ++g) {
       // Perform gemm
-      cblas_sgemm(
+      conv_gemm<T>(
           CblasRowMajor,
           CblasNoTrans, // no trans A
           CblasTrans, // transB
           strided_reshape, // M
           O_per_group, // N
           C_per_group * wH, // K
-          1.0f, // alpha
+          T{1}, // alpha
           in_strided_ptr + g * C_per_group * wH, // A
           wH * C, // lda
           gemm_wt_ptr + g * O_per_group * C_per_group * wH, // B
           wH * C_per_group, // ldb
-          0.0f, // beta
+          T{0}, // beta
           gemm_out_ptr + g * O_per_group, // C
           O // ldc
       );
@@ -990,12 +958,13 @@ void explicit_gemm_conv_1D_cpu(
   });
 
   // Copy results if needed
-  if (out.dtype() != float32) {
+  if (out.dtype() != conv_dtype) {
     copy_cpu_inplace(gemm_out, out, CopyType::Vector, stream);
   }
   encoder.add_temporaries(std::move(temps));
 }
 
+template <typename T>
 void explicit_gemm_conv_ND_cpu(
     const array& in,
     const array& wt,
@@ -1016,7 +985,7 @@ void explicit_gemm_conv_ND_cpu(
   const auto wDim =
       Shape(wt.shape().begin() + 1, wt.shape().end() - 1); // Weight spatial dim
 
-  auto conv_dtype = float32;
+  constexpr auto conv_dtype = std::is_same_v<T, double> ? float64 : float32;
 
   auto& encoder = cpu::get_command_encoder(stream);
 
@@ -1024,7 +993,8 @@ void explicit_gemm_conv_ND_cpu(
   Shape padded_shape(in.shape().size());
   padded_shape.front() = N;
   for (size_t i = 0; i < iDim.size(); i++) {
-    padded_shape[i + 1] = iDim[i] + padding_lo[i] + padding_hi[i];
+    padded_shape[i + 1] = safe_cast(
+        static_cast<int64_t>(iDim[i]) + padding_lo[i] + padding_hi[i], "conv");
   }
   padded_shape.back() = C;
   array in_padded(padded_shape, conv_dtype, nullptr, {});
@@ -1094,16 +1064,16 @@ void explicit_gemm_conv_ND_cpu(
   auto gemm_wt = wt;
   auto gemm_out = out;
 
-  if (wt.dtype() != float32 || !wt.flags().row_contiguous) {
+  if (wt.dtype() != conv_dtype || !wt.flags().row_contiguous) {
     auto ctype =
         wt.flags().row_contiguous ? CopyType::Vector : CopyType::General;
-    gemm_wt = array(wt.shape(), float32, nullptr, {});
+    gemm_wt = array(wt.shape(), conv_dtype, nullptr, {});
     copy_cpu(wt, gemm_wt, ctype, stream);
     temps.push_back(gemm_wt);
   }
 
   if (flip) {
-    auto gemm_wt_ = array(gemm_wt.shape(), float32, nullptr, {});
+    auto gemm_wt_ = array(gemm_wt.shape(), conv_dtype, nullptr, {});
     copy_cpu(gemm_wt, gemm_wt_, CopyType::Vector, stream);
     temps.push_back(gemm_wt_);
 
@@ -1113,18 +1083,18 @@ void explicit_gemm_conv_ND_cpu(
       spatial_size *= gemm_wt.shape(d);
     }
     encoder.set_output_array(gemm_wt_);
-    encoder.dispatch([gemm_wt_ptr = gemm_wt_.data<float>(),
+    encoder.dispatch([gemm_wt_ptr = gemm_wt_.data<T>(),
                       out_channels = gemm_wt.shape(0),
                       in_channels = gemm_wt.shape(-1),
                       spatial_size]() {
-      flip_spatial_dims_inplace<float>(
+      flip_spatial_dims_inplace<T>(
           gemm_wt_ptr, in_channels, out_channels, spatial_size);
     });
     gemm_wt = gemm_wt_;
   }
 
-  if (out.dtype() != float32) {
-    gemm_out = array(out.shape(), float32, nullptr, {});
+  if (out.dtype() != conv_dtype) {
+    gemm_out = array(out.shape(), conv_dtype, nullptr, {});
     gemm_out.set_data(allocator::malloc(gemm_out.nbytes()));
     temps.push_back(gemm_out);
   }
@@ -1133,32 +1103,32 @@ void explicit_gemm_conv_ND_cpu(
   encoder.set_input_array(gemm_wt);
   encoder.set_output_array(gemm_out);
 
-  encoder.dispatch([in_strided_ptr = in_strided.data<float>(),
-                    gemm_wt_ptr = gemm_wt.data<float>(),
-                    gemm_out_ptr = gemm_out.data<float>(),
+  encoder.dispatch([in_strided_ptr = in_strided.data<T>(),
+                    gemm_wt_ptr = gemm_wt.data<T>(),
+                    gemm_out_ptr = gemm_out.data<T>(),
                     strided_reshape = std::move(strided_reshape),
                     O]() {
     // Perform gemm
-    cblas_sgemm(
+    conv_gemm<T>(
         CblasRowMajor,
         CblasNoTrans, // no trans A
         CblasTrans, // transB
         strided_reshape[0], // M
         O, // N
         strided_reshape[1], // K
-        1.0f, // alpha
+        T{1}, // alpha
         in_strided_ptr,
         strided_reshape[1], // lda
         gemm_wt_ptr,
         strided_reshape[1], // ldb
-        0.0f, // beta
+        T{0}, // beta
         gemm_out_ptr,
         O // ldc
     );
   });
 
   // Copy results if needed
-  if (out.dtype() != float32) {
+  if (out.dtype() != conv_dtype) {
     copy_cpu_inplace(gemm_out, out, CopyType::Vector, stream);
   }
   encoder.add_temporaries(std::move(temps));
@@ -1181,11 +1151,15 @@ void conv_1D_cpu(
     Stream stream) {
   const int groups = in.shape().back() / wt.shape().back();
   if (wt_dilation[0] == 1 && in_dilation[0] == 1 && !flip) {
-    return explicit_gemm_conv_1D_cpu(
+    auto gemm_conv = in.dtype() == float64 ? explicit_gemm_conv_1D_cpu<double>
+                                           : explicit_gemm_conv_1D_cpu<float>;
+    return gemm_conv(
         in, wt, out, padding_lo, padding_hi, wt_strides, wt_dilation, stream);
   }
   if (wt_dilation[0] == 1 && in_dilation[0] == 1 && groups == 1) {
-    return explicit_gemm_conv_ND_cpu(
+    auto gemm_conv = in.dtype() == float64 ? explicit_gemm_conv_ND_cpu<double>
+                                           : explicit_gemm_conv_ND_cpu<float>;
+    return gemm_conv(
         in,
         wt,
         out,
@@ -1224,7 +1198,9 @@ void conv_2D_cpu(
   const int groups = in.shape().back() / wt.shape().back();
   if (wt_dilation[0] == 1 && wt_dilation[1] == 1 && in_dilation[0] == 1 &&
       in_dilation[1] == 1 && groups == 1) {
-    return explicit_gemm_conv_ND_cpu(
+    auto gemm_conv = in.dtype() == float64 ? explicit_gemm_conv_ND_cpu<double>
+                                           : explicit_gemm_conv_ND_cpu<float>;
+    return gemm_conv(
         in,
         wt,
         out,
@@ -1263,7 +1239,9 @@ void conv_3D_cpu(
   if (wt_dilation[0] == 1 && wt_dilation[1] == 1 && wt_dilation[2] == 1 &&
       in_dilation[0] == 1 && in_dilation[1] == 1 && in_dilation[2] == 1 &&
       groups == 1) {
-    return explicit_gemm_conv_ND_cpu(
+    auto gemm_conv = in.dtype() == float64 ? explicit_gemm_conv_ND_cpu<double>
+                                           : explicit_gemm_conv_ND_cpu<float>;
+    return gemm_conv(
         in,
         wt,
         out,
@@ -1292,9 +1270,22 @@ void conv_3D_cpu(
 
 void Convolution::eval_cpu(const std::vector<array>& inputs, array& out) {
   out.set_data(allocator::malloc(out.nbytes()));
+  if (out.size() == 0) {
+    return;
+  }
 
   auto& in = inputs[0];
   auto& wt = inputs[1];
+
+  // Return 0s if either input is empty
+  if (in.size() == 0 || wt.size() == 0) {
+    auto& encoder = cpu::get_command_encoder(stream());
+    encoder.set_output_array(out);
+    encoder.dispatch([out_ptr = out.data<void>(), nbytes = out.nbytes()]() {
+      std::memset(out_ptr, 0, nbytes);
+    });
+    return;
+  }
 
   // 3D convolution
   if (in.ndim() == (3 + 2)) {

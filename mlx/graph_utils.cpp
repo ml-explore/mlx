@@ -4,7 +4,6 @@
 #include <optional>
 #include <sstream>
 #include <unordered_map>
-#include <unordered_set>
 
 #include "mlx/graph_utils.h"
 #include "mlx/primitives.h"
@@ -38,7 +37,7 @@ void depth_first_traversal(
     std::function<void(array)> callback,
     const std::vector<array>& outputs) {
   std::function<void(const array&)> recurse;
-  std::unordered_set<std::uintptr_t> cache;
+  SmallUnorderedSet<std::uintptr_t> cache;
   recurse = [&](const array& x) {
     auto id = x.id();
     if (cache.find(id) != cache.end()) {
@@ -108,7 +107,7 @@ void export_to_dot(
     const std::vector<array>& nodes) {
   // Perform one DFS to mark arrays as intermediate if they are used as inputs
   // to other arrays.
-  std::unordered_set<std::uintptr_t> intermediate_set;
+  SmallUnorderedSet<std::uintptr_t> intermediate_set;
   depth_first_traversal(
       [&](const array& x) {
         // No primitive so it is an input

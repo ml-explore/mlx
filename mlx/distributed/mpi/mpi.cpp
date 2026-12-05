@@ -1,8 +1,11 @@
 // Copyright © 2024 Apple Inc.
 
 #include <dlfcn.h>
+#include <cmath>
 #include <cstdlib>
 #include <iostream>
+#include <limits>
+#include <type_traits>
 
 #include "mlx/backend/cpu/encoder.h"
 #include "mlx/distributed/distributed.h"
@@ -68,7 +71,16 @@ void simple_max(
   int N = *len;
 
   while (N-- > 0) {
-    *acc = std::max(*acc, *in);
+    if constexpr (is_floating_point_v<T>) {
+      if (std::isnan(static_cast<float>(*acc)) ||
+          std::isnan(static_cast<float>(*in))) {
+        *acc = static_cast<T>(std::numeric_limits<float>::quiet_NaN());
+      } else {
+        *acc = std::max(*acc, *in);
+      }
+    } else {
+      *acc = std::max(*acc, *in);
+    }
     acc++;
     in++;
   }
@@ -88,7 +100,16 @@ void simple_min(
   int N = *len;
 
   while (N-- > 0) {
-    *acc = std::min(*acc, *in);
+    if constexpr (is_floating_point_v<T>) {
+      if (std::isnan(static_cast<float>(*acc)) ||
+          std::isnan(static_cast<float>(*in))) {
+        *acc = static_cast<T>(std::numeric_limits<float>::quiet_NaN());
+      } else {
+        *acc = std::min(*acc, *in);
+      }
+    } else {
+      *acc = std::min(*acc, *in);
+    }
     acc++;
     in++;
   }
@@ -165,6 +186,11 @@ struct MPIWrapper {
   bool init_safe() {
     if (!is_available()) {
       return false;
+    }
+    // MPI_Init is an error to call twice, and init() can run more than once
+    // when it returns without a group.
+    if (initialized_) {
+      return true;
     }
     bool success = init(nullptr, nullptr) == MPI_SUCCESS;
 
@@ -491,6 +517,19 @@ std::shared_ptr<GroupImpl> init(bool strict /* = false */) {
   if (!mpi().init_safe()) {
     if (strict) {
       throw std::runtime_error("Cannot initialize MPI");
+    }
+    return nullptr;
+  }
+
+  // Open MPI initializes a world of size 1 for a program that was not started
+  // with mpirun, which is not a distributed group.
+  int size = 1;
+  mpi().size(mpi().world(), &size);
+  if (size <= 1) {
+    if (strict) {
+      throw std::runtime_error(
+          "[mpi] The world has a single process. Launch with mpirun to "
+          "initialize the mpi backend.");
     }
     return nullptr;
   }

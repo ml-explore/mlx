@@ -30,7 +30,7 @@ void luf_impl(
   auto strides = lu.strides();
   strides[ndim - 1] = M;
   strides[ndim - 2] = 1;
-  lu.set_data(allocator::malloc(lu.nbytes()), lu.nbytes(), strides, flags);
+  lu.set_data(allocator::malloc(lu.nbytes()), lu.size(), strides, flags);
   copy_cpu_inplace(
       a,
       lu,
@@ -47,7 +47,10 @@ void luf_impl(
   row_indices.set_data(allocator::malloc(row_indices.nbytes()));
   auto pivots_ptr = pivots.data<uint32_t>();
   auto row_indices_ptr = row_indices.data<uint32_t>();
-  size_t num_matrices = a.size() / (M * N);
+  size_t num_matrices = 1;
+  for (int i = 0; i < a.ndim() - 2; ++i) {
+    num_matrices *= a.shape(i);
+  }
   auto& encoder = cpu::get_command_encoder(stream);
   encoder.set_input_array(a);
   encoder.set_output_array(lu);
@@ -56,21 +59,23 @@ void luf_impl(
 
   encoder.dispatch(
       [a_ptr, pivots_ptr, row_indices_ptr, num_matrices, M, N, K]() mutable {
-        int info;
+        int info = 0;
         for (size_t i = 0; i < num_matrices; ++i) {
           // Compute LU factorization of A
-          getrf<T>(
-              /* m */ &M,
-              /* n */ &N,
-              /* a */ a_ptr,
-              /* lda */ &M,
-              /* ipiv */ reinterpret_cast<int*>(pivots_ptr),
-              /* info */ &info);
+          if (K > 0) {
+            getrf<T>(
+                /* m */ &M,
+                /* n */ &N,
+                /* a */ a_ptr,
+                /* lda */ &M,
+                /* ipiv */ reinterpret_cast<int*>(pivots_ptr),
+                /* info */ &info);
+          }
 
           if (info < 0) {
             std::stringstream ss;
-            ss << "[LUF::eval_cpu] sgetrf_ failed with code " << info
-               << " because argument had an illegal value";
+            ss << "[LUF::eval_cpu] LU factorization failed with error code "
+               << info << " because argument had an illegal value";
             throw std::runtime_error(ss.str());
           }
 

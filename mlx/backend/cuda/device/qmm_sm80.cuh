@@ -25,6 +25,15 @@ union SharedStorage {
   } epilogue;
 };
 
+template <typename TileM>
+inline constexpr auto make_pipeline_depth(TileM bM) {
+  if constexpr (is_static_v<TileM>) {
+    return Int<(TileM::value == 128 ? 2 : 3)>{};
+  } else {
+    return bM == 128 ? 2 : 3;
+  }
+}
+
 template <typename CtaTiler>
 inline constexpr auto make_smem_layouts(CtaTiler cta_tiler) {
   // Note: Kernel launcher assumes cosize being same for all KMajor.
@@ -34,7 +43,7 @@ inline constexpr auto make_smem_layouts(CtaTiler cta_tiler) {
   auto swizzle_ab = composition(Swizzle<3,3,3>{},
                                 Layout<Shape <_8,Shape <_8, _8>>,
                                        Stride<_8,Stride<_1,_64>>>{});
-  auto bP = Int<3>{}; // pipeline
+  auto bP = make_pipeline_depth(bM);
   auto sA_layout = tile_to_shape(swizzle_ab, make_shape(bM, bK, bP));
   auto sB_layout = tile_to_shape(swizzle_ab, make_shape(bN, bK, bP));
 
@@ -52,7 +61,7 @@ inline constexpr auto make_tiled_mma() {
       cuda::std::is_same_v<Element, half_t>,
       SM80_16x8x16_F32F16F16F32_TN,
       SM80_16x8x16_F32BF16BF16F32_TN>;
-  if constexpr (TileM >= 32) {
+  if constexpr (TileM >= 32 && TileM != 128) {
     return make_tiled_mma(Atom{}, Layout<Shape<_2,_2,_1>>{}, Tile<_32,_32,_16>{});
   } else {
     return make_tiled_mma(Atom{}, Layout<Shape<_1,_4,_1>>{}, Tile<_16,_32,_16>{});
@@ -267,6 +276,9 @@ CUTE_DEVICE void qmm_sm80_mainloop(
   for (int i = 0; i < size(tCrC_accu); i++) {
     tCrC(i) = Element(tCrC_accu(i));
   }
+  // The last prefetches may still be landing in the buffers C reuses.
+  cp_async_wait<0>();
+  __syncthreads();
   copy(r2s_copy_c, r2s_tCrC, r2s_tCsC);
   __syncthreads();
   copy_if(s2g_copy_c, tCpC, s2g_tCsC, s2g_tCgC);
@@ -300,9 +312,9 @@ void qmm_sm80_kernel(
   int l_coord = int(blockIdx.z);
 
   // Define layouts (mixed).
-  auto dA = make_stride(k, Int<1>{}, m * k); // (dM,dK,dL)
-  auto dB = make_stride(k, Int<1>{}, n * k); // (dN,dK,dL)
-  auto dC = make_stride(n, Int<1>{}, m * n); // (dM,dN,dL)
+  auto dA = make_stride(k, Int<1>{}, int64_t(m) * k); // (dM,dK,dL)
+  auto dB = make_stride(k, Int<1>{}, int64_t(n) * k); // (dN,dK,dL)
+  auto dC = make_stride(n, Int<1>{}, int64_t(m) * n); // (dM,dN,dL)
   auto S_layout = make_scales_layout<GroupSize>(n, k, l);
 
   // Handle broadcasting.
@@ -353,6 +365,202 @@ void qmm_sm80_kernel(
       gC,
       m_max_coord,
       thread_idx);
+}
+
+template <int GroupSize,
+          typename Element,
+          typename Quant,
+          typename Scale,
+          typename CtaTiler>
+__global__
+__launch_bounds__(decltype(size(make_tiled_mma()))::value)
+void qmm_sm80_rhs_kernel(
+    const Element* A,
+    const Quant* B,
+    const Scale* S,
+    const Element* Z,
+    const uint32_t* rhs_indices,
+    Element* C,
+    int m,
+    int n,
+    int k,
+    int group_count) {
+  int thread_idx = int(threadIdx.x);
+  int m_coord = int(blockIdx.x);
+  int n_coord = int(blockIdx.y);
+
+  auto cta_tiler = CtaTiler{};
+  int tile_m = int(size<0>(cta_tiler));
+  int y_row = m_coord * tile_m;
+  int m_max_coord = m - y_row;
+  int tgp_bm = m_max_coord < tile_m ? m_max_coord : tile_m;
+
+  // Define layouts (mixed). All gathered rows form one matrix; each run of
+  // equal rhs_indices inside the row tile reuses one expert tile.
+  auto dA = make_stride(k, Int<1>{}, int64_t(m) * k); // (dM,dK,dL)
+  auto dB = make_stride(k, Int<1>{}, int64_t(n) * k); // (dN,dK,dL)
+  auto dC = make_stride(n, Int<1>{}, int64_t(m) * n); // (dM,dN,dL)
+  auto S_layout = make_scales_layout<GroupSize>(n, k, group_count);
+
+  Tensor mA_mkl = make_tensor(make_gmem_ptr(A),        make_shape(m, k, 1), dA); // (M,K,L)
+  Tensor mB_nkl = make_tensor(make_gmem_ptr<Quant>(B), make_shape(n, k, group_count), dB); // (N,K,L)
+  Tensor mC_mnl = make_tensor(make_gmem_ptr(C),        make_shape(m, n, 1), dC); // (M,N,L)
+
+  Tensor mS_nkl = make_tensor(make_gmem_ptr(S), S_layout); // (N,(group_size,K/group_size),L)
+  Tensor mZ_nkl = make_tensor(make_gmem_ptr(Z), S_layout); // (N,(group_size,K/group_size),L)
+
+  Tensor mA = mA_mkl(_,_,0); // (M,K)
+  Tensor mC = mC_mnl(_,_,0); // (M,N)
+  uint32_t index_next = rhs_indices[y_row];
+  int offset_next = 0;
+  while (offset_next < tgp_bm) {
+    int offset = offset_next;
+    uint32_t b_batch = index_next;
+    offset_next = tgp_bm;
+    for (int row = offset + 1; row < tgp_bm; ++row) {
+      uint32_t index = rhs_indices[y_row + row];
+      if (index != b_batch) {
+        offset_next = row;
+        index_next = index;
+        break;
+      }
+    }
+
+    int run_rows = offset_next - offset;
+    Tensor mA_offset =
+        domain_offset(make_coord(y_row + offset, 0), mA);
+    Tensor mC_offset =
+        domain_offset(make_coord(y_row + offset, 0), mC);
+    Tensor mB = mB_nkl(_,_,b_batch); // (N,K)
+    Tensor mS = mS_nkl(_,_,b_batch); // (N,(group_size,K/group_size))
+    Tensor mZ = mZ_nkl(_,_,b_batch); // (N,(group_size,K/group_size))
+
+    auto run_qmm = [&](auto run_tiler) {
+      Tensor gA = local_tile(mA_offset, run_tiler, make_coord(0, n_coord, _), Step<_1, X,_1>{}); // (BLK_M,BLK_K,k)
+      Tensor gB = local_tile(mB, run_tiler, make_coord(0, n_coord, _), Step< X,_1,_1>{}); // (BLK_N,BLK_K,k)
+      Tensor gC = local_tile(mC_offset, run_tiler, make_coord(0, n_coord, _), Step<_1,_1, X>{}); // (BLK_M,BLK_N)
+      Tensor gS = local_tile(mS, run_tiler, make_coord(0, n_coord, _), Step< X,_1,_1>{}); // (BLK_N,BLK_K,k)
+      Tensor gZ = local_tile(mZ, run_tiler, make_coord(0, n_coord, _), Step< X,_1,_1>{}); // (BLK_N,BLK_K,k)
+
+      qmm_sm80_mainloop(
+          run_tiler,
+          gA,
+          gB,
+          gS,
+          gZ,
+          gC,
+          run_rows,
+          thread_idx);
+    };
+
+    constexpr int tile_rows = decltype(size<0>(cta_tiler))::value;
+    if constexpr (tile_rows > 32) {
+      if (run_rows <= 16) {
+        run_qmm(make_shape(
+            Int<16>{}, size<1>(cta_tiler), size<2>(cta_tiler)));
+      } else if (run_rows <= 32) {
+        run_qmm(make_shape(
+            Int<32>{}, size<1>(cta_tiler), size<2>(cta_tiler)));
+      } else {
+        run_qmm(cta_tiler);
+      }
+    } else if constexpr (tile_rows > 16) {
+      if (run_rows <= 16) {
+        run_qmm(make_shape(
+            Int<16>{}, size<1>(cta_tiler), size<2>(cta_tiler)));
+      } else {
+        run_qmm(cta_tiler);
+      }
+    } else {
+      run_qmm(cta_tiler);
+    }
+    // The next run's loads must not overwrite C while it is still being stored.
+    __syncthreads();
+  }
+}
+
+template <int GroupSize,
+          typename Element,
+          typename Quant,
+          typename Scale,
+          typename CtaTiler>
+__global__
+__launch_bounds__(decltype(size(make_tiled_mma()))::value)
+void qmm_sm80_rhs_expert_kernel(
+    const Element* A,
+    const Quant* B,
+    const Scale* S,
+    const Element* Z,
+    const uint32_t* starts,
+    const uint32_t* prefix,
+    Element* C,
+    int m,
+    int n,
+    int k,
+    int group_count) {
+  uint32_t block = blockIdx.x;
+  if (block >= prefix[group_count]) {
+    return;
+  }
+  int lo = 0;
+  int hi = group_count;
+  while (lo < hi) {
+    int mid = lo + (hi - lo) / 2;
+    if (prefix[mid] <= block) {
+      lo = mid + 1;
+    } else {
+      hi = mid;
+    }
+  }
+  int expert = lo - 1;
+  auto cta_tiler = CtaTiler{};
+  int y_row = starts[expert] +
+      (block - prefix[expert]) * int(size<0>(cta_tiler));
+  int remaining = starts[expert + 1] - y_row;
+  int run_rows = remaining < size<0>(cta_tiler) ? remaining : size<0>(cta_tiler);
+  int n_coord = int(blockIdx.y);
+  int thread_idx = int(threadIdx.x);
+
+  auto dA = make_stride(k, Int<1>{}, int64_t(m) * k);
+  auto dB = make_stride(k, Int<1>{}, int64_t(n) * k);
+  auto dC = make_stride(n, Int<1>{}, int64_t(m) * n);
+  auto S_layout = make_scales_layout<GroupSize>(n, k, group_count);
+  Tensor mA_mkl = make_tensor(make_gmem_ptr(A), make_shape(m, k, 1), dA);
+  Tensor mB_nkl = make_tensor(make_gmem_ptr<Quant>(B), make_shape(n, k, group_count), dB);
+  Tensor mC_mnl = make_tensor(make_gmem_ptr(C), make_shape(m, n, 1), dC);
+  Tensor mS_nkl = make_tensor(make_gmem_ptr(S), S_layout);
+  Tensor mZ_nkl = make_tensor(make_gmem_ptr(Z), S_layout);
+  Tensor mA = domain_offset(make_coord(y_row, 0), mA_mkl(_,_,0));
+  Tensor mC = domain_offset(make_coord(y_row, 0), mC_mnl(_,_,0));
+  Tensor mB = mB_nkl(_,_,expert);
+  Tensor mS = mS_nkl(_,_,expert);
+  Tensor mZ = mZ_nkl(_,_,expert);
+  auto run_qmm = [&](auto run_tiler) {
+    Tensor gA = local_tile(mA, run_tiler, make_coord(0, n_coord, _), Step<_1, X,_1>{});
+    Tensor gB = local_tile(mB, run_tiler, make_coord(0, n_coord, _), Step< X,_1,_1>{});
+    Tensor gC = local_tile(mC, run_tiler, make_coord(0, n_coord, _), Step<_1,_1, X>{});
+    Tensor gS = local_tile(mS, run_tiler, make_coord(0, n_coord, _), Step< X,_1,_1>{});
+    Tensor gZ = local_tile(mZ, run_tiler, make_coord(0, n_coord, _), Step< X,_1,_1>{});
+    qmm_sm80_mainloop(run_tiler, gA, gB, gS, gZ, gC, run_rows, thread_idx);
+  };
+  constexpr int tile_rows = decltype(size<0>(cta_tiler))::value;
+  if constexpr (tile_rows > 32) {
+    if (run_rows <= 16) {
+      run_qmm(make_shape(Int<16>{}, size<1>(cta_tiler), size<2>(cta_tiler)));
+    } else if (run_rows <= 32) {
+      run_qmm(make_shape(Int<32>{}, size<1>(cta_tiler), size<2>(cta_tiler)));
+    } else {
+      run_qmm(cta_tiler);
+    }
+  } else if constexpr (tile_rows > 16) {
+    if (run_rows <= 16) {
+      run_qmm(make_shape(Int<16>{}, size<1>(cta_tiler), size<2>(cta_tiler)));
+    } else {
+      run_qmm(cta_tiler);
+    }
+  } else {
+    run_qmm(cta_tiler);
+  }
 }
 
 } // namespace mlx::core::cu

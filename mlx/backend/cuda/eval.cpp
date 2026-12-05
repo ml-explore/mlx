@@ -4,6 +4,7 @@
 #include "mlx/backend/cuda/allocator.h"
 #include "mlx/backend/cuda/cublas_utils.h"
 #include "mlx/backend/cuda/cudnn_utils.h"
+#include "mlx/backend/cuda/cusolver_utils.h"
 #include "mlx/backend/cuda/event.h"
 #include "mlx/primitives.h"
 #include "mlx/scheduler.h"
@@ -20,6 +21,7 @@ void init() {
   mlx::core::cu::CudaEvent::init_pool();
   init_cublas_handles_cache();
   init_cudnn_handles_cache();
+  init_cusolver_handles_cache();
   init_cudnn_conv_cache();
   init_cudnn_sdpa_cache();
 }
@@ -68,6 +70,10 @@ void eval(array& arr) {
     encoder.add_temporary(s);
   }
 
+#ifndef NDEBUG
+  encoder.verify_graph(arr.primitive().name());
+#endif
+
   if (encoder.needs_commit()) {
     scheduler::notify_new_task(stream);
     encoder.add_completed_handler(
@@ -87,6 +93,21 @@ void synchronize(Stream s) {
 }
 
 void clear_streams() {
+  auto sync = [](auto& encoders) {
+    for (auto& item : encoders) {
+      item.second.synchronize();
+    }
+  };
+  sync(cu::get_command_encoders());
+  if (is_main_thread()) {
+    sync(cu::get_global_command_encoders());
+  }
+
+  // Graph caches reference the cuDNN handle. Destroy both before thread exit.
+  clear_cudnn_conv_cache();
+  clear_cudnn_sdpa_cache();
+  clear_cudnn_handles_cache();
+
   cu::get_command_encoders().clear();
   if (is_main_thread()) {
     cu::get_global_command_encoders().clear();

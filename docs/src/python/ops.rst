@@ -127,6 +127,7 @@ Operations
    logical_xor
    logsumexp
    matmul
+   matrix_transpose
    max
    maximum
    mean
@@ -134,6 +135,7 @@ Operations
    meshgrid
    min
    minimum
+   minmax
    moveaxis
    multiply
    nan_to_num
@@ -168,8 +170,10 @@ Operations
    savez_compressed
    save_gguf
    save_safetensors
+   searchsorted
    sigmoid
    sign
+   signbit
    sin
    sinh
    slice
@@ -202,6 +206,7 @@ Operations
    triu
    trunc
    unflatten
+   unique
    unstack
    vecdot
    var

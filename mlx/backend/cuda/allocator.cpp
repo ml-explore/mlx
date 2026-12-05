@@ -1,18 +1,24 @@
-// Copyright © 2025 Apple Inc.
+// Copyright © 2025-2026 Apple Inc.
 
 #include "mlx/backend/cuda/allocator.h"
 #include "mlx/backend/cuda/device.h"
 #include "mlx/backend/cuda/utils.h"
 #include "mlx/backend/gpu/device_info.h"
+#include "mlx/device.h"
 #include "mlx/memory.h"
 #include "mlx/scheduler.h"
 #include "mlx/utils.h"
+
+#ifdef _WIN32
+#include "mlx/backend/cuda/wddm.h"
+#endif
 
 #include <cuda_runtime.h>
 #include <fmt/format.h>
 
 #include <cassert>
 #include <fstream>
+#include <limits>
 #include <string>
 
 namespace mlx::core {
@@ -64,9 +70,9 @@ inline void* unified_malloc(size_t size) {
 
 inline void unified_free(void* data) {
   if (supports_managed_memory()) {
-    CHECK_CUDA_ERROR(cudaFree(data));
+    cudaFree(data);
   } else {
-    CHECK_CUDA_ERROR(cudaFreeHost(data));
+    cudaFreeHost(data);
   }
 }
 
@@ -185,10 +191,14 @@ CudaAllocator::malloc_async(size_t size, int device, cudaStream_t stream) {
   CudaBuffer* buf = buffer_cache_.reuse_from_cache(size);
   if (!buf) {
     // If we have a lot of memory pressure try to reclaim memory from the cache.
-    int64_t mem_to_free =
-        get_active_memory() + get_cache_memory() + size - memory_limit_;
-    if (mem_to_free > 0) {
-      buffer_cache_.release_cached_buffers(mem_to_free);
+    auto cache_size = buffer_cache_.cache_size();
+    assert(active_memory_ <= std::numeric_limits<size_t>::max() - cache_size);
+    assert(
+        size <=
+        std::numeric_limits<size_t>::max() - active_memory_ - cache_size);
+    size_t mem_required = active_memory_ + cache_size + size;
+    if (auto limit = memory_limit_locked(); mem_required > limit) {
+      buffer_cache_.release_cached_buffers(mem_required - limit);
     }
 
     // Try the scalar pool first
@@ -197,22 +207,7 @@ CudaAllocator::malloc_async(size_t size, int device, cudaStream_t stream) {
     }
     lock.unlock();
     if (!buf) {
-      void* data = nullptr;
-      if (device == -1) {
-        data = unified_malloc(size);
-      } else {
-        cu::device(device).make_current();
-        if (mem_pools_[device]) { // supports memory pools
-          CHECK_CUDA_ERROR(cudaMallocAsync(&data, size, stream));
-        } else {
-          CHECK_CUDA_ERROR(cudaMalloc(&data, size));
-        }
-      }
-      if (!data) {
-        std::ostringstream msg;
-        msg << "[malloc] Unable to allocate " << size << " bytes.";
-        throw std::runtime_error(msg.str());
-      }
+      void* data = cuda_malloc_async(size, device, stream);
       buf = new CudaBuffer{data, size, device};
     }
     lock.lock();
@@ -220,7 +215,7 @@ CudaAllocator::malloc_async(size_t size, int device, cudaStream_t stream) {
     // If any cuda memory pool has too much reserved memory, clear some
     // memory from the cache. This prevents graph / kernel execution failing
     // from OOM
-    if (get_cache_memory() > 0) {
+    if (buffer_cache_.cache_size() > 0) {
       for (auto p : mem_pools_) {
         if (p) {
           size_t used = 0;
@@ -238,14 +233,18 @@ CudaAllocator::malloc_async(size_t size, int device, cudaStream_t stream) {
   peak_memory_ = std::max(active_memory_, peak_memory_);
 
   // Maintain the cache below the requested limit.
-  if (get_cache_memory() > max_pool_size_) {
-    buffer_cache_.release_cached_buffers(get_cache_memory() - max_pool_size_);
+  if (buffer_cache_.cache_size() > max_pool_size_) {
+    buffer_cache_.release_cached_buffers(
+        buffer_cache_.cache_size() - max_pool_size_);
   }
   lock.unlock();
   // Copy to unified memory here if the buffer is not on the right device.
   if (buf->device >= 0 && buf->device != device) {
     move_to_unified_memory(*buf, stream);
   }
+#ifndef NDEBUG
+  track_allocation(buf->data, size);
+#endif
   return Buffer{buf};
 }
 
@@ -263,9 +262,13 @@ void CudaAllocator::free(Buffer buffer) {
     return;
   }
 
+#ifndef NDEBUG
+  untrack_allocation(buf->data);
+#endif
+
   std::unique_lock lock(mutex_);
   active_memory_ -= buf->size;
-  if (get_cache_memory() < max_pool_size_) {
+  if (buffer_cache_.cache_size() < max_pool_size_) {
     buffer_cache_.recycle_to_cache(buf);
   } else {
     free_cuda_buffer(buf);
@@ -291,13 +294,39 @@ void CudaAllocator::move_to_unified_memory(
       supports_managed_memory() ? cudaMemcpyDefault : cudaMemcpyDeviceToHost;
   if (stream && mem_pools_[buf.device]) {
     CHECK_CUDA_ERROR(cudaMemcpyAsync(data, buf.data, buf.size, kind, stream));
-    free_async(buf, stream);
+    cuda_free_async(buf.data, buf.device, stream);
   } else {
     CHECK_CUDA_ERROR(cudaMemcpy(data, buf.data, buf.size, kind));
-    free_async(buf);
+    cuda_free_async(buf.data, buf.device);
   }
+#ifndef NDEBUG
+  swap_allocation(buf.data, data);
+#endif
   buf.data = data;
   buf.device = -1;
+}
+
+void CudaAllocator::move_to_device_memory(
+    CudaBuffer& buf,
+    CommandEncoder& encoder) {
+  // Allocate device buffer and copy to it.
+  int device = encoder.device().cuda_device();
+  void* dbuf = cuda_malloc_async(buf.size, device, encoder.stream());
+  if (mem_pools_[device]) { // async malloc is used
+    CHECK_CUDA_ERROR(cudaMemcpyAsync(
+        dbuf, buf.data, buf.size, cudaMemcpyHostToDevice, encoder.stream()));
+    cuda_free_async(buf.data, buf.device, encoder.stream());
+    encoder.synchronize();
+  } else {
+    CHECK_CUDA_ERROR(
+        cudaMemcpy(dbuf, buf.data, buf.size, cudaMemcpyHostToDevice));
+    cuda_free_async(buf.data, buf.device);
+  }
+#ifndef NDEBUG
+  swap_allocation(buf.data, dbuf);
+#endif
+  buf.data = dbuf;
+  buf.device = device;
 }
 
 // This must be called with mutex_ acquired
@@ -305,32 +334,60 @@ void CudaAllocator::free_cuda_buffer(CudaBuffer* buf) {
   if (scalar_pool_.in_pool(buf)) {
     scalar_pool_.free(buf);
   } else {
-    free_async(*buf);
+    cuda_free_async(buf->data, buf->device);
     delete buf;
   }
 }
 
-void CudaAllocator::free_async(CudaBuffer& buf, cudaStream_t stream) {
-  if (buf.device == -1) {
-    unified_free(buf.data);
+void* CudaAllocator::cuda_malloc_async(
+    size_t size,
+    int device,
+    cudaStream_t stream) {
+  void* data = nullptr;
+  if (device == -1) {
+    data = unified_malloc(size);
+  } else {
+    cu::device(device).make_current();
+    if (mem_pools_[device]) { // supports memory pools
+      CHECK_CUDA_ERROR(cudaMallocAsync(&data, size, stream));
+    } else {
+      CHECK_CUDA_ERROR(cudaMalloc(&data, size));
+    }
+  }
+  if (!data) {
+    std::ostringstream msg;
+    msg << "[malloc] Unable to allocate " << size << " bytes.";
+    throw std::runtime_error(msg.str());
+  }
+  return data;
+}
+
+void CudaAllocator::cuda_free_async(
+    void* data,
+    int device,
+    cudaStream_t stream) {
+  if (device == -1) {
+    unified_free(data);
   } else {
     // Free asynchronously when memory pools is supported.
-    if (mem_pools_[buf.device]) {
+    if (mem_pools_[device]) {
       if (!stream) {
-        stream = free_streams_[buf.device];
+        stream = free_streams_[device];
       }
-      CHECK_CUDA_ERROR(cudaFreeAsync(buf.data, stream));
+      cudaFreeAsync(data, stream);
     } else {
-      CHECK_CUDA_ERROR(cudaFree(buf.data));
+      cudaFree(data);
     }
   }
 }
 
 size_t CudaAllocator::get_active_memory() const {
+  std::lock_guard lock(mutex_);
   return active_memory_;
 }
 
 size_t CudaAllocator::get_peak_memory() const {
+  std::lock_guard lock(mutex_);
   return peak_memory_;
 }
 
@@ -340,7 +397,23 @@ void CudaAllocator::reset_peak_memory() {
 }
 
 size_t CudaAllocator::get_memory_limit() {
+  std::lock_guard lock(mutex_);
+  return memory_limit_locked();
+}
+
+bool CudaAllocator::over_memory_limit() {
+  std::lock_guard lock(mutex_);
+  return active_memory_ > memory_limit_locked();
+}
+
+size_t CudaAllocator::memory_limit_locked() {
+#ifdef _WIN32
+  int device = default_device().index;
+  return std::min(
+      memory_limit_, get_wddm_memory_limit(device, mem_pools_[device]));
+#else
   return memory_limit_;
+#endif
 }
 
 size_t CudaAllocator::set_memory_limit(size_t limit) {
@@ -350,6 +423,7 @@ size_t CudaAllocator::set_memory_limit(size_t limit) {
 }
 
 size_t CudaAllocator::get_cache_memory() const {
+  std::lock_guard lock(mutex_);
   return buffer_cache_.cache_size();
 }
 
@@ -360,8 +434,17 @@ size_t CudaAllocator::set_cache_limit(size_t limit) {
 }
 
 void CudaAllocator::clear_cache() {
-  std::lock_guard lk(mutex_);
-  buffer_cache_.clear();
+  {
+    std::lock_guard lk(mutex_);
+    buffer_cache_.clear();
+  }
+  for (size_t i = 0; i < mem_pools_.size(); ++i) {
+    if (mem_pools_[i]) {
+      cu::device(static_cast<int>(i)).make_current();
+      CHECK_CUDA_ERROR(cudaStreamSynchronize(free_streams_[i]));
+      CHECK_CUDA_ERROR(cudaMemPoolTrimTo(mem_pools_[i], 0));
+    }
+  }
 }
 
 CudaAllocator& allocator() {
@@ -376,9 +459,10 @@ CudaAllocator& allocator() {
   return *allocator_;
 }
 
-Buffer malloc_async(size_t size, CommandEncoder& encoder) {
-  return allocator().malloc_async(
-      size, encoder.device().cuda_device(), encoder.stream());
+allocator::Data malloc_async(size_t size, CommandEncoder& encoder) {
+  return allocator::Data(
+      allocator().malloc_async(
+          size, encoder.device().cuda_device(), encoder.stream()));
 }
 
 } // namespace cu
@@ -400,6 +484,28 @@ void* Buffer::raw_ptr() {
 
 bool can_reuse_alien_buffer(void* ptr) {
   return true;
+}
+
+bool over_memory_limit() {
+  return cu::allocator().over_memory_limit();
+}
+
+void move_to_device_memory(Buffer buffer, StreamOrDevice s_) {
+  if (!buffer.ptr()) {
+    return;
+  }
+  cu::CudaBuffer& buf = *static_cast<cu::CudaBuffer*>(buffer.ptr());
+  if (buf.device != -1) { // already on device memory
+    return;
+  }
+  if (buf.size < cu::page_size) { // small buffers are cheap to read over PCIe
+    return;
+  }
+  Stream s = to_stream(s_);
+  if (s.device.type != Device::gpu) {
+    return;
+  }
+  cu::allocator().move_to_device_memory(buf, cu::get_command_encoder(s));
 }
 
 } // namespace allocator

@@ -26,7 +26,7 @@ METAL_FUNC void radix_func(thread float* x) {
   }
 }
 
-template <typename T, int N, int max_radix, int read_width, int stride = 1>
+template <typename T, int N, int max_radix, int stride = 1>
 [[kernel]] void hadamard_n(
     const device T* in [[buffer(0)]],
     device T* out [[buffer(1)]],
@@ -49,26 +49,7 @@ template <typename T, int N, int max_radix, int read_width, int stride = 1>
   int batch_idx = elem.y * N * stride + elem.z;
   short i = elem.x;
 
-  threadgroup T buf[N];
-
-  // Read values from device
-  if (stride == 1) {
-    STEEL_PRAGMA_UNROLL
-    for (short j = 0; j < max_radix / read_width; j++) {
-      short index = j * read_width * num_threads + i * read_width;
-      STEEL_PRAGMA_UNROLL
-      for (short r = 0; r < read_width; r++) {
-        buf[index + r] = in[batch_idx + index + r];
-      }
-    }
-  } else {
-    STEEL_PRAGMA_UNROLL
-    for (short j = 0; j < max_radix; j++) {
-      buf[j * num_threads + i] = in[batch_idx + (j * num_threads + i) * stride];
-    }
-  }
-
-  threadgroup_barrier(mem_flags::mem_threadgroup);
+  threadgroup float buf[N];
 
   float x[max_radix];
   short h = 1;
@@ -78,23 +59,32 @@ template <typename T, int N, int max_radix, int read_width, int stride = 1>
     short k = i & (h - 1);
     short j = ((i - k) << logR) + k;
 
+    // The first step reads from device memory
     STEEL_PRAGMA_UNROLL
     for (short r = 0; r < max_radix; r++) {
-      x[r] = buf[j + h * r];
+      x[r] =
+          (s == 0) ? float(in[batch_idx + (j + r) * stride]) : buf[j + h * r];
     }
 
     radix_func<max_radix>(x);
 
-    STEEL_PRAGMA_UNROLL
-    for (short r = 0; r < max_radix; r++) {
-      buf[j + h * r] = T(x[r]);
+    // Without a final radix, the last step writes to device memory
+    if (final_radix == 1 && s == num_steps - 1) {
+      STEEL_PRAGMA_UNROLL
+      for (short r = 0; r < max_radix; r++) {
+        out[batch_idx + (j + h * r) * stride] = T(x[r] * scale);
+      }
+    } else {
+      STEEL_PRAGMA_UNROLL
+      for (short r = 0; r < max_radix; r++) {
+        buf[j + h * r] = x[r];
+      }
+      h <<= logR;
+      threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-
-    h <<= logR;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 
-  // Do the final radix
+  // Do the final radix and write to device memory
   // e.g. max_radix = 16
   //      N = 1024 = 16 * 16 * 4
   if (final_radix > 1) {
@@ -113,27 +103,8 @@ template <typename T, int N, int max_radix, int read_width, int stride = 1>
 
       STEEL_PRAGMA_UNROLL
       for (short r = 0; r < final_radix; r++) {
-        buf[j + h * r] = T(x[r]);
+        out[batch_idx + (j + h * r) * stride] = T(x[r] * scale);
       }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-  }
-
-  // Write values to device
-  if (stride == 1) {
-    STEEL_PRAGMA_UNROLL
-    for (short j = 0; j < max_radix / read_width; j++) {
-      short index = j * read_width * num_threads + i * read_width;
-      STEEL_PRAGMA_UNROLL
-      for (short r = 0; r < read_width; r++) {
-        out[batch_idx + index + r] = T(buf[index + r] * scale);
-      }
-    }
-  } else {
-    STEEL_PRAGMA_UNROLL
-    for (short j = 0; j < max_radix; j++) {
-      out[batch_idx + (j * num_threads + i) * stride] =
-          buf[j * num_threads + i];
     }
   }
 }

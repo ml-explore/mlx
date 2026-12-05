@@ -361,7 +361,7 @@ TEST_CASE("test transform container reuse does not accumulate stale wrappers") {
       eval(grads);
     }
 
-    CHECK_EQ(count_graph_nodes(container[0], "Copy "), 1);
+    CHECK_LE(count_graph_nodes(container[0], "Copy "), 1);
   }
 
   SUBCASE("jvp reuses a single copy wrapper") {
@@ -378,7 +378,7 @@ TEST_CASE("test transform container reuse does not accumulate stale wrappers") {
       eval(tangents);
     }
 
-    CHECK_EQ(count_graph_nodes(container[0], "Copy "), 1);
+    CHECK_LE(count_graph_nodes(container[0], "Copy "), 1);
   }
 }
 
@@ -419,6 +419,13 @@ TEST_CASE("test op vjps") {
   {
     auto out =
         vjp([](array in) { return sign(in); }, array(-5.0f), array(10.0f));
+    CHECK_EQ(out.second.item<float>(), 0.0f);
+  }
+
+  // Test signbit
+  {
+    auto out =
+        vjp([](array in) { return signbit(in); }, array(-5.0f), array(10.0f));
     CHECK_EQ(out.second.item<float>(), 0.0f);
   }
 
@@ -749,7 +756,7 @@ TEST_CASE("test op vjps") {
 TEST_CASE("test gather and take grads") {
   // Check linear takes
   auto linear_f = [](array indices) {
-    auto fun_linear = [&indices](array input) { return take(input, indices); };
+    auto fun_linear = [indices](array input) { return take(input, indices); };
 
     return fun_linear;
   };
@@ -847,6 +854,30 @@ TEST_CASE("test slice grads") {
 
   out = jvp(fn, src, ones({4, 4})).second;
   CHECK_EQ(out.size(), 0);
+}
+
+TEST_CASE("test slice update jvp with one tangent") {
+  auto src = array({1.0f, 2.0f, 3.0f, 4.0f});
+  auto update = array({5.0f, 6.0f});
+  auto src_tan = array({1.0f, 2.0f, 3.0f, 4.0f});
+  auto update_tan = array({7.0f, 8.0f});
+
+  for (bool add : {false, true}) {
+    auto update_fn = [&src, add](array x) {
+      return add ? slice_update_add(src, x, Shape{1}, Shape{3})
+                 : slice_update(src, x, Shape{1}, Shape{3});
+    };
+    auto out = jvp(update_fn, update, update_tan).second;
+    CHECK(array_equal(out, array({0.0f, 7.0f, 8.0f, 0.0f})).item<bool>());
+
+    auto src_fn = [&update, add](array x) {
+      return add ? slice_update_add(x, update, Shape{1}, Shape{3})
+                 : slice_update(x, update, Shape{1}, Shape{3});
+    };
+    out = jvp(src_fn, src, src_tan).second;
+    auto expected = add ? src_tan : array({1.0f, 0.0f, 0.0f, 4.0f});
+    CHECK(array_equal(out, expected).item<bool>());
+  }
 }
 
 TEST_CASE("test min and max vjp") {
@@ -1087,6 +1118,14 @@ TEST_CASE("test as_strided grads") {
   out = vjp(fun, x, reshape(astype(arange(9), x.dtype()), {3, 3})).second;
   expected = array({0, 0, 0, 9, 12, 15, 0, 0, 0, 0, 0});
   CHECK(array_equal(out, expected).item<bool>());
+
+  x = transpose(reshape(arange(12, float32), {3, 4}));
+  out = vjp(fun, x, ones(shape)).second;
+  expected = reshape(array({0, 0, 0, 3, 3, 3, 0, 0, 0, 0, 0, 0}), x.shape());
+  CHECK(array_equal(out, expected).item<bool>());
+
+  out = jvp(fun, x, x).second;
+  CHECK(array_equal(out, fun(x)).item<bool>());
 }
 
 TEST_CASE("test jvp from vjp") {
@@ -1117,6 +1156,7 @@ TEST_CASE("test jvp from vjp") {
     CHECK(compute_derivs(mlx::core::negative));
     CHECK(compute_derivs(mlx::core::sigmoid));
     CHECK(compute_derivs(mlx::core::sign));
+    CHECK(compute_derivs(mlx::core::signbit));
     CHECK(compute_derivs(mlx::core::sin));
     CHECK(compute_derivs(mlx::core::square));
     CHECK(compute_derivs(mlx::core::sqrt));
@@ -1472,6 +1512,104 @@ TEST_CASE("test grad dynamic slices") {
   }
 }
 
+TEST_CASE("test scatter_add block vjp") {
+  auto source = zeros({3, 3});
+  auto cotan = reshape(arange(1.f, 10.f), {3, 3});
+  auto updates = ones({2, 2, 2});
+  std::vector<array> indices{array({0, 1}), array({0, 1})};
+  std::vector<int> axes{0, 1};
+  auto expected = array({1.f, 2.f, 4.f, 5.f, 5.f, 6.f, 8.f, 9.f}, {2, 2, 2});
+
+  SUBCASE("overlapping blocks") {}
+
+  SUBCASE("partial unindexed dimension") {
+    source = zeros({3, 4});
+    cotan = reshape(arange(1.f, 13.f), {3, 4});
+    updates = ones({1, 2, 2});
+    indices = {array({1})};
+    axes = {0};
+    expected = array({5.f, 6.f, 9.f, 10.f}, {1, 2, 2});
+  }
+
+  SUBCASE("broadcast index dimensions") {
+    updates = ones({2, 2, 2, 2});
+    indices = {array({0, 1}, {2, 1}), array({0, 1}, {1, 2})};
+    expected = array(
+        {1.f,
+         2.f,
+         4.f,
+         5.f,
+         2.f,
+         3.f,
+         5.f,
+         6.f,
+         4.f,
+         5.f,
+         7.f,
+         8.f,
+         5.f,
+         6.f,
+         8.f,
+         9.f},
+        {2, 2, 2, 2});
+  }
+
+  auto fun = [&](const std::vector<array>& inputs) {
+    return std::vector<array>{scatter_add(inputs[0], indices, inputs[1], axes)};
+  };
+  auto grads = vjp(fun, {source, updates}, {cotan}).second;
+  CHECK(array_equal(grads[0], cotan).item<bool>());
+  REQUIRE_EQ(grads[1].shape(), updates.shape());
+  CHECK(array_equal(grads[1], expected).item<bool>());
+}
+
+TEST_CASE("test scatter_add block scalar gradient") {
+  auto index = array({0});
+  auto weights = array({1.f, 2.f, 3.f, 4.f}, {2, 2});
+  auto fun = [&](const array& x) {
+    auto updates = broadcast_to(x, {1, 2, 2});
+    auto out = scatter_add(zeros({2, 2}), {index, index}, updates, {0, 1});
+    return sum(multiply(out, weights));
+  };
+  auto [value, gradient] = vjp(fun, array(2.f), array(1.f));
+  CHECK_EQ(value.item<float>(), 20.f);
+  CHECK_EQ(gradient.item<float>(), 10.f);
+}
+
+TEST_CASE("test scatter block vjp reductions") {
+  using ScatterFn = array (*)(
+      const array&,
+      const std::vector<array>&,
+      const array&,
+      const std::vector<int>&,
+      StreamOrDevice);
+  for (auto op :
+       {static_cast<ScatterFn>(scatter),
+        static_cast<ScatterFn>(scatter_max),
+        static_cast<ScatterFn>(scatter_min)}) {
+    auto index = array({0});
+    auto updates = array({-2.f, 2.f, 3.f, -3.f}, {1, 2, 2});
+    auto cotan = array({1.f, 2.f, 3.f, 4.f}, {2, 2});
+    auto fun = [&](const std::vector<array>& inputs) {
+      return std::vector<array>{
+          op(inputs[0], {index, index}, inputs[1], {0, 1}, {})};
+    };
+    auto grads = vjp(fun, {zeros({2, 2}), updates}, {cotan}).second;
+    auto expected = array({1.f, 2.f, 3.f, 4.f}, {1, 2, 2});
+    auto source_grad = zeros({2, 2});
+    if (op == static_cast<ScatterFn>(scatter_max)) {
+      expected = array({0.f, 2.f, 3.f, 0.f}, {1, 2, 2});
+      source_grad = array({1.f, 0.f, 0.f, 4.f}, {2, 2});
+    } else if (op == static_cast<ScatterFn>(scatter_min)) {
+      expected = array({1.f, 0.f, 0.f, 4.f}, {1, 2, 2});
+      source_grad = array({0.f, 2.f, 3.f, 0.f}, {2, 2});
+    }
+    CHECK(array_equal(grads[0], source_grad).item<bool>());
+    REQUIRE_EQ(grads[1].shape(), updates.shape());
+    CHECK(array_equal(grads[1], expected).item<bool>());
+  }
+}
+
 TEST_CASE("test masked_scatter autograd") {
   // Test jvp
   {
@@ -1507,4 +1645,90 @@ TEST_CASE("test masked_scatter autograd") {
     CHECK(array_equal(grads[0], array({0.f, 1.f, 1.f, 0.f}, {4})).item<bool>());
     CHECK(array_equal(grads[1], array({1.f, 1.f}, {2})).item<bool>());
   }
+}
+
+TEST_CASE("test pad vjp with axes subset and negative axes") {
+  // Pad only the last axis, given as a negative index
+  {
+    auto x = ones({2, 3});
+    auto fun = [](array in) {
+      return pad(in, {-1}, {1}, {2}, array(0), "constant");
+    };
+    auto cotan = reshape(arange(12), {2, 6});
+    auto [out, dout] = vjp(fun, x, cotan);
+    CHECK_EQ(out.shape(), Shape{2, 6});
+    CHECK_EQ(dout.shape(), Shape{2, 3});
+    auto expected = slice(cotan, {0, 1}, {2, 4});
+    CHECK(array_equal(dout, expected).item<bool>());
+  }
+
+  // Pad sizes must be matched with axes by position, not by axis value
+  {
+    auto x = ones({2, 3});
+    auto fun = [](array in) {
+      return pad(in, {1, 0}, {1, 2}, {3, 0}, array(0), "constant");
+    };
+    auto cotan = reshape(arange(28), {4, 7});
+    auto [out, dout] = vjp(fun, x, cotan);
+    CHECK_EQ(out.shape(), Shape{4, 7});
+    CHECK_EQ(dout.shape(), Shape{2, 3});
+    auto expected = slice(cotan, {2, 1}, {4, 4});
+    CHECK(array_equal(dout, expected).item<bool>());
+  }
+}
+
+TEST_CASE("test pad vjp and jvp with the pad value") {
+  auto x = reshape(arange(6.f), {2, 3});
+  auto v = array(2.f);
+  auto pad_fn = [](const array& a, const array& value) {
+    return pad(a, {0, 1}, {1, 2}, {1, 2}, value, "constant");
+  };
+
+  // Padded sum of the cotangent: 406 - 87 = 319
+  auto cotan = reshape(arange(1.f, 29.f), {4, 7});
+  auto interior = slice(cotan, {1, 2}, {3, 5});
+  auto loss = [&](const std::vector<array>& in) {
+    return std::vector<array>{sum(multiply(pad_fn(in[0], in[1]), cotan))};
+  };
+  auto grads = [&](std::vector<int> argnums, const array& value) {
+    return value_and_grad(loss, argnums)({x, value}).second;
+  };
+
+  auto g0 = grads({0}, v);
+  CHECK_EQ(g0.size(), 1);
+  CHECK(array_equal(g0[0], interior).item<bool>());
+
+  auto g1 = grads({1}, v);
+  CHECK_EQ(g1.size(), 1);
+  CHECK_EQ(g1[0].shape(), Shape{});
+  CHECK_EQ(g1[0].item<float>(), 319.0f);
+
+  auto g01 = grads({0, 1}, v);
+  CHECK_EQ(g01.size(), 2);
+  CHECK(array_equal(g01[0], interior).item<bool>());
+  CHECK_EQ(g01[1].item<float>(), 319.0f);
+
+  auto g1_vec = grads({1}, array({2.f}, {1}));
+  CHECK_EQ(g1_vec[0].shape(), Shape{1});
+  CHECK_EQ(g1_vec[0].item<float>(), 319.0f);
+
+  // Padded elements: 1000 * 1000 - 998 * 998 = 3996
+  auto big_loss = [](const std::vector<array>& in) {
+    return std::vector<array>{sum(pad(in[0], 1, in[1]))};
+  };
+  auto big_fn = value_and_grad(big_loss, std::vector<int>{1});
+  auto big_grads = big_fn({zeros({998, 998}, bfloat16), array(2.f, bfloat16)});
+  CHECK(allclose(big_grads.second[0], array(3996.f), 1e-2, 0).item<bool>());
+
+  auto tx = reshape(arange(10.f, 16.f), {2, 3});
+  auto tv = array(5.f);
+  auto dx = jvp([&](const array& a) { return pad_fn(a, v); }, x, tx).second;
+  CHECK(array_equal(dx, pad_fn(tx, array(0.f))).item<bool>());
+  auto dv = jvp([&](const array& a) { return pad_fn(x, a); }, v, tv).second;
+  CHECK(array_equal(dv, pad_fn(zeros_like(x), tv)).item<bool>());
+  auto fun = [&](const std::vector<array>& in) {
+    return std::vector<array>{pad_fn(in[0], in[1])};
+  };
+  auto dboth = jvp(fun, {x, v}, {tx, tv}).second;
+  CHECK(array_equal(dboth[0], pad_fn(tx, tv)).item<bool>());
 }

@@ -11,20 +11,22 @@ __global__ void gather_front(
     const IdxT* indices,
     T* out,
     int64_t stride,
-    int32_t size) {
-  LocT row = blockIdx.x;
-  int n_vec = (stride + N - 1) / N;
-  int vec = blockIdx.y * blockDim.x + threadIdx.x;
+    int32_t size,
+    LocT n_rows) {
+  int64_t n_vec = (stride + N - 1) / N;
+  uint32_t vec = blockIdx.x * blockDim.x + threadIdx.x;
   if (vec >= n_vec) {
     return;
   }
 
-  auto idx = absolute_index(indices[row], size);
-  const T* src_row = src + static_cast<LocT>(idx) * static_cast<LocT>(stride);
-  T* out_row = out + static_cast<LocT>(row) * static_cast<LocT>(stride);
+  for (LocT row = blockIdx.y; row < n_rows; row += gridDim.y) {
+    auto idx = absolute_index(indices[row], size);
+    const T* src_row = src + static_cast<LocT>(idx) * static_cast<LocT>(stride);
+    T* out_row = out + row * static_cast<LocT>(stride);
 
-  auto v = load_vector<N>(src_row, vec, stride, static_cast<T>(0));
-  store_vector<N>(out_row, vec, v, stride);
+    auto v = load_vector<N>(src_row, vec, stride, static_cast<T>(0));
+    store_vector<N>(out_row, vec, v, stride);
+  }
 }
 
 } // namespace mlx::core::cu

@@ -1,9 +1,10 @@
-// Copyright © 2025 Apple Inc.
+// Copyright © 2025-2026 Apple Inc.
 
 #include "mlx/backend/cuda/quantized/quantized.h"
 #include "mlx/backend/cuda/device.h"
 #include "mlx/backend/cuda/quantized/qmm/qmm.h"
 #include "mlx/backend/cuda/quantized/quantized_utils.h"
+#include "mlx/backend/gpu/copy.h"
 #include "mlx/dtype_utils.h"
 #include "mlx/fast_primitives.h"
 #include "mlx/primitives.h"
@@ -16,6 +17,19 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   nvtx3::scoped_range r("QuantizedMatmul::eval_gpu");
   auto& s = stream();
   auto& encoder = cu::get_command_encoder(s);
+
+  if (out.size() == 0) {
+    out.set_data(cu::malloc_async(0, encoder));
+    return;
+  }
+
+  // Return 0s if x is empty
+  if (inputs[0].size() == 0) {
+    array zero(0, out.dtype());
+    encoder.add_temporary(zero);
+    fill_gpu(zero, out, s);
+    return;
+  }
 
   array x = ensure_row_contiguous(inputs[0], encoder, s);
   const array& w = inputs[1];
@@ -70,6 +84,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         w,
         scales,
         biases,
+        std::nullopt,
         std::nullopt,
         std::nullopt,
         out,
@@ -155,12 +170,29 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto& s = stream();
   auto& encoder = cu::get_command_encoder(s);
 
+  if (out.size() == 0) {
+    out.set_data(cu::malloc_async(0, encoder));
+    return;
+  }
+
+  // Return 0s if x is empty
+  if (inputs[0].size() == 0) {
+    array zero(0, out.dtype());
+    encoder.add_temporary(zero);
+    fill_gpu(zero, out, s);
+    return;
+  }
+
   array x = ensure_row_contiguous(inputs[0], encoder, s);
   const array& w = inputs[1];
   const array& scales = inputs[2];
+  // Affine gets biases at index 3, nvfp4 an optional global scale.
   std::optional<array> biases;
-  if (inputs.size() == 6) {
+  std::optional<array> global_scale;
+  if (mode_ == QuantizationMode::Affine) {
     biases = inputs[3];
+  } else if (inputs.size() == 6) {
+    global_scale = ensure_row_contiguous(inputs[3], encoder, s);
   }
   array lhs_indices =
       ensure_row_contiguous(inputs[inputs.size() - 2], encoder, s);
@@ -185,9 +217,17 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
         mode_,
         encoder.device());
   };
-  bool can_use_qmm_sm80 = supports(supports_qmm_sm80);
+  // qmm_sm80 does not apply global scales yet; route such calls to the
+  // naive kernel until it does.
+  bool can_use_qmm_sm80 =
+      !global_scale.has_value() && supports(supports_qmm_sm80);
+  bool can_use_gather_qmm_rhs_sm80 = mode_ != QuantizationMode::Affine &&
+      right_sorted_ && !global_scale.has_value() &&
+      supports(supports_gather_qmm_rhs_sm80);
   bool can_use_qmm_naive = supports(supports_qmm_naive);
-  bool can_use_qmv = supports(supports_qmv);
+  bool can_use_fp_gather_qmv = supports(supports_fp_gather_qmv);
+  bool can_use_qmv = supports(supports_qmv) || can_use_fp_gather_qmv;
+  bool prefer_qmv = can_use_fp_gather_qmv || (can_use_qmv && M * B < 8);
 
   auto call_qmm_sm80 = [&]() {
     out.set_data(cu::malloc_async(out.nbytes(), encoder));
@@ -211,6 +251,7 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
         w,
         scales,
         biases,
+        global_scale,
         lhs_indices,
         rhs_indices,
         out,
@@ -222,11 +263,26 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   };
   auto call_qmv = [&]() {
     out.set_data(cu::malloc_async(out.nbytes(), encoder));
+    if (can_use_fp_gather_qmv) {
+      fp_gather_qmv(
+          x,
+          w,
+          scales,
+          global_scale,
+          lhs_indices,
+          rhs_indices,
+          out,
+          bits_,
+          group_size_,
+          encoder);
+      return;
+    }
     gather_qmv(
         x,
         w,
         scales,
         biases,
+        global_scale,
         lhs_indices,
         rhs_indices,
         out,
@@ -236,8 +292,24 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
         encoder);
   };
 
+  if (can_use_gather_qmm_rhs_sm80) {
+    out.set_data(cu::malloc_async(out.nbytes(), encoder));
+    gather_qmm_rhs_sm80(
+        x,
+        w,
+        scales,
+        biases,
+        rhs_indices,
+        out,
+        bits_,
+        group_size_,
+        mode_,
+        encoder);
+    return;
+  }
+
   if (can_use_qmm_sm80) {
-    if (can_use_qmv && (M * B < 8)) {
+    if (prefer_qmv) {
       call_qmv();
     } else {
       call_qmm_sm80();
@@ -246,7 +318,7 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   }
 
   if (can_use_qmm_naive) {
-    if (can_use_qmv && (M * B < 8)) {
+    if (prefer_qmv) {
       call_qmv();
     } else {
       call_qmm_naive();
@@ -281,6 +353,12 @@ void fast::Quantize::eval_gpu(
   nvtx3::scoped_range r("Quantize::eval_gpu");
   auto& s = stream();
   auto& enc = cu::get_command_encoder(s);
+  if (inputs[0].size() == 0) {
+    for (auto& out : outputs) {
+      out.set_data(cu::malloc_async(out.nbytes(), enc));
+    }
+    return;
+  }
   if (dequantize_) {
     auto wq = ensure_row_contiguous(inputs[0], enc, s);
     auto scales = ensure_row_contiguous(inputs[1], enc, s);
