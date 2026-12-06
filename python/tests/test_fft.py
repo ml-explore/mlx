@@ -376,6 +376,78 @@ class TestFFT(mlx_tests.MLXTestCase):
         with self.assertRaises(ValueError):
             mx.fft.fft(mx.array([1.0]), norm="invalid")
 
+    def test_hfft(self):
+        # Test NumPy parity for all norms
+        for norm in ["backward", "ortho", "forward"]:
+            r = np.random.rand(100).astype(np.float32)
+            i = np.random.rand(100).astype(np.float32)
+            a_np = r + 1j * i
+            self.check_mx_np(mx.fft.hfft, np.fft.hfft, a_np, norm=norm)
+
+            # Check truncation
+            self.check_mx_np(mx.fft.hfft, np.fft.hfft, a_np, n=80, norm=norm)
+            self.check_mx_np(mx.fft.hfft, np.fft.hfft, a_np, n=120, norm=norm)
+
+        # Check length and axis behaviour
+        r = np.random.rand(4, 8).astype(np.float32)
+        i = np.random.rand(4, 8).astype(np.float32)
+        a_np = r + 1j * i
+
+        self.check_mx_np(mx.fft.hfft, np.fft.hfft, a_np, axis=0)
+        self.check_mx_np(mx.fft.hfft, np.fft.hfft, a_np, axis=1)
+
+        # Odd and even n
+        self.check_mx_np(mx.fft.hfft, np.fft.hfft, a_np, n=7)
+        self.check_mx_np(mx.fft.hfft, np.fft.hfft, a_np, n=8)
+
+        # Check zero padding behaviour
+        self.check_mx_np(mx.fft.hfft, np.fft.hfft, a_np, n=19)
+
+        # Check the output shape
+        out = mx.fft.hfft(mx.array(a_np), n=7)
+        self.assertEqual(out.shape, (4, 7))
+
+        out = mx.fft.hfft(mx.array(a_np), n=8)
+        self.assertEqual(out.shape, (4, 8))
+
+        # Check that the output is real
+        out = mx.fft.hfft(mx.array(a_np))
+        self.assertEqual(out.dtype, mx.float32)
+
+    def test_ihfft(self):
+        # Check round trip (real x -> ihfft -> hfft) across all norms
+        for norm in ["backward", "ortho", "forward"]:
+            x = np.random.rand(4, 8).astype(np.float32)
+            spectrum = np.fft.ihfft(x, norm=norm).astype(np.complex64)
+            x_mx = mx.array(x)
+            x_ihfft = mx.fft.ihfft(x_mx, norm=norm)
+            x_hfft = mx.fft.hfft(x_ihfft, norm=norm)
+            self.assertTrue(np.allclose(x, x_hfft, atol=1e-5, rtol=1e-5))
+            self.assertTrue(np.allclose(spectrum, x_ihfft, atol=1e-5, rtol=1e-5))
+
+        # Check axis behaviour for ihfft
+        x = np.random.rand(4, 8).astype(np.float32)
+        self.check_mx_np(mx.fft.ihfft, np.fft.ihfft, x, axis=0)
+        self.check_mx_np(mx.fft.ihfft, np.fft.ihfft, x, axis=1)
+
+        # Check odd and even n for ihfft
+        self.check_mx_np(mx.fft.ihfft, np.fft.ihfft, x, n=7)
+        self.check_mx_np(mx.fft.ihfft, np.fft.ihfft, x, n=8)
+
+        # Check zero padding behaviour for ihfft
+        self.check_mx_np(mx.fft.ihfft, np.fft.ihfft, x, n=19)
+
+        # Check the output shape for ihfft
+        out = mx.fft.ihfft(mx.array(x), n=7)
+        self.assertEqual(out.shape, (4, 4))
+
+        out = mx.fft.ihfft(mx.array(x), n=8)
+        self.assertEqual(out.shape, (4, 5))
+
+        # Check that the output is complex
+        out = mx.fft.ihfft(mx.array(x))
+        self.assertEqual(out.dtype, mx.complex64)
+
     def test_fftfreq(self):
         for n, d in [(1, 1.0), (4, 0.5), (5, 0.25), (8, -0.5), (6, 1.0)]:
             out = mx.fft.fftfreq(n, d=d)
@@ -611,6 +683,19 @@ class TestFFT(mlx_tests.MLXTestCase):
             out = mx.jvp(f, [a], [t])[1][0]
             self.assertEqual(tuple(out.shape), tuple(expected.shape))
             np.testing.assert_allclose(out, expected, atol=1e-5, rtol=1e-5)
+
+        # Check that the hfft JVP preserves odd output lengths
+        a = mx.array(np.random.rand(3) + 1j * np.random.rand(3))
+        t = mx.array(np.random.rand(3) + 1j * np.random.rand(3))
+        for norm in ["backward", "forward"]:
+
+            def f(x):
+                return mx.fft.hfft(x, n=5, norm=norm)
+
+            primal, tangent = mx.jvp(f, [a], [t])
+            self.assertEqual(primal[0].shape, (5,))
+            self.assertEqual(tangent[0].shape, (5,))
+            np.testing.assert_allclose(tangent[0], f(t), atol=1e-5, rtol=1e-5)
 
     @unittest.skipIf(not has_torch, "requires PyTorch")
     def test_stft(self):
