@@ -202,10 +202,6 @@ array_api_tests/test_data_type_functions.py::test_astype
 ### 
 array_api_tests/test_data_type_functions.py::test_can_cast
 
-## Other failures
-### MLX result_type() does not accept Python scalar values alongside dtypes
-array_api_tests/test_data_type_functions.py::TestResultType::test_with_scalars
-
 
 # test_searching_functions.py
 ## Missing arguments

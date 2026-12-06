@@ -5662,33 +5662,70 @@ void init_ops(nb::module_& m) {
   m.def(
       "result_type",
       [](const nb::args& arrays_and_dtypes) {
-        auto to_dtype = [](const nb::handle& v) -> mx::Dtype {
+        enum class ScalarKind { None, Bool, Int, Float, Complex };
+        ScalarKind scalar_kind = ScalarKind::None;
+        bool has_array_or_dtype = false;
+        mx::Dtype t = mx::bool_;
+
+        for (const nb::handle& v : arrays_and_dtypes) {
           if (nb::isinstance<mx::array>(v)) {
-            return nb::cast<mx::array>(v).dtype();
+            mx::Dtype dt = nb::cast<mx::array>(v).dtype();
+            t = has_array_or_dtype ? mx::promote_types(t, dt) : dt;
+            has_array_or_dtype = true;
           } else if (nb::isinstance<mx::Dtype>(v)) {
-            return nb::cast<mx::Dtype>(v);
+            mx::Dtype dt = nb::cast<mx::Dtype>(v);
+            t = has_array_or_dtype ? mx::promote_types(t, dt) : dt;
+            has_array_or_dtype = true;
+          } else if (nb::isinstance<nb::bool_>(v)) {
+            scalar_kind = std::max(scalar_kind, ScalarKind::Bool);
+          } else if (nb::isinstance<nb::int_>(v)) {
+            scalar_kind = std::max(scalar_kind, ScalarKind::Int);
+          } else if (nb::isinstance<nb::float_>(v)) {
+            scalar_kind = std::max(scalar_kind, ScalarKind::Float);
+          } else if (PyComplex_Check(v.ptr())) {
+            scalar_kind = std::max(scalar_kind, ScalarKind::Complex);
           } else {
             throw std::invalid_argument(
-                "[result_type] Inputs must be arrays or dtypes.");
+                "[result_type] Inputs must be arrays, dtypes, or scalars.");
           }
-        };
-        if (arrays_and_dtypes.size() == 0) {
+        }
+
+        if (!has_array_or_dtype) {
           throw std::invalid_argument(
               "[result_type] At least one array or dtype is required.");
         }
-        mx::Dtype t = to_dtype(arrays_and_dtypes[0]);
-        for (size_t i = 1; i < arrays_and_dtypes.size(); ++i) {
-          t = mx::promote_types(t, to_dtype(arrays_and_dtypes[i]));
+
+        switch (scalar_kind) {
+          case ScalarKind::Complex:
+            if (!mx::issubdtype(t, mx::complexfloating)) {
+              t = mx::complex64;
+            }
+            break;
+          case ScalarKind::Float:
+            if (!mx::issubdtype(t, mx::inexact)) {
+              t = mx::float32;
+            }
+            break;
+          case ScalarKind::Int:
+            if (t == mx::bool_) {
+              t = mx::int32;
+            }
+            break;
+          case ScalarKind::Bool:
+          case ScalarKind::None:
+            break;
         }
         return t;
       },
-      nb::sig("def result_type(*arrays_and_dtypes: array | Dtype) -> Dtype"),
+      nb::sig(
+          "def result_type(*arrays_and_dtypes: array | Dtype | bool | int | float | complex) -> Dtype"),
       R"pbdoc(
         The type that results from applying type promotion to the inputs.
 
         Args:
-            *arrays_and_dtypes (array or Dtype): A variable number of arrays
-              or dtypes.
+            *arrays_and_dtypes (array, Dtype, or scalar): A variable number of
+              arrays, dtypes, or Python scalars (``bool``, ``int``, ``float``,
+              or ``complex``). At least one array or dtype must be provided.
 
         Returns:
             Dtype: The result type.
