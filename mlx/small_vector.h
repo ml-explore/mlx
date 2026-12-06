@@ -31,16 +31,8 @@
 
 #include <algorithm>
 #include <cassert>
-#include <cstddef>
-#include <cstdint>
-#include <initializer_list>
-#include <iterator>
-#include <memory>
-#include <new>
-#include <stdexcept>
 #include <type_traits>
 #include <utility>
-#include <vector>
 
 namespace mlx::core {
 
@@ -544,11 +536,5 @@ struct is_vector<std::vector<T, Allocator>> : std::true_type {};
 
 template <typename Vec>
 inline constexpr bool is_vector_v = is_vector<Vec>::value;
-
-#undef MLX_HAS_BUILTIN
-#undef MLX_HAS_ATTRIBUTE
-#undef MLX_LIKELY
-#undef MLX_UNLIKELY
-#undef MLX_NOINLINE
 
 } // namespace mlx::core
