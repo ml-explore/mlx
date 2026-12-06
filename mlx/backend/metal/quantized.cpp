@@ -2585,6 +2585,16 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   int vector_limit = transpose_ ? get_qmv_batch_limit(K, N, d) : 4;
   auto mode = quantization_mode_to_string(mode_);
 
+  // The kernels read at most B of the E matrices.
+  if (B < E) {
+    auto& enc = metal::get_command_encoder(s);
+    enc.set_input_size(w, w.data_size() / E * B);
+    enc.set_input_size(scales, scales.data_size() / E * B);
+    if (biases) {
+      enc.set_input_size(*biases, biases->data_size() / E * B);
+    }
+  }
+
   // We are walking x in order and w is also in order so we can batch up the
   // matmuls and reuse reading x and w.
   //

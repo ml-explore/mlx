@@ -94,6 +94,10 @@ class MLX_API CommandEncoder {
     return ConcurrentContext(*this);
   }
 
+  // Count only `size` elements of `a` against the buffer size limit. Call it
+  // before set_input_array when a kernel reads only part of `a`.
+  void set_input_size(const array& a, size_t size);
+
   void barrier();
   void end_encoding(bool wait_in_flight = false);
   void wait_event(Event event, uint64_t value);

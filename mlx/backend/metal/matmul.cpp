@@ -2989,6 +2989,13 @@ void GatherMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   int N = b.shape(-1);
   int K = a.shape(-1);
 
+  // The kernels read at most B of the E matrices in b.
+  int B = out.size() / M / N;
+  int E = b.size() / K / N;
+  if (B < E) {
+    compute_encoder.set_input_size(b, b.data_size() / E * B);
+  }
+
   // We are walking a in order and b is also in order so we can batch up the
   // matmuls and reuse reading a and b.
   if (M == 1 && right_sorted_ == true) {

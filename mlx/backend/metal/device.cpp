@@ -380,9 +380,7 @@ void CommandEncoder::set_input_array(
     const array& a,
     int idx,
     int64_t offset /* = 0 */) {
-  if (all_inputs_.insert(a.buffer().ptr()).second) {
-    buffer_sizes_ += a.data_size();
-  }
+  set_input_size(a, a.data_size());
 #ifndef NDEBUG
   if (a.data_shared_ptr()->is_owned()) {
     registered_data_ptrs_.push_back(a.buffer().raw_ptr());
@@ -395,6 +393,12 @@ void CommandEncoder::set_input_array(
       needs_barrier_ | (prev_outputs_.find(r_buf) != prev_outputs_.end());
   auto a_buf = static_cast<const MTL::Buffer*>(a.buffer().ptr());
   get_command_encoder()->setBuffer(a_buf, a.offset() + offset, idx);
+}
+
+void CommandEncoder::set_input_size(const array& a, size_t size) {
+  if (all_inputs_.insert(a.buffer().ptr()).second) {
+    buffer_sizes_ += size;
+  }
 }
 
 void CommandEncoder::set_output_array(
