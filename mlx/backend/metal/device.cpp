@@ -25,11 +25,18 @@
 namespace std {
 
 // Required for putting the pointer in set.
-template <class T>
+template <typename T>
 struct less<NS::SharedPtr<T>> {
   bool operator()(const NS::SharedPtr<T>& lhs, const NS::SharedPtr<T>& rhs)
       const {
     return std::less<T*>{}(lhs.get(), rhs.get());
+  }
+};
+
+template <typename T>
+struct hash<NS::SharedPtr<T>> {
+  size_t operator()(const NS::SharedPtr<T>& p) const {
+    return std::hash<T*>{}(p.get());
   }
 };
 

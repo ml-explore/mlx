@@ -166,11 +166,18 @@ class SmallVector {
     }
     size_t other_size = other.size();
     if (capacity() < other_size) {
-      // Create large-enough heap-allocated storage.
+      // Create large-enough heap-allocated storage, and only release the old
+      // one once the copy has succeeded.
+      T* storage = allocator_.allocate(other_size);
+      try {
+        std::uninitialized_copy(other.begin_, other.end_, storage);
+      } catch (...) {
+        allocator_.deallocate(storage, other_size);
+        throw;
+      }
       free_storage();
-      begin_ = allocator_.allocate(other_size);
+      begin_ = storage;
       end_of_storage_ = begin_ + other_size;
-      std::uninitialized_copy(other.begin_, other.end_, begin_);
     } else if constexpr (kHasTrivialElement) {
       std::copy(other.begin_, other.end_, begin_);
     } else {
@@ -529,11 +536,5 @@ struct is_vector<std::vector<T, Allocator>> : std::true_type {};
 
 template <typename Vec>
 inline constexpr bool is_vector_v = is_vector<Vec>::value;
-
-#undef MLX_HAS_BUILTIN
-#undef MLX_HAS_ATTRIBUTE
-#undef MLX_LIKELY
-#undef MLX_UNLIKELY
-#undef MLX_NOINLINE
 
 } // namespace mlx::core
