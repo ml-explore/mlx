@@ -1697,6 +1697,16 @@ class TestBlas(mlx_tests.MLXTestCase):
                 idx = idx[::-1]
             sub_test("4d not strided", a, fused[:, :2], idx)
 
+            # 4-D batches that collapse to one negative stride
+            fused = mx.random.normal((2, 2, K, N), dtype=dtype)
+            sub_test("4d fully reversed", a, fused[::-1, ::-1])
+            fused = mx.random.normal((2, 2, N, K), dtype=dtype)
+            bt = fused[::-1, ::-1].swapaxes(-1, -2)
+            sub_test("4d fully reversed transposed", a, bt)
+            x = mx.random.normal((2, 4, M, K), dtype=dtype)
+            bt = mx.random.normal((E, N, K), dtype=dtype).swapaxes(-1, -2)
+            sub_test("a 4d fully reversed", x[::-1, ::-1], bt, rhs.reshape(2, 4))
+
             # One matrix broadcast over the experts (batch stride 0)
             w = mx.random.normal((1, K, N), dtype=dtype)
             sub_test("broadcast", a, mx.broadcast_to(w, (E, K, N)))
@@ -1757,16 +1767,25 @@ class TestBlas(mlx_tests.MLXTestCase):
             )
 
     def test_matmul_negative_batch_strides(self):
-        # 2-D batches with a negative outer stride, against numpy.
+        # Batches with a negative stride on the outer axis, on the innermost
+        # axis or on the only axis, against numpy.
         np.random.seed(0)
+        views = {
+            "outer": lambda x: x[::-1, ::2],
+            "inner": lambda x: x[::2, ::-1],
+            "3d": lambda x: x[0, ::-1],
+        }
 
-        def arr(*shape):
-            x = np.random.normal(size=shape).astype(np.float32)
-            return mx.array(x)[::-1, ::2]
+        shapes = ((1, 64, 32), (4, 64, 32), (16, 64, 32), (16, 64, 1))
+        for view, (M, K, N), b_transposed in product(views, shapes, (False, True)):
+            with self.subTest(view=view, M=M, K=K, N=N, b_transposed=b_transposed):
 
-        for M, K, N in ((1, 64, 32), (4, 64, 32), (16, 64, 32), (16, 64, 1)):
-            with self.subTest(M=M, K=K, N=N):
-                a, b, c = arr(4, 4, M, K), arr(4, 4, K, N), arr(4, 4, M, N)
+                def arr(*shape):
+                    x = np.random.normal(size=(4, 4) + shape).astype(np.float32)
+                    return views[view](mx.array(x))
+
+                a, c = arr(M, K), arr(M, N)
+                b = arr(N, K).swapaxes(-1, -2) if b_transposed else arr(K, N)
                 a_np, b_np, c_np = (np.array(x) for x in (a, b, c))
                 self.assertTrue(
                     np.allclose(np.array(a @ b), a_np @ b_np, rtol=1e-4, atol=1e-4)
@@ -1781,27 +1800,44 @@ class TestBlas(mlx_tests.MLXTestCase):
                 )
 
     def test_block_masked_mm_negative_batch_strides(self):
+        # Operands with negative or broadcast (zero) batch strides and a
+        # reversed batch of masks, against numpy. Each matrix of the batch has
+        # its own operand masks.
         np.random.seed(0)
         bs, K, N = 32, 64, 64
 
-        def arr(*shape):
-            x = np.random.normal(size=shape).astype(np.float32)
-            return mx.array(x)[::-1, ::2]
+        def dense(*shape):
+            return mx.array(np.random.normal(size=shape).astype(np.float32))
 
-        def mask(*shape):
-            return mx.array(np.random.uniform(size=shape) < 0.6)[::-1, ::2]
+        def arr(*shape):
+            return dense(*shape)[::-1, ::2]
+
+        def mask(dtype, *shape):
+            u = np.random.uniform(size=shape)
+            m = u < 0.6 if dtype == mx.bool_ else np.where(u < 0.6, u, 0)
+            return mx.array(m).astype(dtype)[::-1, ::2]
 
         def expand(m, rows, cols):
             m = np.repeat(np.repeat(np.array(m), bs, axis=-2), bs, axis=-1)
             return m[..., :rows, :cols]
 
-        for M in (1, 64):
-            with self.subTest(M=M):
+        layouts = {
+            "reversed": lambda M: (arr(4, 4, M, K), arr(4, 4, K, N)),
+            "a transposed reversed": lambda M: (
+                arr(4, 4, K, M).swapaxes(-1, -2),
+                dense(4, 2, K, N),
+            ),
+            "a broadcast": lambda M: (dense(M, K), dense(4, 2, K, N)),
+            "b broadcast": lambda M: (dense(4, 2, M, K), dense(K, N)),
+            "b fully reversed": lambda M: (dense(4, 2, M, K), dense(4, 2, K, N)[::-1]),
+        }
+        for M, layout, mask_dtype in product((1, 64), layouts, (mx.bool_, mx.float32)):
+            with self.subTest(M=M, layout=layout, mask_dtype=mask_dtype):
                 tm = (M + bs - 1) // bs
-                a, b = arr(4, 4, M, K), arr(4, 4, K, N)
-                out_mask = mask(4, 4, tm, N // bs)
-                lhs_mask = mask(4, 4, tm, K // bs)
-                rhs_mask = mask(4, 4, K // bs, N // bs)
+                a, b = layouts[layout](M)
+                out_mask = mask(mask_dtype, 4, 4, tm, N // bs)
+                lhs_mask = mask(mask_dtype, 4, 4, tm, K // bs)
+                rhs_mask = mask(mask_dtype, 4, 4, K // bs, N // bs)
                 out = mx.block_masked_mm(a, b, bs, out_mask, lhs_mask, rhs_mask)
                 a_np = np.array(a) * expand(lhs_mask, M, K)
                 b_np = np.array(b) * expand(rhs_mask, K, N)

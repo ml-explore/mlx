@@ -107,7 +107,7 @@ __global__ void gemv_batched(
   if (batch_idx >= batch_size) {
     return;
   }
-  auto [vec_offset, mat_offset] = elem_to_loc(
+  auto [vec_offset, mat_offset] = elem_to_loc<int64_t>(
       batch_idx,
       batch_shape.data(),
       vec_batch_strides.data(),
@@ -145,7 +145,7 @@ __global__ void gemv_gather(
   }
   uint32_t index_mat, index_vec;
   if (index_batch_ndim > 1) {
-    auto [mat_idx_offset, vec_idx_offset] = elem_to_loc(
+    auto [mat_idx_offset, vec_idx_offset] = elem_to_loc<int64_t>(
         indices_idx,
         index_shape.data(),
         mat_index_strides.data(),
@@ -160,7 +160,7 @@ __global__ void gemv_gather(
 
   int64_t mat_offset;
   if (mat_batch_ndim > 1) {
-    mat_offset = elem_to_loc(
+    mat_offset = elem_to_loc<int64_t>(
         index_mat,
         mat_batch_shape.data(),
         mat_batch_strides.data(),
@@ -171,7 +171,7 @@ __global__ void gemv_gather(
 
   int64_t vec_offset;
   if (vec_batch_ndim > 1) {
-    vec_offset = elem_to_loc(
+    vec_offset = elem_to_loc<int64_t>(
         index_vec,
         vec_batch_shape.data(),
         vec_batch_strides.data(),
