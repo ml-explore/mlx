@@ -1,5 +1,6 @@
 # Copyright © 2023 Apple Inc.
 
+import json
 import os
 import platform
 import struct
@@ -257,6 +258,54 @@ class TestLoad(mlx_tests.MLXTestCase):
                         self.assertTrue(
                             mx.array_equal(load_dict["test"], save_dict["test"])
                         )
+
+    def test_save_safetensors_aligns_arrays(self):
+        arrays = {
+            "a": mx.ones((3,), dtype=mx.uint8),
+            "b": mx.ones((3,), dtype=mx.bfloat16),
+            "c": mx.ones((3,), dtype=mx.float32),
+            "d": mx.ones((1,), dtype=mx.int64),
+            "e": mx.ones((5,), dtype=mx.bool_),
+            "f": mx.ones((0,), dtype=mx.float16),
+            "g": mx.ones((5,), dtype=mx.int16),
+        }
+        save_file = os.path.join(self.test_dir, "aligned.safetensors")
+        reordered_file = os.path.join(self.test_dir, "reordered.safetensors")
+
+        # Headers of every length modulo 8, so none is aligned by chance.
+        for length in range(8):
+            metadata = {"note": "x" * length}
+            mx.save_safetensors(save_file, arrays, metadata)
+            with open(save_file, "rb") as f:
+                contents = f.read()
+            (header_len,) = struct.unpack("<Q", contents[:8])
+            start = 8 + header_len
+            self.assertEqual(start % 8, 0)
+
+            # Packed without gaps, as the format requires, and each array
+            # aligned to its element size in the file.
+            header = json.loads(contents[8:start])
+            del header["__metadata__"]
+            end = 0
+            spans = sorted(header.items(), key=lambda e: e[1]["data_offsets"])
+            for key, entry in spans:
+                begin, stop = entry["data_offsets"]
+                self.assertEqual(begin, end)
+                self.assertEqual((start + begin) % arrays[key].itemsize, 0, key)
+                end = stop
+            self.assertEqual(start + end, len(contents))
+
+            # The same arrays give the same file, whatever their order.
+            reordered = dict(reversed(arrays.items()))
+            mx.save_safetensors(reordered_file, reordered, metadata)
+            with open(reordered_file, "rb") as f:
+                self.assertEqual(f.read(), contents)
+
+            loaded, loaded_metadata = mx.load(save_file, return_metadata=True)
+            self.assertEqual(loaded_metadata, metadata)
+            for key, array in arrays.items():
+                self.assertEqual(loaded[key].dtype, array.dtype)
+                self.assertTrue(mx.array_equal(loaded[key], array), key)
 
     @unittest.skipIf(platform.system() == "Windows", "GGUF is disabled on Windows")
     def test_save_and_load_gguf(self):
