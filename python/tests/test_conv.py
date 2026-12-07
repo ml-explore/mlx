@@ -1653,6 +1653,24 @@ class TestConv(mlx_tests.MLXTestCase):
         for i in range(3):
             self.assertTrue(np.array_equal(gemm[i], single[0]))
 
+    def test_conv2d_winograd_asymmetric_padding(self):
+        # Large enough for Winograd. 68 - 2 is a multiple of 6, so with no low
+        # padding any high padding needs one more tile.
+        np.random.seed(0)
+        x = mx.array(np.random.normal(size=(1, 68, 68, 32)).astype(np.float32))
+        w = mx.array((np.random.normal(size=(224, 3, 3, 32)) * 0.05).astype(np.float32))
+        for lo, hi in (
+            ([0, 0], [1, 1]),
+            ([0, 0], [0, 2]),
+            ([1, 0], [2, 1]),
+            # Low padding only must still work.
+            ([2, 2], [0, 0]),
+        ):
+            with self.subTest(lo=lo, hi=hi):
+                y = mx.conv_general(x, w, padding=(lo, hi))
+                y_cpu = mx.conv_general(x, w, padding=(lo, hi), stream=mx.cpu)
+                self.assertTrue(mx.allclose(y, y_cpu, atol=1e-3))
+
     def test_conv2d_large_filter_small_channels(self):
         x = mx.random.normal(shape=(1, 181, 181, 1))
         w = mx.random.normal(shape=(1, 182, 182, 1))
@@ -1685,6 +1703,21 @@ class TestConv(mlx_tests.MLXTestCase):
                     f"3D small-kd mismatch T{T} H{H} W{W} "
                     f"C{Cin}->{Cout} k{kd}{kh}{kw} flip={flip}",
                 )
+
+        # Depth padding at the end must not read past the end of the input.
+        # x is a view of a larger buffer, so the NaNs after it show an over-read.
+        D, H, W, C, kd = 4, 4, 4, 16, 3
+        size = D * H * W * C
+        storage = mx.concatenate([mx.ones(size), mx.full((size,), float("nan"))])
+        x = storage[:size].reshape(1, D, H, W, C)
+        w = mx.ones((C, kd, 1, 1, C))
+        for hi in (1, 2):
+            y = mx.conv_general(x, w, padding=([0, 0, 0], [hi, 0, 0]))
+            taps = [min(kd, D - t) for t in range(y.shape[1])]
+            expected = C * mx.array(taps, dtype=mx.float32)
+            self.assertEqualArray(
+                y, mx.broadcast_to(expected[:, None, None, None], y.shape)
+            )
 
     def test_grouped_conv_padding_stays_in_output(self):
         # groups takes the direct CPU kernel. Padding taller than the output
