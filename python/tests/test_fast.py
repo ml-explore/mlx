@@ -1390,33 +1390,36 @@ class TestFast(mlx_tests.MLXTestCase):
             header = root / "cache_value.h"
             header.write_text("#define CACHE_VALUE 2.0f\n")
             cache = root / "ptx_\U0001f4be"
-            env = dict(os.environ, MLX_PTX_CACHE_DIR=str(cache))
+            env = dict(
+                os.environ,
+                MLX_PTX_CACHE_DIR=str(cache),
+                MLX_CUDA_CACHE_CUSTOM_KERNELS="1",
+            )
 
             def command(call="check_kernel()"):
                 return [sys.executable, "-c", code + call, header.as_posix()]
 
-            def run(call="check_kernel()", enabled="1"):
+            # Each disk-cache check starts with an empty in-memory JIT cache.
+            def run(call="check_kernel()"):
                 result = subprocess.run(
                     command(call),
-                    env=dict(env, MLX_CUDA_CACHE_CUSTOM_KERNELS=enabled),
+                    env=env,
                     capture_output=True,
                     text=True,
                     timeout=90,
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
 
-            run(enabled="0")
-            self.assertFalse(list(cache.rglob("custom_kernel*.ptx")))
             run(
                 textwrap.dedent(
                     """
-                    check_kernel("before_scope")
-                    with mx.config.scoped_update(MLX_CUDA_CACHE_CUSTOM_KERNELS=1):
-                        check_kernel()
-                    check_kernel("after_scope")
+                    with mx.config.scoped_update(MLX_CUDA_CACHE_CUSTOM_KERNELS=0):
+                        check_kernel("before_scope")
+                        with mx.config.scoped_update(MLX_CUDA_CACHE_CUSTOM_KERNELS=1):
+                            check_kernel()
+                        check_kernel("after_scope")
                     """
-                ),
-                enabled="0",
+                )
             )
             files = list(cache.rglob("custom_kernel*.ptx"))
             self.assertEqual(len(files), 1)
@@ -1458,7 +1461,7 @@ class TestFast(mlx_tests.MLXTestCase):
             processes = [
                 subprocess.Popen(
                     command(),
-                    env=dict(env, MLX_CUDA_CACHE_CUSTOM_KERNELS="1"),
+                    env=env,
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                     text=True,
