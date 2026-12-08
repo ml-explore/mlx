@@ -121,12 +121,12 @@ void CommonAllocator::free(Buffer buffer) {
   std::unique_lock lk(mutex_);
   active_memory_ -= sz;
 
-  if (sz > 0 && buffer_cache_.cache_size() + sz <= cache_limit_) {
-    buffer_cache_.recycle_to_cache(buffer.ptr());
-  } else {
-    lk.unlock();
-    std::free(buffer.ptr());
+  if (sz > 0 && buffer_cache_.cache_size() + sz <= cache_limit_ &&
+      buffer_cache_.recycle_to_cache(buffer.ptr())) {
+    return;
   }
+  lk.unlock();
+  std::free(buffer.ptr());
 }
 
 size_t CommonAllocator::size(Buffer buffer) const {
