@@ -153,8 +153,7 @@ template <
     short reduction_dim,
     short tgp_size,
     short group_size,
-    short bits,
-    bool has_global_scale = false>
+    short bits>
 struct QuantizedBlockLoader {
   MLX_MTL_CONST short pack_factor = get_pack_factor<8, bits>();
   MLX_MTL_CONST short bytes_per_pack = get_bytes_per_pack();
@@ -185,9 +184,6 @@ struct QuantizedBlockLoader {
   threadgroup T* dst;
   const device uint8_t* src;
   const device uint8_t* scales;
-  // nvfp4 tensor scale, folded into the group scale as fp_dequantize does.
-  // Kept in float: it is ~1e-5, so in fp16 small scales lose most bits.
-  float inv_scale_enc = 1.0f;
 
   QuantizedBlockLoader(
       const device uint8_t* src_,
@@ -195,8 +191,7 @@ struct QuantizedBlockLoader {
       const int src_ld_,
       threadgroup T* dst_,
       ushort simd_group_id [[simdgroup_index_in_threadgroup]],
-      ushort simd_lane_id [[thread_index_in_simdgroup]],
-      const device float* global_scale = nullptr) thread
+      ushort simd_lane_id [[thread_index_in_simdgroup]]) thread
       : src_ld(src_ld_),
         tile_stride(
             reduction_dim ? BCOLS_PACKED* bytes_per_pack
@@ -211,19 +206,14 @@ struct QuantizedBlockLoader {
             bj * bytes_per_pack),
         scales(
             scales_ + bi * src_ld / group_size +
-            (bj * pack_factor) / group_size) {
-    if constexpr (has_global_scale) {
-      inv_scale_enc = *global_scale / (F8E4M3_MAX * F4E2M1_MAX);
-    }
-  }
+            (bj * pack_factor) / group_size) {}
 
   void load_unsafe() const thread {
     if (BCOLS_PACKED * BROWS < tgp_size && bi >= BROWS) {
       return;
     }
 
-    float scale =
-        float(dequantize_scale<T, group_size>(*scales)) * inv_scale_enc;
+    float scale = float(dequantize_scale<T, group_size>(*scales));
     for (int i = 0; i < n_reads; i++) {
       dequantize<T, bits>(
           src[i * bytes_per_pack], scale, dst + i * pack_factor);
@@ -242,8 +232,7 @@ struct QuantizedBlockLoader {
       return;
     }
 
-    float scale =
-        float(dequantize_scale<T, group_size>(*scales)) * inv_scale_enc;
+    float scale = float(dequantize_scale<T, group_size>(*scales));
     for (int i = 0; i < n_reads; i++) {
       dequantize<T, bits>(
           src[i * bytes_per_pack], scale, dst + i * pack_factor);
@@ -298,16 +287,13 @@ struct Fp4HalfLoader {
       const int src_ld_,
       threadgroup half* dst_,
       ushort simd_group_id [[simdgroup_index_in_threadgroup]],
-      ushort simd_lane_id [[thread_index_in_simdgroup]],
-      const device float* global_scale = nullptr) thread
+      ushort simd_lane_id [[thread_index_in_simdgroup]]) thread
       : src_ld(src_ld_),
         bi(n_reads*(simd_group_id * 32 + simd_lane_id) / BCOLS_PACKED),
         bj((n_reads * (simd_group_id * 32 + simd_lane_id)) % BCOLS_PACKED),
         dst(dst_ + bi * dst_ld + 2 * bj),
         src(src_ + bi * src_ld / 2 + bj),
-        scales(scales_ + bi * src_ld / group_size + 2 * bj / group_size) {
-    (void)global_scale;
-  }
+        scales(scales_ + bi * src_ld / group_size + 2 * bj / group_size) {}
 
   void load_unsafe() const thread {
     const half2 s = half2(dequantize_scale<half, group_size>(*scales));
@@ -350,7 +336,7 @@ struct Fp4HalfLoader {
 
 // Use Fp4HalfLoader when dequantizing fp4 into half. Also use it for
 // dequantizing nvfp4 into bfloat16, which has no loss.
-template <typename T, int group_size, int bits, bool has_global_scale = false>
+template <typename T, int group_size, int bits>
 inline constexpr bool use_fp4_half_loader() {
   return (metal::is_same_v<T, half> && bits == 4) ||
       (metal::is_same_v<T, bfloat16_t> && bits == 4 && group_size == 16);
@@ -966,8 +952,7 @@ METAL_FUNC void fp_qmm_t_impl(
           1,
           WM * WN * SIMD_SIZE,
           group_size,
-          bits,
-          false>>;
+          bits>>;
 
   // Set the block
   const int K_w = K * bytes_per_pack / pack_factor;
@@ -1123,8 +1108,7 @@ METAL_FUNC void fp_qmm_n_impl(
       0,
       WM * WN * SIMD_SIZE,
       group_size,
-      bits,
-      false>;
+      bits>;
 
   auto wl = (const device uint8_t*)w;
 
@@ -1910,7 +1894,7 @@ template <
 
   constexpr int BK_padded = (BK + 16 / sizeof(T));
   using TW = metal::conditional_t<
-      use_fp4_half_loader<T, group_size, bits, has_global_scale>(),
+      use_fp4_half_loader<T, group_size, bits>(),
       half,
       T>;
 
@@ -2335,7 +2319,7 @@ template <
   constexpr int pack_factor = get_pack_factor<8, bits>();
   constexpr int bytes_per_pack = get_bytes_per_pack();
   using TW = metal::conditional_t<
-      use_fp4_half_loader<T, group_size, bits, has_global_scale>(),
+      use_fp4_half_loader<T, group_size, bits>(),
       half,
       T>;
 
@@ -2511,8 +2495,7 @@ template <
       transpose,
       WM * WN * SIMD_SIZE,
       group_size,
-      bits,
-      has_global_scale>;
+      bits>;
 
   threadgroup T Xs[BM * BK_padded];
   threadgroup T Ws[transpose ? BN * BK_padded : BK * BN_padded];
@@ -2563,8 +2546,7 @@ template <
       transpose ? K : N,
       Ws,
       simd_group_id,
-      simd_lane_id,
-      global_scale + group);
+      simd_lane_id);
 
   // Tile aligned so check outside of the hot loop
   if (tgp_bm == BM && (align_N || tgp_bn == BN)) {
@@ -2573,7 +2555,6 @@ template <
       threadgroup_barrier(mem_flags::mem_threadgroup);
       gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
     }
-    mma_op.store_result(y, N);
   }
 
   // Tile partially aligned check rows
@@ -2584,7 +2565,6 @@ template <
       threadgroup_barrier(mem_flags::mem_threadgroup);
       gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
     }
-    mma_op.store_result_safe(y, N, short2(BN, tgp_bm));
   }
 
   // Tile partially aligned check cols
@@ -2595,7 +2575,6 @@ template <
       threadgroup_barrier(mem_flags::mem_threadgroup);
       gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
     }
-    mma_op.store_result_safe(y, N, short2(tgp_bn, BM));
   }
 
   // Nothing aligned so check both rows and cols
@@ -2606,7 +2585,24 @@ template <
       threadgroup_barrier(mem_flags::mem_threadgroup);
       gemm_loop_finalize(Xs, Ws, mma_op, loader_x, loader_w, tile_x, tile_w);
     }
-    mma_op.store_result_safe(y, N, short2(tgp_bn, tgp_bm));
+  }
+
+  if constexpr (has_global_scale) {
+    const float inv_scale_enc =
+        global_scale[group] / (F8E4M3_MAX * F4E2M1_MAX);
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < decltype(mma_op.Ctile)::kElemsPerTile; i++) {
+      mma_op.Ctile.elems()[i] *= inv_scale_enc;
+    }
+  }
+
+  if (tgp_bm == BM && (align_N || tgp_bn == BN)) {
+    mma_op.store_result(y, N);
+  } else {
+    mma_op.store_result_safe(
+        y,
+        N,
+        short2((align_N || tgp_bn == BN) ? BN : tgp_bn, tgp_bm));
   }
 }
 
