@@ -24,6 +24,7 @@ class MeshGroup : public Group {
       int rank,
       const std::vector<std::vector<std::string>>& device_names,
       SideChannel sc);
+  ~MeshGroup();
 
   int rank() override {
     return rank_;

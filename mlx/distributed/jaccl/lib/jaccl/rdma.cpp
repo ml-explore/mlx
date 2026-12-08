@@ -130,13 +130,19 @@ Connection::Connection(Connection&& c) : Connection(nullptr) {
   std::swap(last_query_, c.last_query_);
 }
 
-Connection::~Connection() {
+void Connection::destroy_queues() {
   if (queue_pair != nullptr) {
     ibv().destroy_qp(queue_pair);
+    queue_pair = nullptr;
   }
   if (completion_queue != nullptr) {
     ibv().destroy_cq(completion_queue);
+    completion_queue = nullptr;
   }
+}
+
+Connection::~Connection() {
+  destroy_queues();
   if (protection_domain != nullptr) {
     ibv().dealloc_pd(protection_domain);
   }

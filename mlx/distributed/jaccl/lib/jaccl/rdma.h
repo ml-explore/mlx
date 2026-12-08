@@ -53,6 +53,13 @@ inline std::pair<int, int64_t> buffer_size_from_message(int64_t msg) {
   return {0, FRAME_SIZE};
 }
 
+inline bool supports_large_rdma_buffers() {
+  if (__builtin_available(macOS 26.3, iOS 26.3, tvOS 26.3, visionOS 26.3, *)) {
+    return true;
+  }
+  return false;
+}
+
 } // namespace
 
 namespace jaccl {
@@ -135,6 +142,19 @@ class SharedBuffer {
     return entry;
   }
 
+  ibv_sge to_scatter_gather_entry(
+      ibv_pd* protection_domain,
+      size_t n_bytes) const {
+    if (n_bytes > num_bytes_) {
+      throw std::runtime_error("[jaccl] Transfer length exceeds buffer size");
+    }
+    ibv_sge entry;
+    entry.addr = reinterpret_cast<uintptr_t>(data_);
+    entry.length = static_cast<uint32_t>(n_bytes);
+    entry.lkey = local_key(protection_domain);
+    return entry;
+  }
+
   template <typename T>
   T* data() {
     return static_cast<T*>(data_);
@@ -184,6 +204,7 @@ struct Connection {
   Connection& operator=(Connection&) = delete;
 
   ~Connection();
+  void destroy_queues();
   void allocate_protection_domain();
   void create_completion_queue(int num_entries);
   void create_queue_pair();
@@ -217,12 +238,56 @@ struct Connection {
     }
   }
 
+  void post_send(
+      const SharedBuffer& buff,
+      size_t n_bytes,
+      uint64_t work_request_id) {
+    throw_if_failed();
+
+    ibv_send_wr work_request, *bad_work_request;
+
+    auto entry = buff.to_scatter_gather_entry(protection_domain, n_bytes);
+    work_request.wr_id = work_request_id;
+    work_request.sg_list = &entry;
+    work_request.num_sge = 1;
+    work_request.opcode = IBV_WR_SEND;
+    work_request.send_flags = IBV_SEND_SIGNALED;
+    work_request.next = nullptr;
+
+    if (int status =
+            ibv_post_send(queue_pair, &work_request, &bad_work_request);
+        status != 0) {
+      fail("Send failed with error code " + std::to_string(status));
+    }
+  }
+
   void post_recv(const SharedBuffer& buff, uint64_t work_request_id) {
     throw_if_failed();
 
     ibv_recv_wr work_request, *bad_work_request;
 
     auto entry = buff.to_scatter_gather_entry(protection_domain);
+    work_request.wr_id = work_request_id;
+    work_request.sg_list = &entry;
+    work_request.num_sge = 1;
+    work_request.next = nullptr;
+
+    if (int status =
+            ibv_post_recv(queue_pair, &work_request, &bad_work_request);
+        status != 0) {
+      fail("Recv failed with error code " + std::to_string(status));
+    }
+  }
+
+  void post_recv(
+      const SharedBuffer& buff,
+      size_t n_bytes,
+      uint64_t work_request_id) {
+    throw_if_failed();
+
+    ibv_recv_wr work_request, *bad_work_request;
+
+    auto entry = buff.to_scatter_gather_entry(protection_domain, n_bytes);
     work_request.wr_id = work_request_id;
     work_request.sg_list = &entry;
     work_request.num_sge = 1;

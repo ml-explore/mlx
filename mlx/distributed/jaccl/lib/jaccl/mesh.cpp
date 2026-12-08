@@ -43,8 +43,31 @@ MeshGroup::MeshGroup(
   // Create the mesh implementation objects
   for (int w = 0; w < n_wires_; w++) {
     meshes_.emplace_back(
-        rank_, size_, connections_[w], buffers_[w], scatter_buffers_[w]);
+        rank_,
+        size_,
+        connections_[w],
+        buffers_[w],
+        scatter_buffers_[w],
+        n_wires_);
   }
+}
+
+MeshGroup::~MeshGroup() {
+  // Stop wide reduction workers before tearing down any RDMA resources.
+  for (auto& mesh : meshes_) {
+    mesh.stop_workers();
+  }
+  // Destroy QPs and CQs before deregistering MRs so no QP still references a
+  // freed memory region; connections_'s destructor then deallocates PDs and
+  // closes devices after all buffers have deregistered.
+  for (auto& wire : connections_) {
+    for (auto& conn : wire) {
+      conn.destroy_queues();
+    }
+  }
+  meshes_.clear();
+  scatter_buffers_.clear();
+  buffers_.clear();
 }
 
 void MeshGroup::initialize() {
@@ -198,7 +221,12 @@ void MeshGroup::all_gather(const void* input, void* output, size_t n_bytes) {
   auto in_ptr = static_cast<const char*>(input);
   auto out_ptr = static_cast<char*>(output);
   split_wires(n_bytes, n_bytes, [&](int w, int64_t offset, int64_t n) {
-    meshes_[w].all_gather(in_ptr + offset, out_ptr + offset, n, n_bytes);
+    if (static_cast<size_t>(n) >= WIDE_MIN_BYTES &&
+        supports_large_rdma_buffers()) {
+      meshes_[w].wide_all_gather(in_ptr + offset, out_ptr + offset, n, n_bytes);
+    } else {
+      meshes_[w].all_gather(in_ptr + offset, out_ptr + offset, n, n_bytes);
+    }
   });
 }
 
@@ -252,7 +280,16 @@ void MeshGroup::all_reduce(
   auto out_ptr = static_cast<T*>(output);
   int64_t count = n_bytes / sizeof(T);
   split_wires(n_bytes, count, [&](int w, int64_t offset, int64_t n) {
-    if (size_ > 2 && n * sizeof(T) > 32 * 1024) {
+    size_t wire_bytes = static_cast<size_t>(n) * sizeof(T);
+    if (wire_bytes >= WIDE_MIN_BYTES && supports_large_rdma_buffers()) {
+      if (size_ > 2) {
+        meshes_[w].wide_all_reduce_scatter_gather(
+            in_ptr + offset, out_ptr + offset, n, reduce_op);
+      } else {
+        meshes_[w].wide_all_reduce(
+            in_ptr + offset, out_ptr + offset, n, reduce_op);
+      }
+    } else if (size_ > 2 && wire_bytes > 32 * 1024) {
       // Large messages are bandwidth bound so use the reduce scatter + all
       // gather path which moves size_x less data per link than the fully
       // connected all_reduce.
@@ -278,8 +315,14 @@ void MeshGroup::reduce_scatter(
   auto out_ptr = static_cast<T*>(output);
   int64_t count = n_bytes / sizeof(T);
   split_wires(n_bytes, count, [&](int w, int64_t offset, int64_t n) {
-    meshes_[w].sum_scatter(
-        in_ptr + offset, out_ptr + offset, n, count, reduce_op);
+    if (static_cast<size_t>(n) * sizeof(T) >= WIDE_MIN_BYTES &&
+        supports_large_rdma_buffers()) {
+      meshes_[w].wide_sum_scatter(
+          in_ptr + offset, out_ptr + offset, n, count, reduce_op);
+    } else {
+      meshes_[w].sum_scatter(
+          in_ptr + offset, out_ptr + offset, n, count, reduce_op);
+    }
   });
 }
 
