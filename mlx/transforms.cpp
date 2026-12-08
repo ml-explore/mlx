@@ -564,7 +564,11 @@ std::pair<std::vector<array>, std::vector<array>> vjp(
     auto& o = outputs[out_idx];
     auto s = o.has_primitive() ? o.primitive().stream()
                                : default_stream(default_device());
-    cotan_map.insert({o.id(), astype(cotans[cotan_idx], o.dtype(), s)});
+    auto cotan = astype(cotans[cotan_idx], o.dtype(), s);
+    auto [it, inserted] = cotan_map.try_emplace(o.id(), cotan);
+    if (!inserted) {
+      it->second = add(it->second, cotan, s);
+    }
   }
   for (auto it = tape.rbegin(); it != tape.rend(); ++it) {
     auto& a = *it;

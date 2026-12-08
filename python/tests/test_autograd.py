@@ -1938,6 +1938,25 @@ class TestAutograd(mlx_tests.MLXTestCase):
                     gc.collect()
                     self.assertIsNone(ref())
 
+    def test_vjp_repeated_outputs(self):
+        def square(x, mixed=False):
+            y = x * x
+            return (y, mx.stop_gradient(y), 2 * x, y) if mixed else (y, y)
+
+        for dtype in (mx.float32, mx.float16, mx.bfloat16):
+            x = mx.array(3.0, dtype)
+            a, b = mx.array(2.0), mx.array(5.0, dtype)
+            cases = (
+                (square, [a, b], 42.0),
+                (lambda x: (x, x), [a, b], 7.0),
+                (lambda x: square(x, mixed=True), [a, mx.array(3.0), b], 48.0),
+            )
+            for f, seeds, expected in cases:
+                with self.subTest(dtype=dtype, expected=expected):
+                    _, (dx,) = mx.vjp(f, [x], seeds)
+                    self.assertEqual(dx.dtype, dtype)
+                    self.assertEqual(dx.item(), expected)
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()
