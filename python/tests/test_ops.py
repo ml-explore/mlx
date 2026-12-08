@@ -846,9 +846,7 @@ class TestOps(mlx_tests.MLXTestCase):
             self.assertTrue(
                 np.array_equal(np.array(mx.moveaxis(x, src, dst)), expected)
             )
-            self.assertTrue(
-                np.array_equal(np.array(x.moveaxis(src, dst)), expected)
-            )
+            self.assertTrue(np.array_equal(np.array(x.moveaxis(src, dst)), expected))
 
         # 0-D array with empty sequences
         x0 = mx.array(1.0)
