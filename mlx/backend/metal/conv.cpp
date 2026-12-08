@@ -49,12 +49,9 @@ inline int max_unfold_rows(metal::Device& d, size_t row_bytes, int total_rows) {
 }
 
 inline auto winograd_padded_size(const MLXConvParams<2>& conv_params) {
-  int64_t pad_h = static_cast<int64_t>(conv_params.iS[0]) +
-      2 * static_cast<int64_t>(conv_params.pad[0]);
-  int64_t pad_w = static_cast<int64_t>(conv_params.iS[1]) +
-      2 * static_cast<int64_t>(conv_params.pad[1]);
-  int padded_h = safe_cast(6 * ceildiv(pad_h - 2, 6) + 2, "conv");
-  int padded_w = safe_cast(6 * ceildiv(pad_w - 2, 6) + 2, "conv");
+  // pad has only the low padding, so size the buffer from the output tiles.
+  int padded_h = safe_cast(6 * ceildiv(conv_params.oS[0], 6) + 2, "conv");
+  int padded_w = safe_cast(6 * ceildiv(conv_params.oS[1], 6) + 2, "conv");
   return std::make_tuple(padded_h, padded_w);
 }
 
@@ -1061,12 +1058,13 @@ void dispatch_conv_3D_gpu(
         s, d, in, wt, out, conv_params, copies);
   }
 
-  // Decompose 3D conv to per-frame 2D convs
+  // Decompose 3D conv to per-frame 2D convs when there is no depth padding.
+  // pad has only the low padding, so check the output depth.
   constexpr int kSmallKdLimit3D = 7;
   if (is_idil_one && mod16_channels && conv_params.groups == 1 &&
       conv_params.N == 1 && conv_params.wS[0] <= kSmallKdLimit3D &&
       conv_params.str[0] == 1 && conv_params.kdil[0] == 1 &&
-      conv_params.pad[0] == 0) {
+      conv_params.oS[0] == conv_params.iS[0] - conv_params.wS[0] + 1) {
     return small_kd_conv_3D_gpu(s, d, in, wt, out, conv_params, copies);
   }
 
