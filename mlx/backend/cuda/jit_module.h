@@ -111,8 +111,7 @@ class JitModule {
       const std::string& ptx,
       const std::vector<std::pair<std::string, std::string>>& ptx_kernels,
       bool from_cache);
-  std::unique_ptr<std::remove_pointer_t<CUmodule>, decltype(&cuModuleUnload)>
-      module_{nullptr, cuModuleUnload};
+  CudaHandle<CUmodule, cuModuleUnload> module_;
   std::unordered_map<std::string, std::tuple<CUfunction, bool, uint32_t>>
       kernels_;
 };
