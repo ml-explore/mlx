@@ -3937,6 +3937,12 @@ array take_along_axis(
   auto inputs =
       broadcast_arrays({a, indices}, std::vector<int>{axis - int(a.ndim())}, s);
 
+  // Check after the broadcast because another axis can make the indices empty
+  if (a.shape(axis) == 0 && inputs[1].size() != 0) {
+    throw std::invalid_argument(
+        "[take_along_axis] Cannot do a non-empty take from an empty axis.");
+  }
+
   auto out_shape = inputs[1].shape();
   return array(
       std::move(out_shape),
@@ -3964,10 +3970,6 @@ array scatter_axis(
     throw std::invalid_argument(msg.str());
   }
 
-  if (a.size() == 0) {
-    return a;
-  }
-
   auto upd = astype(values, a.dtype(), s);
 
   // Squeeze leading singletons out of update
@@ -3982,6 +3984,15 @@ array scatter_axis(
 
   // Broadcast src, indices, values while ignoring the take axis
   inputs = broadcast_arrays(inputs, {axis - int(a.ndim())}, s);
+
+  // Check after the broadcast because another axis can make the indices empty
+  if (a.shape(axis) == 0 && inputs[1].size() != 0) {
+    throw std::invalid_argument(
+        prefix + " Cannot do a non-empty scatter into an empty axis.");
+  }
+  if (a.size() == 0) {
+    return a;
+  }
 
   auto out_shape = inputs[0].shape();
   return array(

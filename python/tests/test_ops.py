@@ -1703,6 +1703,19 @@ class TestOps(mlx_tests.MLXTestCase):
             out_mlx = mx.take_along_axis(a_mlx, mx.reshape(idx_mlx, shape), axis=ax)
             self.assertTrue(np.array_equal(out_np, np.array(out_mlx)))
 
+        # Take along an empty axis works only with empty indices
+        a = mx.zeros((3, 0))
+        with self.assertRaises(ValueError):
+            mx.take_along_axis(a, mx.zeros((3, 2), mx.int32), axis=1)
+        with self.assertRaises(ValueError):
+            mx.take_along_axis(a, mx.zeros((2,), mx.int32), axis=None)
+        out = mx.take_along_axis(a, mx.zeros((3, 0), mx.int32), axis=1)
+        mx.eval(out)
+        self.assertEqual(out.shape, (3, 0))
+        out = mx.take_along_axis(mx.zeros((0, 0)), mx.zeros((1, 2), mx.int32), axis=1)
+        mx.eval(out)
+        self.assertEqual(out.shape, (0, 2))
+
     def test_indexing_large_strided_view(self):
         # A strided view whose logical size fits int32 can still reach past
         # INT32_MAX elements through its strides; indexing ops must use 64-bit
@@ -1810,6 +1823,20 @@ class TestOps(mlx_tests.MLXTestCase):
         mx.eval(b)
         self.assertEqual(b.size, 0)
         self.assertEqual(b.shape, a.shape)
+
+        # Put along an empty axis works only with empty indices
+        a = mx.zeros((3, 0))
+        with self.assertRaises(ValueError):
+            mx.put_along_axis(a, mx.zeros((3, 2), mx.int32), mx.array(1.0), axis=1)
+        with self.assertRaises(ValueError):
+            mx.put_along_axis(a, mx.zeros((2,), mx.int32), mx.array(1.0), axis=None)
+        out = mx.put_along_axis(a, mx.zeros((3, 0), mx.int32), mx.array(1.0), axis=1)
+        mx.eval(out)
+        self.assertEqual(out.shape, (3, 0))
+        a = mx.zeros((0, 0))
+        out = mx.put_along_axis(a, mx.zeros((1, 2), mx.int32), mx.array(1.0), axis=1)
+        mx.eval(out)
+        self.assertEqual(out.shape, (0, 0))
 
         # 64-bit outputs are not supported by the Metal scatter and should
         # raise a clean error rather than failing the Metal JIT build. The CPU
