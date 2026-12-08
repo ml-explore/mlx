@@ -1400,6 +1400,30 @@ class TestAutograd(mlx_tests.MLXTestCase):
         _, (expected,) = mx.jvp(lambda c: mx.addmm(c, a, b), (c,), (z,))
         self.assertTrue(mx.allclose(tangent, expected))
 
+        # Non-default alpha and beta
+        alpha, beta = 0.7, 1.3
+        tangents = {"a": x, "b": y, "c": z}
+        for names in ["abc", "ab", "ac", "bc", "a", "b", "c"]:
+            idx = [i for i, n in enumerate("abc") if n in names]
+            primals = [(a, b, c)[i] for i in idx]
+            tans = [tangents["abc"[i]] for i in idx]
+
+            def addmm_fn(*args):
+                full = [a, b, c]
+                for i, arg in zip(idx, args):
+                    full[i] = arg
+                return mx.addmm(full[2], full[0], full[1], alpha=alpha, beta=beta)
+
+            def expected_fn(*args):
+                full = [a, b, c]
+                for i, arg in zip(idx, args):
+                    full[i] = arg
+                return beta * full[2] + alpha * (full[0] @ full[1])
+
+            _, (tangent,) = mx.jvp(addmm_fn, primals, tans)
+            _, (expected,) = mx.jvp(expected_fn, primals, tans)
+            self.assertTrue(mx.allclose(tangent, expected, atol=1e-5))
+
     def test_put_along_axis_grads(self):
         a = mx.zeros((5, 1))
         b = mx.ones((2, 1))

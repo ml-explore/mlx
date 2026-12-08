@@ -376,26 +376,26 @@ std::vector<array> AddMM::jvp(
     const std::vector<array>& primals,
     const std::vector<array>& tangents,
     const std::vector<int>& argnums) {
+  // out = beta * c + alpha * (a @ b)
   std::vector<array> jvp;
   for (int i = 0; i < argnums.size(); ++i) {
     auto arg = argnums[i];
-    if (arg == 0) {
+    auto& tan = tangents[i];
+    if (arg == 2) {
+      auto term = multiply(array(beta_, tan.dtype()), tan, stream());
       if (jvp.empty()) {
-        jvp.push_back(matmul(tangents[i], primals[1], stream()));
+        jvp.push_back(term);
       } else {
-        jvp[0] = addmm(jvp[0], tangents[i], primals[1], 1.0f, 1.0f, stream());
-      }
-    } else if (arg == 1) {
-      if (jvp.empty()) {
-        jvp.push_back(matmul(primals[0], tangents[i], stream()));
-      } else {
-        jvp[0] = addmm(jvp[0], primals[0], tangents[i], 1.0f, 1.0f, stream());
+        jvp[0] = add(jvp[0], term, stream());
       }
     } else {
+      auto& x = arg == 0 ? tan : primals[0];
+      auto& y = arg == 0 ? primals[1] : tan;
       if (jvp.empty()) {
-        jvp.push_back(tangents[i]);
+        auto term = matmul(x, y, stream());
+        jvp.push_back(multiply(array(alpha_, term.dtype()), term, stream()));
       } else {
-        jvp[0] = add(jvp[0], tangents[i], stream());
+        jvp[0] = addmm(jvp[0], x, y, alpha_, 1.0f, stream());
       }
     }
   }
