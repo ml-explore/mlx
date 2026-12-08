@@ -423,6 +423,12 @@ std::pair<std::vector<array>, std::vector<int>> AddMM::vmap(
   auto a = maybe_move_ax(inputs[0], axes[0]);
   auto b = maybe_move_ax(inputs[1], axes[1]);
   auto c = maybe_move_ax(inputs[2], axes[2]);
+  if (axes[0] < 0 && axes[1] < 0) {
+    // Only c is batched so broadcast a to the batch size
+    auto shape = a.shape();
+    shape.insert(shape.begin(), c.shape(0));
+    a = broadcast_to(a, shape, stream());
+  }
   return {{addmm(c, a, b, alpha_, beta_, stream())}, {0}};
 }
 
