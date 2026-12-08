@@ -228,9 +228,7 @@ class TestDtypes(mlx_tests.MLXTestCase):
         )
         with self.assertRaises(ValueError):
             mx.result_type()
-        with self.assertRaises(ValueError):
-            mx.result_type(1, 2.0)
-        with self.assertRaises(ValueError):
+        with self.assertRaises(TypeError):
             mx.result_type(mx.int32, "invalid")
 
         # Python scalar promotion in arbitrary positions.
@@ -265,7 +263,9 @@ class TestDtypes(mlx_tests.MLXTestCase):
 
         # Multiple scalars and arrays/dtypes combined.
         self.assertEqual(mx.result_type(True, mx.int8, 1.0), mx.float32)
-        self.assertEqual(mx.result_type(1, mx.array([1.0], dtype=mx.float16), 1j), mx.complex64)
+        self.assertEqual(
+            mx.result_type(1, mx.array([1.0], dtype=mx.float16), 1j), mx.complex64
+        )
         self.assertEqual(mx.result_type(mx.array([True]), True, 1), mx.int32)
 
     def test_can_cast(self):

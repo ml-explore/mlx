@@ -5661,71 +5661,52 @@ void init_ops(nb::module_& m) {
       )pbdoc");
   m.def(
       "result_type",
-      [](const nb::args& arrays_and_dtypes) {
-        enum class ScalarKind { None, Bool, Int, Float, Complex };
-        ScalarKind scalar_kind = ScalarKind::None;
-        bool has_array_or_dtype = false;
-        mx::Dtype t = mx::bool_;
-
-        for (const nb::handle& v : arrays_and_dtypes) {
+      [](const nb::args& args) {
+        mx::SmallVector<mx::Dtype> dtypes;
+        for (nb::handle v : args) {
           if (nb::isinstance<mx::array>(v)) {
-            mx::Dtype dt = nb::cast<mx::array>(v).dtype();
-            t = has_array_or_dtype ? mx::promote_types(t, dt) : dt;
-            has_array_or_dtype = true;
+            dtypes.push_back(nb::cast<mx::array>(v).dtype());
           } else if (nb::isinstance<mx::Dtype>(v)) {
-            mx::Dtype dt = nb::cast<mx::Dtype>(v);
-            t = has_array_or_dtype ? mx::promote_types(t, dt) : dt;
-            has_array_or_dtype = true;
-          } else if (nb::isinstance<nb::bool_>(v)) {
-            scalar_kind = std::max(scalar_kind, ScalarKind::Bool);
-          } else if (nb::isinstance<nb::int_>(v)) {
-            scalar_kind = std::max(scalar_kind, ScalarKind::Int);
-          } else if (nb::isinstance<nb::float_>(v)) {
-            scalar_kind = std::max(scalar_kind, ScalarKind::Float);
-          } else if (PyComplex_Check(v.ptr())) {
-            scalar_kind = std::max(scalar_kind, ScalarKind::Complex);
-          } else {
-            throw std::invalid_argument(
-                "[result_type] Inputs must be arrays, dtypes, or scalars.");
+            dtypes.push_back(nb::cast<mx::Dtype>(v));
           }
         }
-
-        if (!has_array_or_dtype) {
+        std::optional<mx::Dtype> dtype;
+        for (mx::Dtype d : dtypes) {
+          dtype = dtype ? mx::promote_types(*dtype, d) : d;
+        }
+        for (nb::handle v : args) {
+          if (nb::isinstance<mx::array>(v) || nb::isinstance<mx::Dtype>(v)) {
+            continue;
+          } else if (nb::isinstance<nb::bool_>(v)) {
+            dtype = dtype ? mx::promote_types(*dtype, mx::bool_) : mx::bool_;
+          } else if (nb::isinstance<nb::int_>(v)) {
+            dtype = dtype ? mx::promote_types(*dtype, mx::int32) : mx::int32;
+          } else if (nb::isinstance<nb::float_>(v)) {
+            if (!dtype || !mx::issubdtype(*dtype, mx::inexact)) {
+              dtype = mx::float32;
+            }
+          } else if (PyComplex_Check(v.ptr())) {
+            if (!dtype || !mx::issubdtype(*dtype, mx::complexfloating)) {
+              dtype = mx::complex64;
+            }
+          } else {
+            throw nb::type_error("[result_type] Data type not understood.");
+          }
+        }
+        if (!dtype) {
           throw std::invalid_argument(
               "[result_type] At least one array or dtype is required.");
         }
-
-        switch (scalar_kind) {
-          case ScalarKind::Complex:
-            if (!mx::issubdtype(t, mx::complexfloating)) {
-              t = mx::complex64;
-            }
-            break;
-          case ScalarKind::Float:
-            if (!mx::issubdtype(t, mx::inexact)) {
-              t = mx::float32;
-            }
-            break;
-          case ScalarKind::Int:
-            if (t == mx::bool_) {
-              t = mx::int32;
-            }
-            break;
-          case ScalarKind::Bool:
-          case ScalarKind::None:
-            break;
-        }
-        return t;
+        return *dtype;
       },
       nb::sig(
-          "def result_type(*arrays_and_dtypes: array | Dtype | bool | int | float | complex) -> Dtype"),
+          "def result_type(*arrays_and_dtypes: scalar | array | Dtype) -> Dtype"),
       R"pbdoc(
         The type that results from applying type promotion to the inputs.
 
         Args:
-            *arrays_and_dtypes (array, Dtype, or scalar): A variable number of
-              arrays, dtypes, or Python scalars (``bool``, ``int``, ``float``,
-              or ``complex``). At least one array or dtype must be provided.
+            *arrays_and_dtypes (scalar or array or Dtype): A variable number of
+              scalars or arrays or dtypes.
 
         Returns:
             Dtype: The result type.
