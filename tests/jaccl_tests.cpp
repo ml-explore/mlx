@@ -945,6 +945,18 @@ TEST_CASE("test jaccl treats a send queue error as dead") {
 
 namespace {
 
+template <typename Fn>
+void run_ranks(int size, Fn&& fn) {
+  std::vector<std::thread> threads;
+  threads.reserve(size);
+  for (int r = 0; r < size; r++) {
+    threads.emplace_back([&, r] { fn(r); });
+  }
+  for (auto& t : threads) {
+    t.join();
+  }
+}
+
 std::vector<std::shared_ptr<jaccl::Group>> make_mesh_groups(
     FakeRDMAFabric& fabric,
     int size) {
@@ -960,34 +972,15 @@ std::vector<std::shared_ptr<jaccl::Group>> make_mesh_groups(
   }
   auto factory = fabric.make_all_gather_factory();
   std::vector<std::shared_ptr<jaccl::Group>> groups(size);
-  std::vector<std::thread> threads;
-  threads.reserve(size);
-  for (int r = 0; r < size; r++) {
-    threads.emplace_back([&, r] {
-      groups[r] = jaccl::init(
-          jaccl::Config()
-              .set_rank(r)
-              .set_devices(devices)
-              .set_all_gather(factory(r, size)),
-          true);
-    });
-  }
-  for (auto& t : threads) {
-    t.join();
-  }
+  run_ranks(size, [&](int r) {
+    groups[r] = jaccl::init(
+        jaccl::Config()
+            .set_rank(r)
+            .set_devices(devices)
+            .set_all_gather(factory(r, size)),
+        true);
+  });
   return groups;
-}
-
-template <typename Fn>
-void run_ranks(int size, Fn&& fn) {
-  std::vector<std::thread> threads;
-  threads.reserve(size);
-  for (int r = 0; r < size; r++) {
-    threads.emplace_back([&, r] { fn(r); });
-  }
-  for (auto& t : threads) {
-    t.join();
-  }
 }
 
 uint16_t bf16_add_ref(uint16_t a, uint16_t b) {

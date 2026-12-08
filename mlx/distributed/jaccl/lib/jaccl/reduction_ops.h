@@ -263,25 +263,6 @@ native_bf16_max(const void* a, const void* b, void* output, size_t N) {
   }
 }
 
-__attribute__((target("arch=armv8.6-a"))) inline void native_bf16_max4(
-    const void* a,
-    const void* b,
-    const void* c,
-    const void* d,
-    void* output,
-    size_t N) {
-  auto pa = reinterpret_cast<const __bf16*>(a);
-  auto pb = reinterpret_cast<const __bf16*>(b);
-  auto pc = reinterpret_cast<const __bf16*>(c);
-  auto pd = reinterpret_cast<const __bf16*>(d);
-  auto out = reinterpret_cast<__bf16*>(output);
-  for (size_t i = 0; i < N; i++) {
-    __bf16 ab = nan_max(pa[i], pb[i]);
-    __bf16 abc = nan_max(ab, pc[i]);
-    out[i] = nan_max(abc, pd[i]);
-  }
-}
-
 __attribute__((target("arch=armv8.6-a"))) inline void
 native_bf16_min(const void* a, const void* b, void* output, size_t N) {
   auto pa = reinterpret_cast<const __bf16* __restrict>(a);
@@ -289,25 +270,6 @@ native_bf16_min(const void* a, const void* b, void* output, size_t N) {
   auto out = reinterpret_cast<__bf16* __restrict>(output);
   for (size_t i = 0; i < N; i++) {
     out[i] = nan_min(pa[i], pb[i]);
-  }
-}
-
-__attribute__((target("arch=armv8.6-a"))) inline void native_bf16_min4(
-    const void* a,
-    const void* b,
-    const void* c,
-    const void* d,
-    void* output,
-    size_t N) {
-  auto pa = reinterpret_cast<const __bf16*>(a);
-  auto pb = reinterpret_cast<const __bf16*>(b);
-  auto pc = reinterpret_cast<const __bf16*>(c);
-  auto pd = reinterpret_cast<const __bf16*>(d);
-  auto out = reinterpret_cast<__bf16*>(output);
-  for (size_t i = 0; i < N; i++) {
-    __bf16 ab = nan_min(pa[i], pb[i]);
-    __bf16 abc = nan_min(ab, pc[i]);
-    out[i] = nan_min(abc, pd[i]);
   }
 }
 
@@ -385,14 +347,10 @@ struct MaxOp<bfloat16_t> {
       const bfloat16_t* d,
       bfloat16_t* output,
       size_t N) const {
-    if (has_native_bf16_support()) {
-      native_bf16_max4(a, b, c, d, output, N);
-    } else {
-      for (size_t i = 0; i < N; i++) {
-        bfloat16_t ab = nan_max(a[i], b[i]);
-        bfloat16_t abc = nan_max(ab, c[i]);
-        output[i] = nan_max(abc, d[i]);
-      }
+    for (size_t i = 0; i < N; i++) {
+      bfloat16_t ab = nan_max(a[i], b[i]);
+      bfloat16_t abc = nan_max(ab, c[i]);
+      output[i] = nan_max(abc, d[i]);
     }
   }
 };
@@ -428,14 +386,10 @@ struct MinOp<bfloat16_t> {
       const bfloat16_t* d,
       bfloat16_t* output,
       size_t N) const {
-    if (has_native_bf16_support()) {
-      native_bf16_min4(a, b, c, d, output, N);
-    } else {
-      for (size_t i = 0; i < N; i++) {
-        bfloat16_t ab = nan_min(a[i], b[i]);
-        bfloat16_t abc = nan_min(ab, c[i]);
-        output[i] = nan_min(abc, d[i]);
-      }
+    for (size_t i = 0; i < N; i++) {
+      bfloat16_t ab = nan_min(a[i], b[i]);
+      bfloat16_t abc = nan_min(ab, c[i]);
+      output[i] = nan_min(abc, d[i]);
     }
   }
 };

@@ -183,14 +183,7 @@ void dispatch_wires(ThreadPool* pool, int n_wires, Fn&& fn) {
   }
 }
 
-/**
- * Lazily-started fork-join worker pool for wide memcpy and NEON reductions.
- *
- * Caller runs slice 0 inline; helper threads spawn on the first wide dispatch,
- * pin themselves to QOS_CLASS_USER_INTERACTIVE on macOS so XNU keeps them on
- * P-cores during sustained prefills, and sleep on condition variables with
- * zero spinning between dispatches.
- */
+// Lazily-started fork-join worker pool for wide memcpy and reductions.
 class WidePool {
  public:
   static constexpr size_t MAX_WORKERS = 12;
@@ -233,7 +226,6 @@ class WidePool {
       }
     }
     workers_.clear();
-    num_helpers_ = 0;
   }
 
   static std::pair<size_t, size_t>
@@ -250,20 +242,9 @@ class WidePool {
     if (n_bytes == 0 || dst == src) {
       return;
     }
-    struct Ctx {
-      char* dst;
-      const char* src;
-      size_t len;
-      static void run(const void* raw, size_t wid, size_t nw) noexcept {
-        auto* c = static_cast<const Ctx*>(raw);
-        auto [start, end] = worker_range(c->len, 64, wid, nw);
-        if (start < end) {
-          std::memcpy(c->dst + start, c->src + start, end - start);
-        }
-      }
-    };
-    Ctx ctx{dst, src, n_bytes};
-    dispatch(n_bytes, &Ctx::run, &ctx);
+    parallel_for(n_bytes, n_bytes, 64, [=](size_t start, size_t end) {
+      std::memcpy(dst + start, src + start, end - start);
+    });
   }
 
   void parallel_copy_multi(
@@ -274,24 +255,16 @@ class WidePool {
     if (slice_bytes == 0 || count == 0) {
       return;
     }
-    struct Ctx {
-      char* const* dsts;
-      const char* const* srcs;
-      size_t count;
-      size_t slice_bytes;
-      static void run(const void* raw, size_t wid, size_t nw) noexcept {
-        auto* c = static_cast<const Ctx*>(raw);
-        auto [start, end] = worker_range(c->slice_bytes, 64, wid, nw);
-        if (start < end) {
+    parallel_for(
+        slice_bytes,
+        slice_bytes * count,
+        64,
+        [=](size_t start, size_t end) {
           size_t len = end - start;
-          for (size_t k = 0; k < c->count; k++) {
-            std::memcpy(c->dsts[k] + start, c->srcs[k] + start, len);
+          for (size_t k = 0; k < count; k++) {
+            std::memcpy(dsts[k] + start, srcs[k] + start, len);
           }
-        }
-      }
-    };
-    Ctx ctx{dsts, srcs, count, slice_bytes};
-    dispatch(slice_bytes * count, &Ctx::run, &ctx);
+        });
   }
 
   template <typename T, typename ReduceOp>
@@ -303,22 +276,11 @@ class WidePool {
     if (n_elems == 0) {
       return;
     }
-    struct Ctx {
-      const T* src;
-      T* dst;
-      size_t n_elems;
-      ReduceOp op;
-      static void run(const void* raw, size_t wid, size_t nw) noexcept {
-        auto* c = static_cast<const Ctx*>(raw);
-        constexpr size_t gran = (64 / sizeof(T)) > 0 ? (64 / sizeof(T)) : 1;
-        auto [start, end] = worker_range(c->n_elems, gran, wid, nw);
-        if (start < end) {
-          c->op(c->src + start, c->dst + start, end - start);
-        }
-      }
-    };
-    Ctx ctx{src, dst, n_elems, op};
-    dispatch(n_elems * sizeof(T), &Ctx::run, &ctx);
+    constexpr size_t gran = (64 / sizeof(T)) > 0 ? (64 / sizeof(T)) : 1;
+    parallel_for(
+        n_elems, n_elems * sizeof(T), gran, [=](size_t start, size_t end) {
+          op(src + start, dst + start, end - start);
+        });
   }
 
   template <typename T, typename ReduceOp>
@@ -331,23 +293,11 @@ class WidePool {
     if (n_elems == 0) {
       return;
     }
-    struct Ctx {
-      const T* a;
-      const T* b;
-      T* dst;
-      size_t n_elems;
-      ReduceOp op;
-      static void run(const void* raw, size_t wid, size_t nw) noexcept {
-        auto* c = static_cast<const Ctx*>(raw);
-        constexpr size_t gran = (64 / sizeof(T)) > 0 ? (64 / sizeof(T)) : 1;
-        auto [start, end] = worker_range(c->n_elems, gran, wid, nw);
-        if (start < end) {
-          c->op(c->a + start, c->b + start, c->dst + start, end - start);
-        }
-      }
-    };
-    Ctx ctx{a, b, dst, n_elems, op};
-    dispatch(n_elems * sizeof(T), &Ctx::run, &ctx);
+    constexpr size_t gran = (64 / sizeof(T)) > 0 ? (64 / sizeof(T)) : 1;
+    parallel_for(
+        n_elems, n_elems * sizeof(T), gran, [=](size_t start, size_t end) {
+          op(a + start, b + start, dst + start, end - start);
+        });
   }
 
   template <typename T, typename ReduceOp>
@@ -362,35 +312,42 @@ class WidePool {
     if (n_elems == 0) {
       return;
     }
-    struct Ctx {
-      const T* a;
-      const T* b;
-      const T* c;
-      const T* d;
-      T* dst;
-      size_t n_elems;
-      ReduceOp op;
-      static void run(const void* raw, size_t wid, size_t nw) noexcept {
-        auto* ctx = static_cast<const Ctx*>(raw);
-        constexpr size_t gran = (64 / sizeof(T)) > 0 ? (64 / sizeof(T)) : 1;
-        auto [start, end] = worker_range(ctx->n_elems, gran, wid, nw);
-        if (start < end) {
-          ctx->op(
-              ctx->a + start,
-              ctx->b + start,
-              ctx->c + start,
-              ctx->d + start,
-              ctx->dst + start,
-              end - start);
-        }
-      }
-    };
-    Ctx ctx{a, b, c, d, dst, n_elems, op};
-    dispatch(n_elems * sizeof(T), &Ctx::run, &ctx);
+    constexpr size_t gran = (64 / sizeof(T)) > 0 ? (64 / sizeof(T)) : 1;
+    parallel_for(
+        n_elems, n_elems * sizeof(T), gran, [=](size_t start, size_t end) {
+          op(a + start,
+             b + start,
+             c + start,
+             d + start,
+             dst + start,
+             end - start);
+        });
   }
 
  private:
   using TaskFn = void (*)(const void*, size_t, size_t) noexcept;
+
+  template <typename Fn>
+  void parallel_for(
+      size_t total_items,
+      size_t total_bytes,
+      size_t gran,
+      Fn&& fn) {
+    struct Ctx {
+      size_t total_items;
+      size_t gran;
+      Fn& fn;
+      static void run(const void* raw, size_t wid, size_t nw) noexcept {
+        auto* c = static_cast<const Ctx*>(raw);
+        auto [start, end] = worker_range(c->total_items, c->gran, wid, nw);
+        if (start < end) {
+          c->fn(start, end);
+        }
+      }
+    };
+    Ctx ctx{total_items, gran, fn};
+    dispatch(total_bytes, &Ctx::run, &ctx);
+  }
 
   void ensure_started() {
     if (started_) {
@@ -407,11 +364,11 @@ class WidePool {
         break;
       }
     }
-    num_helpers_ = workers_.size();
   }
 
   void helper_loop(size_t worker_id) {
 #if defined(__APPLE__)
+    // Request user-interactive scheduling class (does not pin to P-cores).
     pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
 #endif
     uint64_t seen_gen = 0;
@@ -450,7 +407,7 @@ class WidePool {
       return;
     }
     ensure_started();
-    size_t avail = 1 + num_helpers_;
+    size_t avail = 1 + workers_.size();
     if (avail <= 1) {
       func(ctx, 0, 1);
       return;
@@ -462,7 +419,7 @@ class WidePool {
       task_fn_ = func;
       task_ctx_ = ctx;
       active_workers_ = nw;
-      remaining_ = num_helpers_;
+      remaining_ = workers_.size();
       gen_++;
     }
     cv_work_.notify_all();
@@ -476,7 +433,6 @@ class WidePool {
   }
 
   size_t max_threads_;
-  size_t num_helpers_{0};
   bool started_{false};
   std::vector<std::thread> workers_;
   std::mutex mu_;

@@ -134,14 +134,6 @@ class SharedBuffer {
     return memory_regions_.at(protection_domain)->lkey;
   }
 
-  ibv_sge to_scatter_gather_entry(ibv_pd* protection_domain) const {
-    ibv_sge entry;
-    entry.addr = reinterpret_cast<uintptr_t>(data_);
-    entry.length = size();
-    entry.lkey = local_key(protection_domain);
-    return entry;
-  }
-
   ibv_sge to_scatter_gather_entry(
       ibv_pd* protection_domain,
       size_t n_bytes) const {
@@ -219,23 +211,7 @@ struct Connection {
   }
 
   void post_send(const SharedBuffer& buff, uint64_t work_request_id) {
-    throw_if_failed();
-
-    ibv_send_wr work_request, *bad_work_request;
-
-    auto entry = buff.to_scatter_gather_entry(protection_domain);
-    work_request.wr_id = work_request_id;
-    work_request.sg_list = &entry;
-    work_request.num_sge = 1;
-    work_request.opcode = IBV_WR_SEND;
-    work_request.send_flags = IBV_SEND_SIGNALED;
-    work_request.next = nullptr;
-
-    if (int status =
-            ibv_post_send(queue_pair, &work_request, &bad_work_request);
-        status != 0) {
-      fail("Send failed with error code " + std::to_string(status));
-    }
+    post_send(buff, buff.size(), work_request_id);
   }
 
   void post_send(
@@ -262,21 +238,7 @@ struct Connection {
   }
 
   void post_recv(const SharedBuffer& buff, uint64_t work_request_id) {
-    throw_if_failed();
-
-    ibv_recv_wr work_request, *bad_work_request;
-
-    auto entry = buff.to_scatter_gather_entry(protection_domain);
-    work_request.wr_id = work_request_id;
-    work_request.sg_list = &entry;
-    work_request.num_sge = 1;
-    work_request.next = nullptr;
-
-    if (int status =
-            ibv_post_recv(queue_pair, &work_request, &bad_work_request);
-        status != 0) {
-      fail("Recv failed with error code " + std::to_string(status));
-    }
+    post_recv(buff, buff.size(), work_request_id);
   }
 
   void post_recv(

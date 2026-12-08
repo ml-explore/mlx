@@ -492,7 +492,6 @@ class MeshImpl {
 
     int64_t chunk_elems = static_cast<int64_t>(WIDE_CHUNK_BYTES / sizeof(T));
     int64_t total_chunks = (count + chunk_elems - 1) / chunk_elems;
-    int num_peers = size_ - 1;
 
     auto chunk_actual_elems = [&](int64_t c) -> int64_t {
       return std::min(chunk_elems, count - c * chunk_elems);
@@ -502,64 +501,37 @@ class MeshImpl {
           static_cast<size_t>(chunk_actual_elems(c)) * sizeof(T));
     };
 
-    WideWindow win(connections_, rank_, size_);
-    int64_t next_send = 0;
     int64_t reduce_done = 0;
 
-    auto try_launch_send = [&]() -> bool {
+    auto try_launch_send = [&](int64_t s, int slot) -> bool {
       // Keep wide_send_buffer(slot) intact until its chunk has been reduced
       // (it holds our own rank's copy for in-place safety).
-      if (next_send >= total_chunks ||
-          next_send >= reduce_done + WIDE_PIPELINE) {
+      if (s >= reduce_done + WIDE_PIPELINE) {
         return false;
       }
-      int slot = static_cast<int>(next_send % WIDE_PIPELINE);
-      if (win.send_inflight[slot] != 0) {
-        return false;
-      }
-      int64_t off = next_send * chunk_elems;
+      int64_t off = s * chunk_elems;
       size_t actual_b =
-          static_cast<size_t>(chunk_actual_elems(next_send)) * sizeof(T);
-      size_t wire_b = wide_wire_bytes(actual_b);
-      char* sbuf = wide_send_buffer(slot).begin<char>();
-      wide_pool_->parallel_copy(
-          sbuf, reinterpret_cast<const char*>(in + off), actual_b);
-      if (wire_b > actual_b) {
-        std::memset(sbuf + actual_b, 0, wire_b - actual_b);
-      }
-      wide_post_send_all(slot, wire_b);
-      win.note_send(slot, num_peers);
-      next_send++;
+          static_cast<size_t>(chunk_actual_elems(s)) * sizeof(T);
+      wide_stage_and_post_send(
+          slot, in + off, actual_b, wide_wire_bytes(actual_b));
       return true;
     };
 
-    for (int64_t c = 0; c < std::min<int64_t>(WIDE_PIPELINE, total_chunks);
-         c++) {
-      wide_post_recv_all(static_cast<int>(c), chunk_wire_bytes(c));
-      win.in_flight += num_peers;
-    }
-
-    for (int64_t r = 0; r < total_chunks; r++) {
-      win.wait_round(r, next_send, try_launch_send);
-
-      int r_slot = static_cast<int>(r % WIDE_PIPELINE);
-      int64_t off = r * chunk_elems;
-      size_t elems = static_cast<size_t>(chunk_actual_elems(r));
-      wide_reduce_rank_ordered(
-          r_slot,
-          wide_send_buffer(r_slot).begin<T>(),
-          out + off,
-          elems,
-          reduce_op);
-
-      reduce_done++;
-      if (r + WIDE_PIPELINE < total_chunks) {
-        wide_post_recv_all(r_slot, chunk_wire_bytes(r + WIDE_PIPELINE));
-        win.in_flight += num_peers;
-      }
-    }
-
-    win.drain();
+    run_wide_window(
+        total_chunks,
+        chunk_wire_bytes,
+        try_launch_send,
+        [&](int64_t r, int r_slot) {
+          int64_t off = r * chunk_elems;
+          size_t elems = static_cast<size_t>(chunk_actual_elems(r));
+          wide_reduce_rank_ordered(
+              r_slot,
+              wide_send_buffer(r_slot).begin<T>(),
+              out + off,
+              elems,
+              reduce_op);
+          reduce_done++;
+        });
   }
 
   template <typename T, typename ReduceOp>
@@ -590,7 +562,6 @@ class MeshImpl {
       int64_t chunk_elems = static_cast<int64_t>(WIDE_CHUNK_BYTES / sizeof(T));
       int64_t total_chunks = (shard_elems + chunk_elems - 1) / chunk_elems;
       int64_t total_rounds = 2 * total_chunks;
-      int num_peers = size_ - 1;
 
       auto chunk_actual_elems = [&](int64_t ci) -> int64_t {
         return std::min(chunk_elems, shard_elems - ci * chunk_elems);
@@ -601,82 +572,54 @@ class MeshImpl {
             static_cast<size_t>(chunk_actual_elems(ci)) * sizeof(T));
       };
 
-      WideWindow win(connections_, rank_, size_);
-      int64_t next_send = 0;
       int64_t reduce_done = 0;
 
-      auto try_launch_send = [&]() -> bool {
-        if (next_send >= total_rounds) {
-          return false;
-        }
-        int slot = static_cast<int>(next_send % WIDE_PIPELINE);
-        if (win.send_inflight[slot] != 0) {
-          return false;
-        }
-        if (next_send < total_chunks) {
-          int64_t off = next_send * chunk_elems;
+      auto try_launch_send = [&](int64_t s, int slot) -> bool {
+        if (s < total_chunks) {
+          int64_t off = s * chunk_elems;
           size_t actual_b =
-              static_cast<size_t>(chunk_actual_elems(next_send)) * sizeof(T);
+              static_cast<size_t>(chunk_actual_elems(s)) * sizeof(T);
           size_t wire_b = wide_wire_bytes(actual_b);
           wide_stage_scatter_send(slot, in, shard_elems, off, actual_b, wire_b);
           wide_scatter_post_send_all(slot, wire_b);
         } else {
-          int64_t ag_ci = next_send - total_chunks;
+          int64_t ag_ci = s - total_chunks;
           if (reduce_done <= ag_ci) {
             return false;
           }
           int64_t off = ag_ci * chunk_elems;
           size_t actual_b =
               static_cast<size_t>(chunk_actual_elems(ag_ci)) * sizeof(T);
-          size_t wire_b = wide_wire_bytes(actual_b);
-          char* sbuf = wide_send_buffer(slot).begin<char>();
-          wide_pool_->parallel_copy(
-              sbuf, reinterpret_cast<const char*>(shard_out + off), actual_b);
-          if (wire_b > actual_b) {
-            std::memset(sbuf + actual_b, 0, wire_b - actual_b);
-          }
-          wide_post_send_all(slot, wire_b);
+          wide_stage_and_post_send(
+              slot, shard_out + off, actual_b, wide_wire_bytes(actual_b));
         }
-        win.note_send(slot, num_peers);
-        next_send++;
         return true;
       };
 
-      // Prefill 2 recvs (total_rounds >= 2 always); wait_round launches sends.
-      wide_post_recv_all(0, round_wire_bytes(0));
-      wide_post_recv_all(1, round_wire_bytes(1));
-      win.in_flight += 2 * num_peers;
-
-      for (int64_t r = 0; r < total_rounds; r++) {
-        win.wait_round(r, next_send, try_launch_send);
-
-        int r_slot = static_cast<int>(r % WIDE_PIPELINE);
-        if (r < total_chunks) {
-          int64_t off = r * chunk_elems;
-          size_t elems = static_cast<size_t>(chunk_actual_elems(r));
-          wide_reduce_rank_ordered(
-              r_slot, our_in + off, shard_out + off, elems, reduce_op);
-          reduce_done++;
-        } else {
-          int64_t ar = r - total_chunks;
-          int64_t off = ar * chunk_elems;
-          size_t actual_b =
-              static_cast<size_t>(chunk_actual_elems(ar)) * sizeof(T);
-          wide_unpack_gather_recv(
-              r_slot,
-              reinterpret_cast<char*>(out),
-              static_cast<int64_t>(shard_elems * sizeof(T)),
-              static_cast<int64_t>(off * sizeof(T)),
-              actual_b);
-        }
-
-        if (r + WIDE_PIPELINE < total_rounds) {
-          wide_post_recv_all(r_slot, round_wire_bytes(r + WIDE_PIPELINE));
-          win.in_flight += num_peers;
-        }
-      }
-
-      win.drain();
+      run_wide_window(
+          total_rounds,
+          round_wire_bytes,
+          try_launch_send,
+          [&](int64_t r, int r_slot) {
+            if (r < total_chunks) {
+              int64_t off = r * chunk_elems;
+              size_t elems = static_cast<size_t>(chunk_actual_elems(r));
+              wide_reduce_rank_ordered(
+                  r_slot, our_in + off, shard_out + off, elems, reduce_op);
+              reduce_done++;
+            } else {
+              int64_t ar = r - total_chunks;
+              int64_t off = ar * chunk_elems;
+              size_t actual_b =
+                  static_cast<size_t>(chunk_actual_elems(ar)) * sizeof(T);
+              wide_unpack_gather_recv(
+                  r_slot,
+                  reinterpret_cast<char*>(out),
+                  static_cast<int64_t>(shard_elems * sizeof(T)),
+                  static_cast<int64_t>(off * sizeof(T)),
+                  actual_b);
+            }
+          });
     }
 
     if (base < count) {
@@ -709,7 +652,6 @@ class MeshImpl {
 
     int64_t chunk_elems = static_cast<int64_t>(WIDE_CHUNK_BYTES / sizeof(T));
     int64_t total_chunks = (count + chunk_elems - 1) / chunk_elems;
-    int num_peers = size_ - 1;
 
     auto chunk_actual_elems = [&](int64_t c) -> int64_t {
       return std::min(chunk_elems, count - c * chunk_elems);
@@ -719,50 +661,24 @@ class MeshImpl {
           static_cast<size_t>(chunk_actual_elems(c)) * sizeof(T));
     };
 
-    WideWindow win(connections_, rank_, size_);
-    int64_t next_send = 0;
-
-    auto try_launch_send = [&]() -> bool {
-      if (next_send >= total_chunks) {
-        return false;
-      }
-      int slot = static_cast<int>(next_send % WIDE_PIPELINE);
-      if (win.send_inflight[slot] != 0) {
-        return false;
-      }
-      int64_t off = next_send * chunk_elems;
-      size_t actual_b =
-          static_cast<size_t>(chunk_actual_elems(next_send)) * sizeof(T);
-      size_t wire_b = wide_wire_bytes(actual_b);
-      wide_stage_scatter_send(slot, in, stride, off, actual_b, wire_b);
-      wide_scatter_post_send_all(slot, wire_b);
-      win.note_send(slot, num_peers);
-      next_send++;
-      return true;
-    };
-
-    for (int64_t c = 0; c < std::min<int64_t>(WIDE_PIPELINE, total_chunks);
-         c++) {
-      wide_post_recv_all(static_cast<int>(c), chunk_wire_bytes(c));
-      win.in_flight += num_peers;
-    }
-
-    for (int64_t r = 0; r < total_chunks; r++) {
-      win.wait_round(r, next_send, try_launch_send);
-
-      int r_slot = static_cast<int>(r % WIDE_PIPELINE);
-      int64_t off = r * chunk_elems;
-      size_t elems = static_cast<size_t>(chunk_actual_elems(r));
-      wide_reduce_rank_ordered(
-          r_slot, our_in + off, out + off, elems, reduce_op);
-
-      if (r + WIDE_PIPELINE < total_chunks) {
-        wide_post_recv_all(r_slot, chunk_wire_bytes(r + WIDE_PIPELINE));
-        win.in_flight += num_peers;
-      }
-    }
-
-    win.drain();
+    run_wide_window(
+        total_chunks,
+        chunk_wire_bytes,
+        [&](int64_t s, int slot) -> bool {
+          int64_t off = s * chunk_elems;
+          size_t actual_b =
+              static_cast<size_t>(chunk_actual_elems(s)) * sizeof(T);
+          size_t wire_b = wide_wire_bytes(actual_b);
+          wide_stage_scatter_send(slot, in, stride, off, actual_b, wire_b);
+          wide_scatter_post_send_all(slot, wire_b);
+          return true;
+        },
+        [&](int64_t r, int r_slot) {
+          int64_t off = r * chunk_elems;
+          size_t elems = static_cast<size_t>(chunk_actual_elems(r));
+          wide_reduce_rank_ordered(
+              r_slot, our_in + off, out + off, elems, reduce_op);
+        });
   }
 
   void wide_all_gather(
@@ -773,19 +689,21 @@ class MeshImpl {
     if (n_bytes <= 0) {
       return;
     }
+    char* our_data = out_ptr + static_cast<int64_t>(rank_) * stride;
+    if (size_ <= 1) {
+      if (in_ptr != our_data) {
+        std::memcpy(our_data, in_ptr, static_cast<size_t>(n_bytes));
+      }
+      return;
+    }
     ensure_wide_resources(/*need_scatter=*/false, /*need_staging=*/false);
 
-    char* our_data = out_ptr + static_cast<int64_t>(rank_) * stride;
     if (in_ptr != our_data) {
       wide_pool_->parallel_copy(our_data, in_ptr, static_cast<size_t>(n_bytes));
-    }
-    if (size_ <= 1) {
-      return;
     }
 
     int64_t chunk_b = static_cast<int64_t>(WIDE_CHUNK_BYTES);
     int64_t total_chunks = (n_bytes + chunk_b - 1) / chunk_b;
-    int num_peers = size_ - 1;
 
     auto chunk_actual_bytes = [&](int64_t c) -> size_t {
       return static_cast<size_t>(std::min(chunk_b, n_bytes - c * chunk_b));
@@ -794,51 +712,20 @@ class MeshImpl {
       return wide_wire_bytes(chunk_actual_bytes(c));
     };
 
-    WideWindow win(connections_, rank_, size_);
-    int64_t next_send = 0;
-
-    auto try_launch_send = [&]() -> bool {
-      if (next_send >= total_chunks) {
-        return false;
-      }
-      int slot = static_cast<int>(next_send % WIDE_PIPELINE);
-      if (win.send_inflight[slot] != 0) {
-        return false;
-      }
-      int64_t off = next_send * chunk_b;
-      size_t actual_b = chunk_actual_bytes(next_send);
-      size_t wire_b = wide_wire_bytes(actual_b);
-      char* sbuf = wide_send_buffer(slot).begin<char>();
-      wide_pool_->parallel_copy(sbuf, our_data + off, actual_b);
-      if (wire_b > actual_b) {
-        std::memset(sbuf + actual_b, 0, wire_b - actual_b);
-      }
-      wide_post_send_all(slot, wire_b);
-      win.note_send(slot, num_peers);
-      next_send++;
-      return true;
-    };
-
-    for (int64_t c = 0; c < std::min<int64_t>(WIDE_PIPELINE, total_chunks);
-         c++) {
-      wide_post_recv_all(static_cast<int>(c), chunk_wire_bytes(c));
-      win.in_flight += num_peers;
-    }
-
-    for (int64_t r = 0; r < total_chunks; r++) {
-      win.wait_round(r, next_send, try_launch_send);
-
-      int r_slot = static_cast<int>(r % WIDE_PIPELINE);
-      wide_unpack_gather_recv(
-          r_slot, out_ptr, stride, r * chunk_b, chunk_actual_bytes(r));
-
-      if (r + WIDE_PIPELINE < total_chunks) {
-        wide_post_recv_all(r_slot, chunk_wire_bytes(r + WIDE_PIPELINE));
-        win.in_flight += num_peers;
-      }
-    }
-
-    win.drain();
+    run_wide_window(
+        total_chunks,
+        chunk_wire_bytes,
+        [&](int64_t s, int slot) -> bool {
+          int64_t off = s * chunk_b;
+          size_t actual_b = chunk_actual_bytes(s);
+          wide_stage_and_post_send(
+              slot, our_data + off, actual_b, wide_wire_bytes(actual_b));
+          return true;
+        },
+        [&](int64_t r, int r_slot) {
+          wide_unpack_gather_recv(
+              r_slot, out_ptr, stride, r * chunk_b, chunk_actual_bytes(r));
+        });
   }
 
   void send(const char* in_ptr, int64_t n_bytes, int dst) {
@@ -1081,6 +968,66 @@ class MeshImpl {
     }
   };
 
+  template <typename WireBytesFn, typename LaunchFn, typename RoundFn>
+  void run_wide_window(
+      int64_t total_rounds,
+      WireBytesFn&& round_wire_bytes,
+      LaunchFn&& try_launch_send,
+      RoundFn&& on_round) {
+    WideWindow win(connections_, rank_, size_);
+    int64_t next_send = 0;
+    int num_peers = size_ - 1;
+
+    auto launch = [&]() -> bool {
+      if (next_send >= total_rounds) {
+        return false;
+      }
+      int slot = static_cast<int>(next_send % WIDE_PIPELINE);
+      if (win.send_inflight[slot] != 0) {
+        return false;
+      }
+      if (!try_launch_send(next_send, slot)) {
+        return false;
+      }
+      win.note_send(slot, num_peers);
+      next_send++;
+      return true;
+    };
+
+    for (int64_t c = 0; c < std::min<int64_t>(WIDE_PIPELINE, total_rounds);
+         c++) {
+      wide_post_recv_all(static_cast<int>(c), round_wire_bytes(c));
+      win.in_flight += num_peers;
+    }
+
+    for (int64_t r = 0; r < total_rounds; r++) {
+      win.wait_round(r, next_send, launch);
+
+      int r_slot = static_cast<int>(r % WIDE_PIPELINE);
+      on_round(r, r_slot);
+
+      if (r + WIDE_PIPELINE < total_rounds) {
+        wide_post_recv_all(r_slot, round_wire_bytes(r + WIDE_PIPELINE));
+        win.in_flight += num_peers;
+      }
+    }
+
+    win.drain();
+  }
+
+  void wide_stage_and_post_send(
+      int slot,
+      const void* src,
+      size_t actual_b,
+      size_t wire_b) {
+    char* sbuf = wide_send_buffer(slot).begin<char>();
+    wide_pool_->parallel_copy(sbuf, static_cast<const char*>(src), actual_b);
+    if (wire_b > actual_b) {
+      std::memset(sbuf + actual_b, 0, wire_b - actual_b);
+    }
+    wide_post_send_all(slot, wire_b);
+  }
+
   template <typename T>
   void wide_stage_scatter_send(
       int slot,
@@ -1143,6 +1090,21 @@ class MeshImpl {
     return (peer < rank_) ? peer : (peer - 1);
   }
 
+  std::vector<SharedBuffer> allocate_peer_wide_buffers() {
+    std::vector<SharedBuffer> bufs;
+    bufs.reserve(static_cast<size_t>(WIDE_PIPELINE * (size_ - 1)));
+    for (int s = 0; s < WIDE_PIPELINE; s++) {
+      for (int p = 0; p < size_; p++) {
+        if (p != rank_) {
+          bufs.emplace_back(WIDE_CHUNK_BYTES);
+          bufs.back().register_to_protection_domain(
+              connections_[p].protection_domain);
+        }
+      }
+    }
+    return bufs;
+  }
+
   // Lazily allocate and register 1920 KiB x 2 wide buffers and the worker pool
   // on first wide collective so decode-only groups pay zero memory or threads.
   void ensure_wide_resources(bool need_scatter, bool need_staging) {
@@ -1163,33 +1125,12 @@ class MeshImpl {
           }
         }
       }
-      std::vector<SharedBuffer> recvs;
-      recvs.reserve(static_cast<size_t>(WIDE_PIPELINE * num_peers));
-      for (int s = 0; s < WIDE_PIPELINE; s++) {
-        for (int p = 0; p < size_; p++) {
-          if (p != rank_) {
-            recvs.emplace_back(WIDE_CHUNK_BYTES);
-            recvs.back().register_to_protection_domain(
-                connections_[p].protection_domain);
-          }
-        }
-      }
+      auto recvs = allocate_peer_wide_buffers();
       wide_send_buffers_ = std::move(sends);
       wide_recv_buffers_ = std::move(recvs);
     }
     if (need_scatter && num_peers > 0 && wide_scatter_send_buffers_.empty()) {
-      std::vector<SharedBuffer> sc_sends;
-      sc_sends.reserve(static_cast<size_t>(WIDE_PIPELINE * num_peers));
-      for (int s = 0; s < WIDE_PIPELINE; s++) {
-        for (int p = 0; p < size_; p++) {
-          if (p != rank_) {
-            sc_sends.emplace_back(WIDE_CHUNK_BYTES);
-            sc_sends.back().register_to_protection_domain(
-                connections_[p].protection_domain);
-          }
-        }
-      }
-      wide_scatter_send_buffers_ = std::move(sc_sends);
+      wide_scatter_send_buffers_ = allocate_peer_wide_buffers();
     }
     if (need_staging && !wide_staging_) {
       wide_staging_ = std::make_unique<char[]>(WIDE_CHUNK_BYTES);
