@@ -5661,34 +5661,56 @@ void init_ops(nb::module_& m) {
       )pbdoc");
   m.def(
       "result_type",
-      [](const nb::args& arrays_and_dtypes) {
-        auto to_dtype = [](const nb::handle& v) -> mx::Dtype {
+      [](const nb::args& args) {
+        mx::SmallVector<mx::Dtype> dtypes;
+        for (nb::handle v : args) {
           if (nb::isinstance<mx::array>(v)) {
-            return nb::cast<mx::array>(v).dtype();
+            dtypes.push_back(nb::cast<mx::array>(v).dtype());
           } else if (nb::isinstance<mx::Dtype>(v)) {
-            return nb::cast<mx::Dtype>(v);
-          } else {
-            throw std::invalid_argument(
-                "[result_type] Inputs must be arrays or dtypes.");
+            dtypes.push_back(nb::cast<mx::Dtype>(v));
           }
-        };
-        if (arrays_and_dtypes.size() == 0) {
+        }
+        std::optional<mx::Dtype> dtype;
+        for (mx::Dtype d : dtypes) {
+          dtype = dtype ? mx::promote_types(*dtype, d) : d;
+        }
+        for (nb::handle v : args) {
+          if (nb::isinstance<mx::array>(v) || nb::isinstance<mx::Dtype>(v)) {
+            continue;
+          } else if (nb::isinstance<nb::bool_>(v)) {
+            if (!dtype) {
+              dtype = mx::bool_;
+            }
+          } else if (nb::isinstance<nb::int_>(v)) {
+            if (!dtype || !mx::issubdtype(*dtype, mx::number)) {
+              dtype = mx::int32;
+            }
+          } else if (nb::isinstance<nb::float_>(v)) {
+            if (!dtype || !mx::issubdtype(*dtype, mx::inexact)) {
+              dtype = mx::float32;
+            }
+          } else if (PyComplex_Check(v.ptr())) {
+            if (!dtype || !mx::issubdtype(*dtype, mx::complexfloating)) {
+              dtype = mx::complex64;
+            }
+          } else {
+            throw nb::type_error("[result_type] Data type not understood.");
+          }
+        }
+        if (!dtype) {
           throw std::invalid_argument(
               "[result_type] At least one array or dtype is required.");
         }
-        mx::Dtype t = to_dtype(arrays_and_dtypes[0]);
-        for (size_t i = 1; i < arrays_and_dtypes.size(); ++i) {
-          t = mx::promote_types(t, to_dtype(arrays_and_dtypes[i]));
-        }
-        return t;
+        return *dtype;
       },
-      nb::sig("def result_type(*arrays_and_dtypes: array | Dtype) -> Dtype"),
+      nb::sig(
+          "def result_type(*arrays_and_dtypes: scalar | array | Dtype) -> Dtype"),
       R"pbdoc(
         The type that results from applying type promotion to the inputs.
 
         Args:
-            *arrays_and_dtypes (array or Dtype): A variable number of arrays
-              or dtypes.
+            *arrays_and_dtypes (scalar or array or Dtype): A variable number of
+              scalars or arrays or dtypes.
 
         Returns:
             Dtype: The result type.
