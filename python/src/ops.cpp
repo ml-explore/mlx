@@ -5678,9 +5678,13 @@ void init_ops(nb::module_& m) {
           if (nb::isinstance<mx::array>(v) || nb::isinstance<mx::Dtype>(v)) {
             continue;
           } else if (nb::isinstance<nb::bool_>(v)) {
-            dtype = dtype ? mx::promote_types(*dtype, mx::bool_) : mx::bool_;
+            if (!dtype) {
+              dtype = mx::bool_;
+            }
           } else if (nb::isinstance<nb::int_>(v)) {
-            dtype = dtype ? mx::promote_types(*dtype, mx::int32) : mx::int32;
+            if (!dtype || !mx::issubdtype(*dtype, mx::number)) {
+              dtype = mx::int32;
+            }
           } else if (nb::isinstance<nb::float_>(v)) {
             if (!dtype || !mx::issubdtype(*dtype, mx::inexact)) {
               dtype = mx::float32;

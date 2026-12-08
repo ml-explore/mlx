@@ -248,6 +248,32 @@ class TestDtypes(mlx_tests.MLXTestCase):
         self.assertEqual(mx.result_type(1.0, mx.int32), mx.float32)
         self.assertEqual(mx.result_type(mx.int32, 1j), mx.complex64)
 
+        for dt in (
+            mx.uint8,
+            mx.uint16,
+            mx.uint32,
+            mx.uint64,
+            mx.int8,
+            mx.int16,
+            mx.int32,
+            mx.int64,
+        ):
+            self.assertEqual(mx.result_type(dt, True), dt)
+            self.assertEqual(mx.result_type(dt, 1), dt)
+            self.assertEqual(mx.result_type(1, dt), dt)
+            self.assertEqual(mx.result_type(dt, dt, 1), dt)
+            self.assertEqual(mx.result_type(dt, 1.0), mx.float32)
+            self.assertEqual(mx.result_type(dt, 1j), mx.complex64)
+
+        # Scalar-only inputs.
+        self.assertEqual(mx.result_type(True), mx.bool_)
+        self.assertEqual(mx.result_type(1), mx.int32)
+        self.assertEqual(mx.result_type(1.0), mx.float32)
+        self.assertEqual(mx.result_type(1j), mx.complex64)
+        self.assertEqual(mx.result_type(True, 1), mx.int32)
+        self.assertEqual(mx.result_type(1, 2.0), mx.float32)
+        self.assertEqual(mx.result_type(2.0, 1), mx.float32)
+
         self.assertEqual(mx.result_type(mx.float16, 1), mx.float16)
         self.assertEqual(mx.result_type(mx.float16, 1.0), mx.float16)
         self.assertEqual(mx.result_type(1.0, mx.float16), mx.float16)
