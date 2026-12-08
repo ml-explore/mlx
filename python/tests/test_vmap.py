@@ -411,6 +411,25 @@ class TestVmap(mlx_tests.MLXTestCase):
         expected = mx.addmm(mx.moveaxis(c, 2, 0), a, mx.moveaxis(b, 1, 0))
         self.assertTrue(mx.allclose(out, expected))
 
+        # addmm with only c batched
+        a = mx.random.uniform(shape=(3, 4))
+        b = mx.random.uniform(shape=(4, 2))
+        c = mx.random.uniform(shape=(5, 3, 2))
+
+        def fn(c, a, b):
+            return mx.addmm(c, a, b, alpha=2.0, beta=3.0)
+
+        expected = 3.0 * c + 2.0 * (a @ b)
+        out = mx.vmap(fn, in_axes=(0, None, None))(c, a, b)
+        self.assertEqual(out.shape, (5, 3, 2))
+        self.assertTrue(mx.allclose(out, expected))
+
+        out = mx.vmap(fn, in_axes=(1, None, None))(mx.moveaxis(c, 0, 1), a, b)
+        self.assertTrue(mx.allclose(out, expected))
+
+        out = mx.vmap(fn, in_axes=(0, None, None), out_axes=1)(c, a, b)
+        self.assertTrue(mx.allclose(out, mx.moveaxis(expected, 0, 1)))
+
     def test_vmap_slice_update(self):
         src = mx.arange(24, dtype=mx.float32).reshape(3, 4, 2)
         upd = mx.array([[100.0, 200.0]])
