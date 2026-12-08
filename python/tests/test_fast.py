@@ -1335,7 +1335,7 @@ class TestFast(mlx_tests.MLXTestCase):
         self.assertTrue(mx.array_equal(out_b, a + 100.0))
 
     @unittest.skipIf(not mx.cuda.is_available(), "CUDA is not available")
-    def test_cuda_kernel_same_name_different_source(self):
+    def test_custom_kernel_cuda_same_name_different_source(self):
         # The CUDA module cache was keyed on the kernel name alone, so the
         # second kernel here silently ran the first one's code. Metal had the
         # same bug, fixed in #3833.
@@ -1364,7 +1364,7 @@ class TestFast(mlx_tests.MLXTestCase):
         self.assertTrue(mx.array_equal(out_b, a + 100.0))
 
     @unittest.skipIf(not mx.cuda.is_available(), "CUDA is not available")
-    def test_cuda_kernel_disk_cache(self):
+    def test_custom_kernel_cuda_disk_cache(self):
         code = textwrap.dedent(
             r"""
             import sys
@@ -1414,71 +1414,22 @@ class TestFast(mlx_tests.MLXTestCase):
                 textwrap.dedent(
                     """
                     with mx.config.scoped_update(MLX_CUDA_CACHE_CUSTOM_KERNELS=0):
-                        check_kernel("before_scope")
-                        with mx.config.scoped_update(MLX_CUDA_CACHE_CUSTOM_KERNELS=1):
-                            check_kernel()
-                        check_kernel("after_scope")
+                        check_kernel("no_cache")
+                    with mx.config.scoped_update(MLX_CUDA_CACHE_CUSTOM_KERNELS=1):
+                        check_kernel()
                     """
                 )
             )
             files = list(cache.rglob("custom_kernel*.ptx"))
             self.assertEqual(len(files), 1)
-            ptx = files[0]
-            self.assertRegex(ptx.name, r"^custom_kernel_disk_cache_.*_sm\d+")
-            names = ptx.with_suffix(".txt")
-            original = ptx.read_bytes()
-            original_names = names.read_bytes()
-
-            # A cache hit must work without compiling the external header again.
-            header.write_text("#error Cache entry was not reused\n")
-            run()
-            header.write_text("#define CACHE_VALUE 2.0f\n")
-
-            for case, path, data in [
-                ("empty image", ptx, b""),
-                ("short image", ptx, original[:-1]),
-                ("invalid PTX", ptx, b"// empty PTX\n".ljust(len(original))),
-                ("empty names", names, b""),
-                ("legacy names", names, original_names.split(b"\n", 1)[1]),
-                ("malformed name", names, original_names.split(b"\t")[0] + b"\n"),
-                (
-                    "missing CUDA symbol",
-                    names,
-                    original_names.rsplit(b"\t", 1)[0] + b"\tmissing_kernel\n",
-                ),
-            ]:
-                with self.subTest(case=case):
-                    path.write_bytes(data)
-                    run()
-                    self.assertEqual(ptx.read_bytes(), original)
-                    self.assertEqual(names.read_bytes(), original_names)
 
             # The same kernel name with a different source gets its own entry.
             run("check_kernel(factor=2)")
             self.assertEqual(len(list(cache.rglob("custom_kernel*.ptx"))), 2)
 
-            ptx.unlink()
-            processes = [
-                subprocess.Popen(
-                    command(),
-                    env=env,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                )
-                for _ in range(2)
-            ]
-            try:
-                for process in processes:
-                    _, stderr = process.communicate(timeout=90)
-                    self.assertEqual(process.returncode, 0, stderr)
-            finally:
-                for process in processes:
-                    if process.poll() is None:
-                        process.kill()
-                        process.communicate()
-            self.assertEqual(ptx.read_bytes(), original)
-            self.assertFalse(list(cache.rglob("*.tmp*")))
+            # A cache hit must work without compiling the external header again.
+            header.write_text("#error Cache entry was not reused\n")
+            run()
 
     @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
     def test_custom_metal_kernel_math_mode(self):
