@@ -95,6 +95,12 @@ class TestLoad(mlx_tests.MLXTestCase):
         with self.assertRaises(Exception):
             out = mx.load(save_file, stream=mx.cpu)
 
+    def test_load_missing_file(self):
+        for ext in ["npy", "safetensors"]:
+            save_file = os.path.join(self.test_dir, f"missing.{ext}")
+            with self.assertRaises(RuntimeError):
+                mx.load(save_file)
+
     def test_load_npy_read_error(self):
         save_file = os.path.join(self.test_dir, "truncated.npy")
         expected = np.arange(16, dtype=np.float32)
