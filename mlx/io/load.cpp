@@ -478,8 +478,8 @@ std::shared_ptr<ThreadPool> acquire_batch_pool() {
 } // namespace
 
 void write_and_replace(
-    const std::string& file,
-    const std::function<void(const std::string&)>& write) {
+    const std::filesystem::path& file,
+    const std::function<void(const std::filesystem::path&)>& write) {
   namespace fs = std::filesystem;
 
   // Replace the file a symlink points to, not the symlink.
@@ -491,7 +491,8 @@ void write_and_replace(
   }
 
   // A unique name, so concurrent saves to the same file do not share it.
-  auto tmp = target.string() + ".tmp" + std::to_string(std::random_device{}());
+  auto tmp = target;
+  tmp += ".tmp" + std::to_string(std::random_device{}());
   try {
     write(tmp);
     if (exists) {
@@ -502,6 +503,14 @@ void write_and_replace(
     fs::remove(tmp, error);
     throw;
   }
+}
+
+void write_and_replace(
+    const std::string& file,
+    const std::function<void(const std::string&)>& write) {
+  write_and_replace(
+      std::filesystem::path(file),
+      [&](const std::filesystem::path& tmp) { write(tmp.string()); });
 }
 
 ThreadPool& thread_pool() {

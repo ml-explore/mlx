@@ -15,7 +15,7 @@ void check_cuda_error(const char* name, CUresult err);
 #define CHECK_CUDA_ERROR(cmd) check_cuda_error(#cmd, (cmd))
 
 // Base class for RAII managed CUDA resources.
-template <typename Handle, cudaError_t (*Destroy)(Handle)>
+template <typename Handle, auto Destroy>
 class CudaHandle {
  public:
   CudaHandle(Handle handle = nullptr) : handle_(handle) {}
@@ -42,11 +42,11 @@ class CudaHandle {
     return *this;
   }
 
-  void reset() {
+  void reset(Handle handle = nullptr) {
     if (handle_ != nullptr) {
       CHECK_CUDA_ERROR(Destroy(handle_));
-      handle_ = nullptr;
     }
+    handle_ = handle;
   }
 
   Handle release() {
