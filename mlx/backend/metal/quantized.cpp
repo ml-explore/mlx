@@ -2589,7 +2589,15 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   // matmuls and reuse reading x and w.
   //
   // TODO: Tune 16 and 4 here a bit better.
-  if (M == 1 && B >= 16 && right_sorted_ == true && B / E >= 4) {
+  if (M == 1 && right_sorted_ &&
+      ((B >= 16 && B / E >= 4) ||
+       (E == 64 && B >= 192 && B < 256 && transpose_ &&
+        mode_ == QuantizationMode::Affine && (bits_ == 4 || bits_ == 8) &&
+        (group_size_ == 32 || group_size_ == 64 || group_size_ == 128) &&
+        (x.dtype() == float16 || x.dtype() == bfloat16) && N >= 512 &&
+        N <= 2048 && N % 64 == 0 && K >= 768 && K <= 2048 && K % 64 == 0 &&
+        metal::is_nax_available() &&
+        d.get_architecture() == "applegpu_g17g"))) {
     gather_qmm_rhs(
         x,
         w,

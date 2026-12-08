@@ -2580,6 +2580,7 @@ class TestQuantized(mlx_tests.MLXTestCase):
         parameters = [
             # L, K, D, E, I, transpose
             (32, 512, 512, 4, 2, True, "affine"),
+            (24, 1024, 2048, 64, 8, True, "affine"),
             (32, 512, 544, 4, 2, True, "mxfp4"),
             (32, 512, 544, 4, 2, True, "nvfp4"),
             (32, 512, 544, 4, 2, True, "mxfp8"),
