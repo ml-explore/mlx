@@ -5146,3 +5146,29 @@ TEST_CASE("test ops and their gradients keep the caller's stream") {
     check_stream(outs[1], s);
   }
 }
+
+TEST_CASE("test searchsorted with sorter") {
+  auto a = array({4.0f, 1.0f, 2.0f, 2.0f});
+  auto sorter = argsort(a);
+  auto v = array({0.0f, 1.0f, 2.0f, 3.0f, 5.0f});
+
+  auto left = searchsorted(a, v, "left", sorter);
+  CHECK(array_equal(left, array({0u, 0u, 1u, 3u, 4u}, uint32)).item<bool>());
+
+  auto right = searchsorted(a, v, "right", sorter);
+  CHECK(array_equal(right, array({0u, 1u, 3u, 3u, 4u}, uint32)).item<bool>());
+
+  auto s = new_stream(Device::cpu);
+  auto on_stream = searchsorted(a, v, "left", sorter, s);
+  CHECK(on_stream.primitive().stream() == s);
+
+  // Invalid sorter checks
+  CHECK_THROWS_AS(
+      searchsorted(a, v, "left", zeros({2, 2}, int32)), std::invalid_argument);
+  CHECK_THROWS_AS(
+      searchsorted(a, v, "left", array({0.0f, 1.0f, 2.0f, 3.0f})),
+      std::invalid_argument);
+  CHECK_THROWS_AS(
+      searchsorted(a, v, "left", array({0, 1, 2}, int32)),
+      std::invalid_argument);
+}
