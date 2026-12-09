@@ -2,8 +2,11 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cstring>
 #include <memory>
 #include <span>
+#include <vector>
 
 #include "jaccl/rdma.h"
 
@@ -11,6 +14,14 @@ constexpr int MESH_MAX_PEERS = 8;
 constexpr int MESH_PIPELINE = 2;
 constexpr int64_t MAX_BUFFER_SIZE = FRAME_SIZE * (1 << (BUFFER_SIZES - 1));
 constexpr size_t MESH_MULTI_WIRE_MIN_BYTES = 512 * 1024;
+constexpr size_t WIDE_BUFFER_SIZE = 1920 * 1024;
+constexpr size_t WIDE_MIN_BYTES = 16 * 1024 * 1024;
+constexpr size_t TB5_MAX_POSTED_RECV_BYTES = 4 * 1024 * 1024;
+constexpr size_t WIDE_WIRE_ALIGN = 64;
+
+static_assert(
+    MESH_PIPELINE * WIDE_BUFFER_SIZE < TB5_MAX_POSTED_RECV_BYTES,
+    "Posted RX must stay below Apple librdma 4 MiB per-QP limit");
 
 namespace jaccl {
 
@@ -42,16 +53,21 @@ class MeshImpl {
     // Our own data is copied to a staging buffer to ensure we can reduce it in
     // the output when needed.
 
-    auto [sz, buffer_size] = buffer_size_from_message(size * sizeof(T));
+    auto [sz, buffer_size] =
+        select_buffer(static_cast<size_t>(size) * sizeof(T), /*scatter=*/false);
     int64_t N = buffer_size / sizeof(T);
     constexpr int PIPELINE = 2;
     constexpr int WC_NUM = PIPELINE * MESH_MAX_PEERS * 2;
     int64_t total = static_cast<int64_t>(size);
     int num_peers = size_ - 1;
+    auto wire_for = [&](int64_t elems) -> size_t {
+      return wire_length(
+          sz, static_cast<size_t>(elems) * sizeof(T), buffer_size);
+    };
 
     // A helper for convenient access to the staging buffer.
     auto local_staging = [&](int buff) -> T* {
-      return reinterpret_cast<T*>(staging_mem_.get() + buff * MAX_BUFFER_SIZE);
+      return reinterpret_cast<T*>(staging_mem_.get() + buff * staging_stride_);
     };
 
     // Counters to maintain the state of transfers
@@ -68,18 +84,21 @@ class MeshImpl {
     // Prefill the pipeline
     int buff = 0;
     while (read_offset < total && buff < PIPELINE) {
-      post_recv_all(sz, buff);
+      int64_t elems = std::min(N, total - read_offset);
+      size_t actual_b = static_cast<size_t>(elems) * sizeof(T);
+      size_t wire_b = wire_for(elems);
+      post_recv_all(sz, buff, wire_b);
 
       // Copy the local data to send buffer and staging buffer
-      int64_t elems = std::min(N, total - read_offset);
       std::copy(
           in + read_offset, in + read_offset + elems, local_staging(buff));
-      std::copy(
-          in + read_offset,
-          in + read_offset + elems,
-          send_buffer(sz, buff).begin<T>());
+      copy_padded(
+          send_buffer(sz, buff).begin<char>(),
+          reinterpret_cast<const char*>(in + read_offset),
+          actual_b,
+          wire_b);
       recv_end[rank_]++;
-      post_send_all(sz, buff);
+      post_send_all(sz, buff, wire_b);
 
       buff++;
       in_flight += 2 * num_peers;
@@ -112,11 +131,14 @@ class MeshImpl {
           completed_send_count[buff]++;
           if (completed_send_count[buff] == num_peers) {
             int64_t elems = std::min(N, total - read_offset);
-            std::copy(
-                in + read_offset,
-                in + read_offset + elems,
-                send_buffer(sz, buff).begin<T>());
-            post_send_all(sz, buff);
+            size_t actual_b = static_cast<size_t>(elems) * sizeof(T);
+            size_t wire_b = wire_for(elems);
+            copy_padded(
+                send_buffer(sz, buff).begin<char>(),
+                reinterpret_cast<const char*>(in + read_offset),
+                actual_b,
+                wire_b);
+            post_send_all(sz, buff, wire_b);
 
             completed_send_count[buff] = 0;
             in_flight += num_peers;
@@ -180,7 +202,8 @@ class MeshImpl {
           // Check if we need to post another receive
           int64_t next_chunk = static_cast<int64_t>(reduce_chunk) + PIPELINE;
           if (next_chunk < total_chunks) {
-            recv_from(sz, reduce_rank, b);
+            int64_t next_elems = std::min(N, total - next_chunk * N);
+            recv_from(sz, reduce_rank, b, wire_for(next_elems));
             in_flight++;
           }
         }
@@ -217,27 +240,34 @@ class MeshImpl {
     }
 
     // Fully connected all gather
-    auto [sz, N] = buffer_size_from_message(n_bytes);
+    auto [sz, N] =
+        select_buffer(static_cast<size_t>(n_bytes), /*scatter=*/false);
     constexpr int PIPELINE = 2;
     constexpr int WC_NUM = PIPELINE * MESH_MAX_PEERS * 2;
     int64_t total = static_cast<int64_t>(n_bytes);
     int num_peers = size_ - 1;
+    auto wire_for = [&](int64_t bytes) -> size_t {
+      return wire_length(sz, static_cast<size_t>(bytes), N);
+    };
 
     // Counters to maintain the state of transfers
     int in_flight = 0;
-    int read_offset = 0;
+    int64_t read_offset = 0;
     int completed_send_count[PIPELINE] = {0};
-    int write_offset[MESH_MAX_PEERS] = {0};
+    int64_t write_offset[MESH_MAX_PEERS] = {0};
 
     // Prefill the pipeline
     int buff = 0;
     while (read_offset < total && buff < PIPELINE) {
-      post_recv_all(sz, buff);
-      std::copy(
+      int64_t actual = std::min(N, total - read_offset);
+      size_t wire_b = wire_for(actual);
+      post_recv_all(sz, buff, wire_b);
+      copy_padded(
+          send_buffer(sz, buff).begin<char>(),
           our_data + read_offset,
-          our_data + std::min(read_offset + N, total),
-          send_buffer(sz, buff).begin<char>());
-      post_send_all(sz, buff);
+          static_cast<size_t>(actual),
+          wire_b);
+      post_send_all(sz, buff, wire_b);
 
       buff++;
       in_flight += 2 * num_peers;
@@ -261,11 +291,14 @@ class MeshImpl {
         if (work_type == SEND_WR && read_offset < total) {
           completed_send_count[buff]++;
           if (completed_send_count[buff] == num_peers) {
-            std::copy(
+            int64_t actual = std::min(N, total - read_offset);
+            size_t wire_b = wire_for(actual);
+            copy_padded(
+                send_buffer(sz, buff).begin<char>(),
                 our_data + read_offset,
-                our_data + std::min(read_offset + N, total),
-                send_buffer(sz, buff).begin<char>());
-            post_send_all(sz, buff);
+                static_cast<size_t>(actual),
+                wire_b);
+            post_send_all(sz, buff, wire_b);
 
             completed_send_count[buff] = 0;
             in_flight += num_peers;
@@ -281,8 +314,9 @@ class MeshImpl {
                   std::min(N, total - write_offset[rank]),
               data + rank * stride + write_offset[rank]);
           write_offset[rank] += N;
-          if (write_offset[rank] + N * (PIPELINE - 1) < total) {
-            recv_from(sz, rank, buff);
+          int64_t next_off = write_offset[rank] + N * (PIPELINE - 1);
+          if (next_off < total) {
+            recv_from(sz, rank, buff, wire_for(std::min(N, total - next_off)));
             in_flight++;
           }
         }
@@ -312,12 +346,17 @@ class MeshImpl {
 
     const T* our_chunk = in + static_cast<int64_t>(rank_) * stride;
 
-    auto [sz, buffer_size] = buffer_size_from_message(count * sizeof(T));
+    auto [sz, buffer_size] =
+        select_buffer(static_cast<size_t>(count) * sizeof(T), /*scatter=*/true);
     int64_t N = buffer_size / sizeof(T);
     constexpr int PIPELINE = 2;
     constexpr int WC_NUM = PIPELINE * MESH_MAX_PEERS * 2;
     int64_t total = static_cast<int64_t>(count);
     int num_peers = size_ - 1;
+    auto wire_for = [&](int64_t elems) -> size_t {
+      return wire_length(
+          sz, static_cast<size_t>(elems) * sizeof(T), buffer_size);
+    };
 
     // Seed the output with our own chunk.
     std::copy_n(our_chunk, total, out);
@@ -332,7 +371,9 @@ class MeshImpl {
     int buff = 0;
     while (read_offset < total && buff < PIPELINE) {
       int64_t elems = std::min(N, total - read_offset);
-      scatter_post_recv_all(sz, buff);
+      size_t actual_b = static_cast<size_t>(elems) * sizeof(T);
+      size_t wire_b = wire_for(elems);
+      scatter_post_recv_all(sz, buff, wire_b);
       // Stage the chunk destined for each peer p (our input chunk p) into that
       // peer's send buffer.
       for (int p = 0; p < size_; p++) {
@@ -340,10 +381,13 @@ class MeshImpl {
           continue;
         }
         const T* src = in + static_cast<int64_t>(p) * stride + read_offset;
-        std::copy(
-            src, src + elems, scatter_send_buffer(sz, buff, p).begin<T>());
+        copy_padded(
+            scatter_send_buffer(sz, buff, p).begin<char>(),
+            reinterpret_cast<const char*>(src),
+            actual_b,
+            wire_b);
       }
-      scatter_post_send_all(sz, buff);
+      scatter_post_send_all(sz, buff, wire_b);
 
       buff++;
       in_flight += 2 * num_peers;
@@ -369,18 +413,21 @@ class MeshImpl {
           completed_send_count[buff]++;
           if (completed_send_count[buff] == num_peers) {
             int64_t elems = std::min(N, total - read_offset);
+            size_t actual_b = static_cast<size_t>(elems) * sizeof(T);
+            size_t wire_b = wire_for(elems);
             for (int p = 0; p < size_; p++) {
               if (p == rank_) {
                 continue;
               }
               const T* src =
                   in + static_cast<int64_t>(p) * stride + read_offset;
-              std::copy(
-                  src,
-                  src + elems,
-                  scatter_send_buffer(sz, buff, p).begin<T>());
+              copy_padded(
+                  scatter_send_buffer(sz, buff, p).begin<char>(),
+                  reinterpret_cast<const char*>(src),
+                  actual_b,
+                  wire_b);
             }
-            scatter_post_send_all(sz, buff);
+            scatter_post_send_all(sz, buff, wire_b);
 
             completed_send_count[buff] = 0;
             in_flight += num_peers;
@@ -397,8 +444,10 @@ class MeshImpl {
               out + write_offset[rank],
               elems);
           write_offset[rank] += N;
-          if (write_offset[rank] + N * (PIPELINE - 1) < total) {
-            scatter_recv_from(sz, rank, buff);
+          int64_t next_off = write_offset[rank] + N * (PIPELINE - 1);
+          if (next_off < total) {
+            scatter_recv_from(
+                sz, rank, buff, wire_for(std::min(N, total - next_off)));
             in_flight++;
           }
         }
@@ -553,6 +602,74 @@ class MeshImpl {
   }
 
  private:
+  static size_t wire_length(int sz, size_t actual_bytes, size_t buf_size) {
+    if (sz < BUFFER_SIZES) {
+      return buf_size;
+    }
+    return (actual_bytes + WIDE_WIRE_ALIGN - 1) & ~(WIDE_WIRE_ALIGN - 1);
+  }
+
+  static void
+  copy_padded(char* dst, const char* src, size_t actual_b, size_t wire_b) {
+    std::memcpy(dst, src, actual_b);
+    if (wire_b > actual_b) {
+      std::memset(dst + actual_b, 0, wire_b - actual_b);
+    }
+  }
+
+  std::pair<int, int64_t> select_buffer(size_t n_bytes, bool scatter) {
+    if (n_bytes >= WIDE_MIN_BYTES && supports_large_rdma_buffers()) {
+      ensure_wide_buffers(scatter);
+      return {BUFFER_SIZES, static_cast<int64_t>(WIDE_BUFFER_SIZE)};
+    }
+    return buffer_size_from_message(static_cast<int64_t>(n_bytes));
+  }
+
+  void ensure_wide_buffers(bool need_scatter) {
+    if (!need_scatter && wide_buffers_.empty()) {
+      std::vector<SharedBuffer> bufs;
+      bufs.reserve(static_cast<size_t>(MESH_PIPELINE * size_));
+      for (int i = 0; i < MESH_PIPELINE; i++) {
+        for (int j = 0; j < size_; j++) {
+          bufs.emplace_back(WIDE_BUFFER_SIZE);
+          if (j == rank_) {
+            for (auto& conn : connections_) {
+              if (conn.ctx != nullptr) {
+                bufs.back().register_to_protection_domain(
+                    conn.protection_domain);
+              }
+            }
+          } else {
+            bufs.back().register_to_protection_domain(
+                connections_[j].protection_domain);
+          }
+        }
+      }
+      wide_buffers_ = std::move(bufs);
+      if (staging_stride_ < WIDE_BUFFER_SIZE) {
+        staging_mem_ =
+            std::make_unique<char[]>(MESH_PIPELINE * WIDE_BUFFER_SIZE);
+        staging_stride_ = WIDE_BUFFER_SIZE;
+      }
+    }
+    if (need_scatter && wide_scatter_buffers_.empty()) {
+      int n_peers = size_ - 1;
+      std::vector<SharedBuffer> sbufs;
+      sbufs.reserve(static_cast<size_t>(MESH_PIPELINE * 2 * n_peers));
+      for (int i = 0; i < MESH_PIPELINE * 2; i++) {
+        for (int peer = 0; peer < size_; peer++) {
+          if (peer == rank_) {
+            continue;
+          }
+          sbufs.emplace_back(WIDE_BUFFER_SIZE);
+          sbufs.back().register_to_protection_domain(
+              connections_[peer].protection_domain);
+        }
+      }
+      wide_scatter_buffers_ = std::move(sbufs);
+    }
+  }
+
   void send_to(int sz, int rank, int buff) {
     connections_[rank].post_send(
         send_buffer(sz, buff), SEND_WR << 16 | buff << 8 | rank);
@@ -563,74 +680,99 @@ class MeshImpl {
         recv_buffer(sz, buff, rank), RECV_WR << 16 | buff << 8 | rank);
   }
 
+  void recv_from(int sz, int rank, int buff, size_t wire_b) {
+    connections_[rank].post_recv(
+        recv_buffer(sz, buff, rank), wire_b, RECV_WR << 16 | buff << 8 | rank);
+  }
+
   SharedBuffer& send_buffer(int sz, int buff) {
+    if (sz == BUFFER_SIZES) {
+      return wide_buffers_[buff * size_ + rank_];
+    }
     return buffers_[sz * NUM_BUFFERS * size_ + buff * size_ + rank_];
   }
 
   SharedBuffer& recv_buffer(int sz, int buff, int rank) {
+    if (sz == BUFFER_SIZES) {
+      return wide_buffers_[buff * size_ + rank];
+    }
     return buffers_[sz * NUM_BUFFERS * size_ + buff * size_ + rank];
   }
 
-  void post_send_all(int sz, int buff) {
+  void post_send_all(int sz, int buff, size_t wire_b) {
     auto& b = send_buffer(sz, buff);
     int wr_id = SEND_WR << 16 | buff << 8;
     for (int i = 0; i < size_; i++) {
       if (i == rank_) {
         continue;
       }
-      connections_[i].post_send(b, wr_id | i);
+      connections_[i].post_send(b, wire_b, wr_id | i);
     }
   }
 
-  void post_recv_all(int sz, int buff) {
-    int b = sz * NUM_BUFFERS * size_ + buff * size_;
+  void post_recv_all(int sz, int buff, size_t wire_b) {
     int wr_id = RECV_WR << 16 | buff << 8;
     for (int i = 0; i < size_; i++) {
       if (i == rank_) {
         continue;
       }
-      connections_[i].post_recv(buffers_[b + i], wr_id | i);
+      connections_[i].post_recv(recv_buffer(sz, buff, i), wire_b, wr_id | i);
     }
   }
 
   // Scatter buffer helpers. Per (sz, buff) tile there are 2 * size_ slots: the
   // first size_ are send buffers (slot p is sent to peer p) and the next size_
   // are recv buffers (slot p receives from peer p).
+  int peer_index(int peer) const {
+    return (peer < rank_) ? peer : (peer - 1);
+  }
+
   SharedBuffer& scatter_send_buffer(int sz, int buff, int peer) {
+    if (sz == BUFFER_SIZES) {
+      return wide_scatter_buffers_[buff * 2 * (size_ - 1) + peer_index(peer)];
+    }
     return scatter_buffers_
         [sz * NUM_BUFFERS * 2 * size_ + buff * 2 * size_ + peer];
   }
 
   SharedBuffer& scatter_recv_buffer(int sz, int buff, int peer) {
+    if (sz == BUFFER_SIZES) {
+      return wide_scatter_buffers_
+          [(buff * 2 + 1) * (size_ - 1) + peer_index(peer)];
+    }
     return scatter_buffers_
         [sz * NUM_BUFFERS * 2 * size_ + buff * 2 * size_ + size_ + peer];
   }
 
-  void scatter_send_to(int sz, int rank, int buff) {
+  void scatter_send_to(int sz, int rank, int buff, size_t wire_b) {
     connections_[rank].post_send(
-        scatter_send_buffer(sz, buff, rank), SEND_WR << 16 | buff << 8 | rank);
+        scatter_send_buffer(sz, buff, rank),
+        wire_b,
+        SEND_WR << 16 | buff << 8 | rank);
   }
 
-  void scatter_recv_from(int sz, int rank, int buff) {
+  void scatter_recv_from(int sz, int rank, int buff, size_t wire_b) {
     connections_[rank].post_recv(
-        scatter_recv_buffer(sz, buff, rank), RECV_WR << 16 | buff << 8 | rank);
+        scatter_recv_buffer(sz, buff, rank),
+        wire_b,
+        RECV_WR << 16 | buff << 8 | rank);
   }
 
-  void scatter_post_send_all(int sz, int buff) {
+  void scatter_post_send_all(int sz, int buff, size_t wire_b) {
     for (int i = 0; i < size_; i++) {
       if (i == rank_) {
         continue;
       }
-      scatter_send_to(sz, i, buff);
+      scatter_send_to(sz, i, buff, wire_b);
     }
   }
 
-  void scatter_post_recv_all(int sz, int buff) {
+  void scatter_post_recv_all(int sz, int buff, size_t wire_b) {
     for (int i = 0; i < size_; i++) {
       if (i == rank_) {
         continue;
       }
-      scatter_recv_from(sz, i, buff);
+      scatter_recv_from(sz, i, buff, wire_b);
     }
   }
 
@@ -640,6 +782,9 @@ class MeshImpl {
   std::span<SharedBuffer> buffers_;
   std::span<SharedBuffer> scatter_buffers_;
   std::unique_ptr<char[]> staging_mem_;
+  size_t staging_stride_{MAX_BUFFER_SIZE};
+  std::vector<SharedBuffer> wide_buffers_;
+  std::vector<SharedBuffer> wide_scatter_buffers_;
 };
 
 } // namespace jaccl

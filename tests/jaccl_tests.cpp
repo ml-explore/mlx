@@ -25,8 +25,10 @@
 #include <vector>
 
 #include <jaccl/jaccl.h>
+#include <jaccl/mesh_impl.h>
 #include <jaccl/rdma.h>
 #include <jaccl/threadpool.h>
+#include <jaccl/types.h>
 
 namespace {
 
@@ -65,6 +67,7 @@ struct FakeQP {
   std::mutex mutex;
   std::deque<PostedRecv> recv_queue;
   std::deque<PendingSend> pending_sends;
+  size_t posted_rx_bytes{0};
 };
 
 FakeQP* fake_qp(ibv_qp* qp) {
@@ -239,6 +242,9 @@ class FakeRDMAFabric {
   std::atomic<int> dealloc_pd_while_mr_alive{};
   std::atomic<int> dereg_null_mr{};
   std::atomic<bool> fail_next_reg_mr{false};
+  std::atomic<size_t> max_posted_rx_bytes{};
+  std::atomic<int> size_mismatches{};
+  std::atomic<int> unaligned_posts{};
 
  private:
   struct AllGatherSlot {
@@ -432,6 +438,10 @@ class FakeRDMAFabric {
         std::views::iota(std::ptrdiff_t{}, n), [&recvs, &sends, peer](auto i) {
           auto& recv = recvs[i];
           auto& send = sends[i];
+          peer->posted_rx_bytes -= recv.length;
+          if (send.data.size() != recv.length) {
+            instance_->size_mismatches.fetch_add(1);
+          }
           auto len = std::min<uint32_t>(send.data.size(), recv.length);
           std::copy_n(send.data.begin(), len, recv.addr);
           {
@@ -467,15 +477,22 @@ class FakeRDMAFabric {
     }
 
     std::lock_guard lock(fqp->mutex);
-    std::ranges::transform(
-        WorkRequests(wr),
-        std::back_inserter(fqp->recv_queue),
-        [](const ibv_recv_wr& cur) {
-          return PostedRecv{
+    for (const auto& cur : WorkRequests(wr)) {
+      if (cur.sg_list[0].length % 64 != 0) {
+        instance_->unaligned_posts.fetch_add(1);
+      }
+      fqp->recv_queue.push_back(
+          PostedRecv{
               cur.wr_id,
               reinterpret_cast<std::byte*>(cur.sg_list[0].addr),
-              cur.sg_list[0].length};
-        });
+              cur.sg_list[0].length});
+      fqp->posted_rx_bytes += cur.sg_list[0].length;
+      size_t prev = instance_->max_posted_rx_bytes.load();
+      while (fqp->posted_rx_bytes > prev &&
+             !instance_->max_posted_rx_bytes.compare_exchange_weak(
+                 prev, fqp->posted_rx_bytes)) {
+      }
+    }
     deliver(fqp);
     return 0;
   }
@@ -508,6 +525,9 @@ class FakeRDMAFabric {
         WorkRequests(wr),
         std::back_inserter(peer->pending_sends),
         [fqp](const ibv_send_wr& cur) {
+          if (cur.sg_list[0].length % 64 != 0) {
+            instance_->unaligned_posts.fetch_add(1);
+          }
           auto* src = reinterpret_cast<const std::byte*>(cur.sg_list[0].addr);
           return PendingSend{
               cur.wr_id,
@@ -539,6 +559,7 @@ class FakeRDMAFabric {
     }
     fqp.recv_queue.clear();
     fqp.pending_sends.clear();
+    fqp.posted_rx_bytes = 0;
   }
 
   static int poll_cq(ibv_cq* cq, int num_entries, ibv_wc* wc) {
@@ -960,5 +981,117 @@ TEST_CASE("test jaccl mesh teardown order, failed reg_mr, and config default") {
     }
     CHECK_EQ(fabric.dereg_null_mr.load(), 0);
     CHECK_EQ(fabric.active_mrs.load(), 0);
+  }
+}
+
+TEST_CASE(
+    "test jaccl lazy wide buffers stay under 4 MiB RX and match exact lengths") {
+  for (int size : {2, 3, 4}) {
+    FakeRDMAFabric fabric;
+    std::vector<std::vector<std::vector<std::string>>> devices(
+        size, std::vector<std::vector<std::string>>(size));
+    int dev_id = 0;
+    for (int i = 0; i < size; i++) {
+      for (int j = 0; j < size; j++) {
+        if (i != j) {
+          devices[i][j].push_back("fake_rdma_" + std::to_string(dev_id++));
+        }
+      }
+    }
+    auto factory = fabric.make_all_gather_factory();
+    std::vector<std::shared_ptr<jaccl::Group>> groups(size);
+    auto run_ranks = [&](auto&& fn) {
+      std::vector<std::thread> threads;
+      for (int r = 0; r < size; r++) {
+        threads.emplace_back([&, r] { fn(r); });
+      }
+      for (auto& t : threads) {
+        t.join();
+      }
+    };
+    run_ranks([&](int r) {
+      groups[r] = jaccl::init(
+          jaccl::Config().set_rank(r).set_devices(devices).set_all_gather(
+              factory(r, size)),
+          true);
+    });
+
+    int mrs_after_init = fabric.active_mrs.load();
+
+    // Below WIDE_MIN_BYTES (4 MiB): no wide MRs allocated.
+    {
+      size_t elems = 1024 * 1024;
+      std::vector<std::vector<float>> in(size, std::vector<float>(elems, 1.0f));
+      std::vector<std::vector<float>> out(
+          size, std::vector<float>(elems, 0.0f));
+      run_ranks([&](int r) {
+        groups[r]->all_sum(
+            in[r].data(), out[r].data(), elems * sizeof(float), jaccl::Float32);
+      });
+      CHECK_EQ(fabric.active_mrs.load(), mrs_after_init);
+      CHECK_EQ(out[0].front(), static_cast<float>(size));
+      CHECK_EQ(out[0].back(), static_cast<float>(size));
+    }
+
+    // Wide all_sum (>= 16 MiB per shard) with odd tail.
+    {
+      size_t elems = static_cast<size_t>(size) * (4 * 1024 * 1024) + 13;
+      std::vector<std::vector<float>> in(size, std::vector<float>(elems));
+      std::vector<std::vector<float>> out(
+          size, std::vector<float>(elems, 0.0f));
+      for (int r = 0; r < size; r++) {
+        for (size_t i = 0; i < elems; i++) {
+          in[r][i] = static_cast<float>((r + 1) + (i % 7));
+        }
+      }
+      run_ranks([&](int r) {
+        groups[r]->all_sum(
+            in[r].data(), out[r].data(), elems * sizeof(float), jaccl::Float32);
+      });
+      CHECK_GT(fabric.active_mrs.load(), mrs_after_init);
+      for (int r = 0; r < size; r++) {
+        for (size_t i : {size_t{0}, elems / 2, elems - 1}) {
+          float exp = 0.0f;
+          for (int p = 0; p < size; p++) {
+            exp += in[p][i];
+          }
+          CHECK_EQ(out[r][i], exp);
+        }
+      }
+    }
+
+    // Wide sum_scatter + all_gather with odd tail.
+    {
+      size_t shard = 4 * 1024 * 1024 + 11;
+      size_t total = shard * size;
+      std::vector<std::vector<float>> in(size, std::vector<float>(total));
+      std::vector<std::vector<float>> sc(size, std::vector<float>(shard, 0.0f));
+      std::vector<std::vector<float>> ag(size, std::vector<float>(total, 0.0f));
+      for (int r = 0; r < size; r++) {
+        std::fill(in[r].begin(), in[r].end(), static_cast<float>(r + 1));
+      }
+      run_ranks([&](int r) {
+        groups[r]->sum_scatter(
+            in[r].data(), sc[r].data(), shard * sizeof(float), jaccl::Float32);
+      });
+      run_ranks([&](int r) {
+        groups[r]->all_gather(
+            sc[r].data(), ag[r].data(), shard * sizeof(float));
+      });
+      float exp = static_cast<float>(size * (size + 1) / 2);
+      for (int r = 0; r < size; r++) {
+        CHECK_EQ(ag[r].front(), exp);
+        CHECK_EQ(ag[r].back(), exp);
+      }
+    }
+
+    CHECK_LT(fabric.max_posted_rx_bytes.load(), TB5_MAX_POSTED_RECV_BYTES);
+    CHECK_EQ(fabric.size_mismatches.load(), 0);
+    CHECK_EQ(fabric.unaligned_posts.load(), 0);
+
+    groups.clear();
+    CHECK_EQ(fabric.active_mrs.load(), 0);
+    CHECK_EQ(fabric.dereg_while_qp_alive.load(), 0);
+    CHECK_EQ(fabric.dealloc_pd_while_mr_alive.load(), 0);
   }
 }
