@@ -52,6 +52,8 @@ class MLX_API CommandEncoder {
   void set_output_array(array& a, int idx, int64_t offset = 0);
   void register_output_array(const array& a);
   void retain_array(const array& a);
+  // Mark the array as used by another stream.
+  void share_array(const array& a);
   allocator::Data malloc(size_t size);
 
   void add_temporary(array arr);
@@ -104,6 +106,8 @@ class MLX_API CommandEncoder {
   void signal_event(Event event, uint64_t value);
   bool needs_commit() const;
   void commit(std::function<void()> completion = nullptr);
+  // Commit at the end of an eval.
+  void finalize();
   void synchronize();
 #ifndef NDEBUG
   void verify_graph(const char* primitive_name);
@@ -129,6 +133,8 @@ class MLX_API CommandEncoder {
   struct BufferLease;
   const std::shared_ptr<BufferPool>& get_buffer_pool();
   std::shared_ptr<BufferPool> buffer_pool_;
+  // Unique for each stream and eval.
+  uint64_t eval_id_;
   std::unordered_map<const void*, std::shared_ptr<Allocation>> allocations_;
   std::vector<std::shared_ptr<array::Data>> retained_data_;
 

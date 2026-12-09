@@ -23,6 +23,10 @@ void eval(array&) {
   throw std::runtime_error("[gpu::eval] GPU backend is not available");
 }
 
+void commit(Stream) {
+  throw std::runtime_error("[gpu::commit] GPU backend is not available");
+}
+
 void finalize(Stream) {
   throw std::runtime_error("[gpu::finalize] GPU backend is not available");
 }

@@ -209,6 +209,51 @@ class TestMetalStreamReuse(mlx_tests.MLXTestCase):
                 np.testing.assert_array_equal(np.array(result), expected + 1)
                 np.testing.assert_array_equal(np.array(changed), -expected)
 
+    def test_earlier_eval_input_cannot_be_donated_on_another_stream(self):
+        first = mx.new_stream(mx.gpu)
+        second = mx.new_stream(mx.gpu)
+        self.streams.extend((first, second))
+        weight = mx.eye(1024)
+        mx.eval(weight)
+        with mx.stream(first):
+            source = mx.arange(1024 * 1024, dtype=mx.float32).reshape(1024, 1024) * 2
+            mx.eval(source)
+        expected = np.array(source)
+        with mx.stream(first):
+            delayed = mx.ones((1024, 1024))
+            for _ in range(24):
+                delayed = delayed @ weight
+            result = delayed + source
+        changed = mx.negative(source, stream=second)
+        del source
+        # Encode the reader on first before second tries to donate source.
+        mx.eval(changed, result)
+        np.testing.assert_array_equal(np.array(result), expected + 1)
+        np.testing.assert_array_equal(np.array(changed), -expected)
+
+    def test_fenced_input_read_in_later_command_buffer(self):
+        first = mx.new_stream(mx.gpu)
+        second = mx.new_stream(mx.gpu)
+        self.streams.extend((first, second))
+        weight = mx.eye(1024)
+        mx.eval(weight)
+        expected = np.arange(1024 * 1024, dtype=np.float32).reshape(1024, 1024) * 2
+        with mx.config.scoped_update(MLX_MAX_OPS_PER_BUFFER=1):
+            with mx.stream(first):
+                source = (
+                    mx.arange(1024 * 1024, dtype=mx.float32).reshape(1024, 1024) * 2
+                )
+                # Read source first, so that the delay comes after its fence.
+                delayed = source * 0 + 1
+                for _ in range(24):
+                    delayed = delayed @ weight
+                result = delayed + source
+            changed = mx.negative(source, stream=second)
+            del source
+            mx.eval(changed, result)
+        np.testing.assert_array_equal(np.array(result), expected + 1)
+        np.testing.assert_array_equal(np.array(changed), -expected)
+
     def test_reuse_with_concurrent_copies(self):
         weight = mx.eye(256)
         hidden = mx.arange(256 * 256, dtype=mx.float32).reshape(256, 256)

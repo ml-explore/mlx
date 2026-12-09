@@ -65,12 +65,16 @@ void eval(array& arr) {
   }
 }
 
-void finalize(Stream s) {
+void commit(Stream s) {
   auto pool = metal::new_scoped_memory_pool();
   auto& encoder = metal::get_command_encoder(s);
-  auto* cb = encoder.get_command_buffer();
   encoder.end_encoding();
   encoder.commit();
+}
+
+void finalize(Stream s) {
+  auto pool = metal::new_scoped_memory_pool();
+  metal::get_command_encoder(s).finalize();
 }
 
 void synchronize(Stream s) {
