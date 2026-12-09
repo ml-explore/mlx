@@ -260,10 +260,25 @@ instantiate_qmv_fast_narrow(bfloat16_t)
   instantiate_quantized_all_missing_global_scale(type, mxfp8, 32, 8) \
   instantiate_quantized_all_missing_global_scale(type, nvfp4, 16, 4)
 
+#define instantiate_fp8_block(type)                                    \
+  instantiate_qmv_batched(qmv, type, fp8, 128, 8, 0, 0, 4)             \
+  instantiate_qmv_wide_all_missing_global_scale(type, fp8, 128, 8)     \
+  instantiate_qvm_all(type, fp8, 128, 8, 0)                            \
+  instantiate_qmm_aligned_batched(qmm_t, type, fp8, 128, 8, 0, 32, 32) \
+  instantiate_qmm_batched(qmm_n, type, fp8, 128, 8, 0, 32, 32)         \
+  instantiate_simple(gather_qmv, type, fp8, 128, 8, 0)                 \
+  instantiate_simple(gather_qvm, type, fp8, 128, 8, 0)                 \
+  instantiate_qmm_aligned(gather_qmm_t, type, fp8, 128, 8, 0, 32, 32)  \
+  instantiate_qmm(gather_qmm_n, type, fp8, 128, 8, 0, 0, 0, 32, 32)    \
+  instantiate_grouped_qmm_all(type, fp8, 128, 8, 0)
+
 instantiate_quantized_all_quants(float)
 instantiate_quantized_all_quants(float16_t)
 instantiate_quantized_all_quants(bfloat16_t)
 instantiate_quantized_all_quants_no_global_scale(float)
 instantiate_quantized_all_quants_no_global_scale(float16_t)
 instantiate_quantized_all_quants_no_global_scale(bfloat16_t)
+instantiate_fp8_block(float)
+instantiate_fp8_block(float16_t)
+instantiate_fp8_block(bfloat16_t)
 // clang-format on
