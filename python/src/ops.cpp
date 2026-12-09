@@ -2520,24 +2520,40 @@ void init_ops(nb::module_& m) {
       )pbdoc");
   m.def(
       "moveaxis",
-      &mx::moveaxis,
+      [](const mx::array& a,
+         const std::variant<int, std::vector<int>>& source,
+         const std::variant<int, std::vector<int>>& destination,
+         mx::StreamOrDevice s) {
+        if (std::holds_alternative<int>(source) &&
+            std::holds_alternative<int>(destination)) {
+          return mx::moveaxis(
+              a, std::get<int>(source), std::get<int>(destination), s);
+        }
+        auto to_vec = [](const std::variant<int, std::vector<int>>& v) {
+          if (auto pv = std::get_if<int>(&v); pv) {
+            return std::vector<int>{*pv};
+          }
+          return std::get<std::vector<int>>(v);
+        };
+        return mx::moveaxis(a, to_vec(source), to_vec(destination), s);
+      },
       nb::arg(),
       "source"_a,
       "destination"_a,
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def moveaxis(a: array, /, source: int, destination: int, *, stream: StreamOrDevice = None) -> array"),
+          "def moveaxis(a: array, /, source: int | Sequence[int], destination: int | Sequence[int], *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
-        Move an axis to a new position.
+        Move axes of an array to new positions.
 
         Args:
             a (array): Input array.
-            source (int): Specifies the source axis.
-            destination (int): Specifies the destination axis.
+            source (int or Sequence[int]): Original positions of the axes to move.
+            destination (int or Sequence[int]): Destination positions for each of the original axes.
 
         Returns:
-            array: The array with the axis moved.
+            array: The array with moved axes.
       )pbdoc");
   m.def(
       "swapaxes",

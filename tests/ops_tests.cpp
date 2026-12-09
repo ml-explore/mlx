@@ -785,6 +785,17 @@ TEST_CASE("test swap and move axes") {
   CHECK_EQ(moveaxis(a, 0, 1).shape(), Shape{3, 2, 4});
   CHECK_EQ(moveaxis(a, 0, -1).shape(), Shape{3, 4, 2});
   CHECK_EQ(moveaxis(a, -2, 2).shape(), Shape{2, 4, 3});
+
+  // Sequence overloads for moveaxis
+  CHECK_EQ(
+      moveaxis(a, std::vector<int>{}, std::vector<int>{}).shape(),
+      Shape{2, 3, 4});
+  CHECK_EQ(moveaxis(a, {0, 1}, {2, 1}).shape(), Shape{4, 3, 2});
+  CHECK_EQ(moveaxis(a, {0, -1}, {-1, 0}).shape(), Shape{4, 3, 2});
+  CHECK_THROWS_AS(moveaxis(a, {0, 1}, {0}), std::invalid_argument);
+  CHECK_THROWS_AS(moveaxis(a, {0, 0}, {1, 2}), std::invalid_argument);
+  CHECK_THROWS_AS(moveaxis(a, {0, 1}, {2, -1}), std::invalid_argument);
+  CHECK_THROWS_AS(moveaxis(a, {0, 3}, {1, 2}), std::out_of_range);
 }
 
 TEST_CASE("test transpose") {

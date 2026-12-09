@@ -1708,6 +1708,74 @@ array moveaxis(
   return transpose(a, reorder, s);
 }
 
+array moveaxis(
+    const array& a,
+    const std::vector<int>& source,
+    const std::vector<int>& destination,
+    StreamOrDevice s /* = {} */) {
+  if (source.size() != destination.size()) {
+    throw std::invalid_argument(
+        "[moveaxis] `source` and `destination` arguments must have the same "
+        "number of elements.");
+  }
+  if (source.empty()) {
+    return a;
+  }
+  auto ndim = static_cast<int>(a.ndim());
+  auto normalize = [ndim](const std::vector<int>& axes, const char* name) {
+    std::vector<int> out;
+    out.reserve(axes.size());
+    std::vector<bool> seen(ndim, false);
+    for (int ax : axes) {
+      if (ax < -ndim || ax >= ndim) {
+        std::ostringstream msg;
+        msg << "[moveaxis] Invalid axis " << ax << " for array with " << ndim
+            << " dimensions.";
+        throw std::out_of_range(msg.str());
+      }
+      int norm = ax < 0 ? ax + ndim : ax;
+      if (seen[norm]) {
+        std::ostringstream msg;
+        msg << "[moveaxis] Repeated axis " << ax << " in `" << name
+            << "` argument.";
+        throw std::invalid_argument(msg.str());
+      }
+      seen[norm] = true;
+      out.push_back(norm);
+    }
+    return out;
+  };
+  auto src = normalize(source, "source");
+  auto dst = normalize(destination, "destination");
+
+  std::vector<bool> in_source(ndim, false);
+  std::vector<int> reorder(ndim, -1);
+  for (size_t i = 0; i < src.size(); ++i) {
+    in_source[src[i]] = true;
+    reorder[dst[i]] = src[i];
+  }
+  int pos = 0;
+  for (int ax = 0; ax < ndim; ++ax) {
+    if (!in_source[ax]) {
+      while (reorder[pos] != -1) {
+        ++pos;
+      }
+      reorder[pos++] = ax;
+    }
+  }
+  bool is_identity = true;
+  for (int i = 0; i < ndim; ++i) {
+    if (reorder[i] != i) {
+      is_identity = false;
+      break;
+    }
+  }
+  if (is_identity) {
+    return a;
+  }
+  return transpose(a, reorder, s);
+}
+
 array swapaxes(
     const array& a,
     int axis1,

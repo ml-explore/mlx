@@ -826,6 +826,48 @@ class TestOps(mlx_tests.MLXTestCase):
         self.assertEqual(mx.swapaxes(x, 0, 2).shape, (4, 3, 2))
         self.assertEqual(x.swapaxes(0, 2).shape, (4, 3, 2))
 
+        # Sequence source/destination
+        x_np = np.arange(2 * 3 * 4 * 5).reshape((2, 3, 4, 5))
+        x = mx.array(x_np)
+        cases = [
+            ((0, 1), (2, 3)),
+            ((0, 1), (3, 2)),
+            ((0, 2), (-1, -2)),
+            ((-1, -3), (0, 2)),
+            ([0, 3], [2, 0]),
+            ((0, 1, 2, 3), (3, 2, 1, 0)),
+            ((0, 1), (0, 1)),
+            ((), ()),
+            (0, (2,)),
+            ((0,), 2),
+        ]
+        for src, dst in cases:
+            expected = np.moveaxis(x_np, src, dst)
+            self.assertTrue(
+                np.array_equal(np.array(mx.moveaxis(x, src, dst)), expected)
+            )
+            self.assertTrue(np.array_equal(np.array(x.moveaxis(src, dst)), expected))
+
+        # 0-D array with empty sequences
+        x0 = mx.array(1.0)
+        self.assertEqual(mx.moveaxis(x0, (), ()).shape, ())
+
+        # Error cases
+        with self.assertRaises(ValueError):
+            mx.moveaxis(x, (0, 1), (0,))
+        with self.assertRaises(ValueError):
+            mx.moveaxis(x, 0, (0, 1))
+        with self.assertRaises(ValueError):
+            mx.moveaxis(x, (0, 0), (1, 2))
+        with self.assertRaises(ValueError):
+            mx.moveaxis(x, (0, -4), (1, 2))
+        with self.assertRaises(ValueError):
+            mx.moveaxis(x, (0, 1), (2, -2))
+        with self.assertRaises(IndexError):
+            mx.moveaxis(x, (0, 4), (1, 2))
+        with self.assertRaises(IndexError):
+            mx.moveaxis(x, (0, 1), (1, -5))
+
     def test_sum(self):
         x = mx.array(
             [

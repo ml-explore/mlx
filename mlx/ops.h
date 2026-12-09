@@ -384,9 +384,14 @@ MLX_API array matrix_transpose(const array& a, StreamOrDevice s = {});
 MLX_API array
 swapaxes(const array& a, int axis1, int axis2, StreamOrDevice s = {});
 
-/** Move an axis of an array. */
+/** Move axes of an array to new positions. */
 MLX_API array
 moveaxis(const array& a, int source, int destination, StreamOrDevice s = {});
+MLX_API array moveaxis(
+    const array& a,
+    const std::vector<int>& source,
+    const std::vector<int>& destination,
+    StreamOrDevice s = {});
 
 /** Pad an array with a constant value */
 MLX_API array
