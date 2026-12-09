@@ -1893,10 +1893,8 @@ template <
   (void)lid;
 
   constexpr int BK_padded = (BK + 16 / sizeof(T));
-  using TW = metal::conditional_t<
-      use_fp4_half_loader<T, group_size, bits>(),
-      half,
-      T>;
+  using TW =
+      metal::conditional_t<use_fp4_half_loader<T, group_size, bits>(), half, T>;
 
   threadgroup T Xs[BM * BK_padded];
   threadgroup TW Ws[BN * BK_padded];
@@ -2318,10 +2316,8 @@ template <
   constexpr int BK_padded = (BK + 16 / sizeof(T));
   constexpr int pack_factor = get_pack_factor<8, bits>();
   constexpr int bytes_per_pack = get_bytes_per_pack();
-  using TW = metal::conditional_t<
-      use_fp4_half_loader<T, group_size, bits>(),
-      half,
-      T>;
+  using TW =
+      metal::conditional_t<use_fp4_half_loader<T, group_size, bits>(), half, T>;
 
   threadgroup T Xs[BM * BK_padded];
   threadgroup TW Ws[BN * BK_padded];
@@ -2588,8 +2584,7 @@ template <
   }
 
   if constexpr (has_global_scale) {
-    const float inv_scale_enc =
-        global_scale[group] / (F8E4M3_MAX * F4E2M1_MAX);
+    const float inv_scale_enc = global_scale[group] / (F8E4M3_MAX * F4E2M1_MAX);
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < decltype(mma_op.Ctile)::kElemsPerTile; i++) {
       mma_op.Ctile.elems()[i] *= inv_scale_enc;
@@ -2600,9 +2595,7 @@ template <
     mma_op.store_result(y, N);
   } else {
     mma_op.store_result_safe(
-        y,
-        N,
-        short2((align_N || tgp_bn == BN) ? BN : tgp_bn, tgp_bm));
+        y, N, short2((align_N || tgp_bn == BN) ? BN : tgp_bn, tgp_bm));
   }
 }
 
