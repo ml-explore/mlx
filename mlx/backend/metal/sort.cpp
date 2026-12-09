@@ -249,22 +249,30 @@ void multi_block_sort(
     }
   }
 
-  // Copy outputs with appropriate strides
-  auto strides = out.strides();
-  for (int ax = axis + 1; ax < strides.size(); ax++) {
-    strides[ax] *= out.shape(axis);
+  const auto& sorted = argsort ? dev_idxs_out : dev_vals_out;
+  if (axis == in.ndim() - 1) {
+    out.copy_shared_buffer(
+        sorted, out.strides(), sorted.flags(), sorted.data_size());
+    std::erase_if(
+        copies, [&sorted](const array& a) { return a.id() == sorted.id(); });
+  } else {
+    // Copy outputs with appropriate strides
+    auto strides = out.strides();
+    for (int ax = axis + 1; ax < strides.size(); ax++) {
+      strides[ax] *= out.shape(axis);
+    }
+    strides[axis] = 1;
+    copy_gpu_inplace(
+        sorted,
+        out,
+        out.shape(),
+        strides,
+        out.strides(),
+        0,
+        0,
+        CopyType::General,
+        s);
   }
-  strides[axis] = 1;
-  copy_gpu_inplace(
-      (argsort) ? dev_idxs_out : dev_vals_out,
-      out,
-      out.shape(),
-      strides,
-      out.strides(),
-      0,
-      0,
-      (axis == in.ndim() - 1) ? CopyType::Vector : CopyType::General,
-      s);
 
   compute_encoder.add_temporaries(std::move(copies));
 }
@@ -277,6 +285,7 @@ void gpu_merge_sort(
     int axis_,
     bool argsort) {
   if (out.size() == 0) {
+    out.set_data(allocator::malloc(0));
     return;
   }
 
@@ -308,6 +317,10 @@ void gpu_merge_sort(
   int n_per_block = bn * tn;
   int n_blocks = (size_sorted_axis + n_per_block - 1) / n_per_block;
 
+  if (n_blocks == 1 || axis != in.ndim() - 1) {
+    out.set_data(allocator::malloc(out.nbytes()));
+  }
+
   if (n_blocks > 1) {
     return multi_block_sort(s, d, in, out, axis, bn, tn, n_blocks, argsort);
   } else {
@@ -320,8 +333,6 @@ void gpu_merge_sort(
 void ArgSort::eval_gpu(const std::vector<array>& inputs, array& out) {
   assert(inputs.size() == 1);
 
-  out.set_data(allocator::malloc(out.nbytes()));
-
   auto& s = stream();
   auto& d = metal::device(s.device);
   auto& in = inputs[0];
@@ -331,8 +342,6 @@ void ArgSort::eval_gpu(const std::vector<array>& inputs, array& out) {
 
 void Sort::eval_gpu(const std::vector<array>& inputs, array& out) {
   assert(inputs.size() == 1);
-
-  out.set_data(allocator::malloc(out.nbytes()));
 
   auto& s = stream();
   auto& d = metal::device(s.device);
@@ -345,8 +354,6 @@ void ArgPartition::eval_gpu(const std::vector<array>& inputs, array& out) {
   // We direct arg partition to sort for now
   assert(inputs.size() == 1);
 
-  out.set_data(allocator::malloc(out.nbytes()));
-
   auto& s = stream();
   auto& d = metal::device(s.device);
   auto& in = inputs[0];
@@ -357,8 +364,6 @@ void ArgPartition::eval_gpu(const std::vector<array>& inputs, array& out) {
 void Partition::eval_gpu(const std::vector<array>& inputs, array& out) {
   // We direct partition to sort for now
   assert(inputs.size() == 1);
-
-  out.set_data(allocator::malloc(out.nbytes()));
 
   auto& s = stream();
   auto& d = metal::device(s.device);
