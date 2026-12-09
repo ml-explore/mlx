@@ -78,11 +78,13 @@ class ParallelFileReader : public Reader {
   explicit ParallelFileReader(std::string file_path);
 
   ~ParallelFileReader() override {
-    close(fd_);
+    if (fd_ >= 0) {
+      close(fd_);
+    }
   }
 
   bool is_open() const override {
-    return fd_ > 0;
+    return fd_ >= 0;
   }
 
   bool good() const override {
