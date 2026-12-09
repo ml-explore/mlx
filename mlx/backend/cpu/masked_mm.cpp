@@ -26,7 +26,7 @@ inline void mask_matrix(
     const int64_t Y_data_str,
     const int64_t X_mask_str,
     const int64_t Y_mask_str,
-    const size_t mask_offset) {
+    const int64_t mask_offset) {
   int tX = (X + block_size - 1) / block_size;
   int tY = (Y + block_size - 1) / block_size;
 
@@ -121,18 +121,24 @@ void BlockMaskedMM::eval_cpu(const std::vector<array>& inputs, array& out) {
   auto& a_pre = inputs[0];
   auto& b_pre = inputs[1];
 
+  // The operand masks are applied in place, so the copy must give every matrix
+  // its own memory. A vector copy keeps the input's strides, which is only
+  // right when the input has no negative or broadcast (zero) strides.
   auto check_transpose =
       [s = stream()](const array& arr, bool do_copy, bool expand_all = false) {
         auto stx = arr.strides()[arr.ndim() - 2];
         auto sty = arr.strides()[arr.ndim() - 1];
-        if (!expand_all && stx == arr.shape(-1) && sty == 1) {
+        bool keep_layout = !expand_all &&
+            (!do_copy ||
+             (arr.flags().contiguous && arr.data_size() == arr.size()));
+        if (keep_layout && stx == arr.shape(-1) && sty == 1) {
           if (do_copy) {
             array arr_copy(arr.shape(), arr.dtype(), nullptr, {});
             copy_cpu(arr, arr_copy, CopyType::Vector, s);
             return std::make_tuple(false, stx, arr_copy, true);
           }
           return std::make_tuple(false, stx, arr, false);
-        } else if (!expand_all && stx == 1 && sty == arr.shape(-2)) {
+        } else if (keep_layout && stx == 1 && sty == arr.shape(-2)) {
           if (do_copy) {
             array arr_copy(arr.shape(), arr.dtype(), nullptr, {});
             copy_cpu(arr, arr_copy, CopyType::Vector, s);

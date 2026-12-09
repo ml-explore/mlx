@@ -109,7 +109,7 @@ block_masked_gemm(
 
   if (params->batch_ndim > 1) {
     if (has_output_mask) {
-      out_mask += elem_to_loc(
+      out_mask += elem_to_loc<int64_t>(
           tid.z, batch_shape, mask_batch_strides, params->batch_ndim);
 
       mask_batch_strides += params->batch_ndim;
@@ -478,8 +478,8 @@ block_masked_gemm(
   if (params->batch_ndim > 1) {
     const constant auto* mask_batch_strides =
         batch_strides + 2 * params->batch_ndim;
-    out_mask +=
-        elem_to_loc(tid.z, batch_shape, mask_batch_strides, params->batch_ndim);
+    out_mask += elem_to_loc<int64_t>(
+        tid.z, batch_shape, mask_batch_strides, params->batch_ndim);
 
     if (has_operand_mask) {
       const constant auto* mask_strides_lhs =

@@ -968,7 +968,7 @@ METAL_FUNC void adjust_matrix_offsets(
   if (x_batch_ndims == 1) {
     x += x_idx * x_strides[0];
   } else {
-    x += elem_to_loc(x_idx, x_shape, x_strides, x_batch_ndims);
+    x += elem_to_loc<int64_t>(x_idx, x_shape, x_strides, x_batch_ndims);
   }
   if (w_batch_ndims == 1) {
     w += w_idx * w_strides[0];
@@ -1022,7 +1022,7 @@ METAL_FUNC void adjust_matrix_offsets(
   if (x_batch_ndims == 1) {
     x += x_idx * x_strides[0];
   } else {
-    x += elem_to_loc(x_idx, x_shape, x_strides, x_batch_ndims);
+    x += elem_to_loc<int64_t>(x_idx, x_shape, x_strides, x_batch_ndims);
   }
   if (w_batch_ndims == 1) {
     w += w_idx * w_strides[0];

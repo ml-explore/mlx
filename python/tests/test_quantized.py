@@ -2740,6 +2740,42 @@ class TestQuantized(mlx_tests.MLXTestCase):
                 )
             )
 
+    def test_gather_qmm_strided_x_batch(self):
+        # x with a 2-D batch whose outer stride is negative, against
+        # dequantize + matmul on the CPU.
+        mx.random.seed(0)
+        w = mx.random.normal((4, 32, 128))
+        idx = mx.array([[0, 1], [1, 2], [2, 3], [3, 0]], mx.uint32)
+        for M, mode in product((1, 16), ("affine", "mxfp4")):
+            with self.subTest(M=M, mode=mode):
+                kw = {"mode": mode} if mode != "affine" else {"group_size": 64}
+                qw, scales, *biases = mx.quantize(w, **kw)
+                biases = biases[0] if biases else None
+                x = mx.random.normal((4, 2, M, 128))[::-1]
+                out = mx.gather_qmm(
+                    x, qw, scales, biases, rhs_indices=idx, transpose=True, **kw
+                )
+                with mx.stream(mx.cpu):
+                    w_hat = mx.dequantize(qw, scales, biases, **kw)
+                    ref = x @ w_hat[idx].swapaxes(-1, -2)
+                self.assertTrue(mx.allclose(out, ref, atol=1e-4))
+
+    def test_qmm_strided_x_batch(self):
+        # quantized_matmul with x in a 2-D batch whose outer stride is negative
+        mx.random.seed(0)
+        w = mx.random.normal((32, 128))
+        for M, mode in product((1, 16), ("affine", "mxfp4")):
+            with self.subTest(M=M, mode=mode):
+                kw = {"mode": mode} if mode != "affine" else {"group_size": 64}
+                qw, scales, *biases = mx.quantize(w, **kw)
+                biases = biases[0] if biases else None
+                x = mx.random.normal((4, 2, M, 128))[::-1]
+                out = mx.quantized_matmul(x, qw, scales, biases, transpose=True, **kw)
+                with mx.stream(mx.cpu):
+                    w_hat = mx.dequantize(qw, scales, biases, **kw)
+                    ref = x @ w_hat.T
+                self.assertTrue(mx.allclose(out, ref, atol=1e-4))
+
     def test_gather_qmm_sorted_unaligned_k(self):
         # Every case in test_gather_qmm_sorted uses K % 64 == 0, so the tail of
         # the K loop is never exercised. When K is not a multiple of the block
