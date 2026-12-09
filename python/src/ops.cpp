@@ -3270,26 +3270,81 @@ void init_ops(nb::module_& m) {
       )pbdoc");
   m.def(
       "searchsorted",
-      &mx::searchsorted,
+      [](const mx::array& sorted_sequence,
+         const ScalarOrArray& values,
+         const std::string& side,
+         const std::optional<mx::array>& sorter,
+         mx::StreamOrDevice s) {
+        auto seq_dtype = sorted_sequence.dtype();
+        auto make_values = [&]() -> mx::array {
+          if (auto pv = std::get_if<nb::int_>(&values);
+              pv && mx::issubdtype(seq_dtype, mx::integer)) {
+            if (seq_dtype == mx::uint64) {
+              unsigned long long uval = PyLong_AsUnsignedLongLong(pv->ptr());
+              if (!PyErr_Occurred()) {
+                return mx::array(static_cast<uint64_t>(uval), mx::uint64);
+              }
+              PyErr_Clear();
+              bool neg = PyObject_RichCompareBool(
+                             pv->ptr(), nb::int_(0).ptr(), Py_LT) > 0;
+              return mx::array(
+                  neg ? -1.0f : std::numeric_limits<float>::infinity(),
+                  mx::float32);
+            }
+            int overflow = 0;
+            long long ival = PyLong_AsLongLongAndOverflow(pv->ptr(), &overflow);
+            if (overflow == 0 && !PyErr_Occurred()) {
+              auto info = mx::iinfo(seq_dtype);
+              if (ival >= info.min &&
+                  (ival < 0 || static_cast<uint64_t>(ival) <= info.max)) {
+                return mx::array(static_cast<int64_t>(ival), seq_dtype);
+              }
+              return mx::array(static_cast<int64_t>(ival), mx::int64);
+            }
+            PyErr_Clear();
+            return mx::array(
+                overflow < 0 ? -std::numeric_limits<float>::infinity()
+                             : std::numeric_limits<float>::infinity(),
+                mx::float32);
+          }
+          if (std::holds_alternative<nb::float_>(values) &&
+              seq_dtype == mx::float64) {
+            return to_array(values, mx::float64);
+          }
+          return to_array(values);
+        };
+        auto v = make_values();
+        if (sorter) {
+          return mx::searchsorted(sorted_sequence, v, side, *sorter, s);
+        } else {
+          return mx::searchsorted(sorted_sequence, v, side, s);
+        }
+      },
       nb::arg(),
       nb::arg(),
       "side"_a = "left",
+      "sorter"_a = nb::none(),
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def searchsorted(sorted_sequence: array, values: array, /, side: str = 'left', *, stream: StreamOrDevice = None) -> array"),
+          "def searchsorted(sorted_sequence: array, values: scalar | array, /, side: str = 'left', sorter: array | None = None, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Find the indices that keep ``sorted_sequence`` sorted when inserting ``values``.
 
         Args:
-            sorted_sequence (array): A 1-D array sorted in ascending order.
-            values (array): The values to insert. May have any shape.
+            sorted_sequence (array): A 1-D array sorted in ascending order, or
+              an unsorted 1-D array when ``sorter`` is provided.
+            values (scalar or array): The values to insert. May be a scalar or
+              an array of any shape.
             side (str, optional): Either ``'left'`` or ``'right'``. With
               ``'left'`` the first suitable index is returned, so the result is
               the number of elements strictly less than the value. With
               ``'right'`` the last is returned, so the result is the number of
               elements less than or equal to it. The two differ only where a
               value is already present. Default: ``'left'``.
+            sorter (array, optional): A 1-D integer array of indices that sort
+              ``sorted_sequence`` in ascending order. Out-of-range indices
+              result in undefined behavior. Default: ``None``.
 
         Returns:
             array: A ``uint32`` array with the same shape as ``values``, holding

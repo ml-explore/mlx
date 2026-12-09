@@ -3001,6 +3001,46 @@ array searchsorted(
       {astype(sorted_sequence, dtype, s), astype(values, dtype, s)});
 }
 
+array searchsorted(
+    const array& sorted_sequence,
+    const array& values,
+    const std::string& side,
+    const array& sorter,
+    StreamOrDevice s /* = {} */) {
+  if (side != "left" && side != "right") {
+    std::ostringstream msg;
+    msg << "[searchsorted] Invalid side '" << side
+        << "'. Expected 'left' or 'right'.";
+    throw std::invalid_argument(msg.str());
+  }
+  if (sorted_sequence.ndim() != 1) {
+    std::ostringstream msg;
+    msg << "[searchsorted] The sorted sequence must be 1-D but has "
+        << sorted_sequence.ndim() << " dimensions.";
+    throw std::invalid_argument(msg.str());
+  }
+  if (sorter.ndim() != 1) {
+    std::ostringstream msg;
+    msg << "[searchsorted] The sorter must be 1-D but has " << sorter.ndim()
+        << " dimensions.";
+    throw std::invalid_argument(msg.str());
+  }
+  if (!issubdtype(sorter.dtype(), integer)) {
+    std::ostringstream msg;
+    msg << "[searchsorted] The sorter must have an integer dtype, got "
+        << sorter.dtype() << ".";
+    throw std::invalid_argument(msg.str());
+  }
+  if (sorter.size() != sorted_sequence.size()) {
+    std::ostringstream msg;
+    msg << "[searchsorted] The sorter must have the same length as "
+        << "sorted_sequence (" << sorter.size()
+        << " != " << sorted_sequence.size() << ").";
+    throw std::invalid_argument(msg.str());
+  }
+  return searchsorted(take(sorted_sequence, sorter, 0, s), values, side, s);
+}
+
 /** Returns topk elements of the flattened array. */
 array topk(const array& a, int k, StreamOrDevice s /* = {}*/) {
   int size = a.size();
