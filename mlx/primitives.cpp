@@ -3704,6 +3704,12 @@ std::vector<array> QuantizedMatmul::vjp(
     const std::vector<int>& argnums,
     const std::vector<array>&) {
   std::vector<array> vjps;
+  auto biases = (mode_ == QuantizationMode::Affine)
+      ? std::optional<array>(primals[3])
+      : std::nullopt;
+  auto global_scale = (mode_ != QuantizationMode::Affine && primals.size() == 4)
+      ? std::optional<array>(primals[3])
+      : std::nullopt;
 
   // We rely on the fact that w is always 2D so transpose is simple
   std::optional<array> dsb = std::nullopt;
@@ -3714,19 +3720,22 @@ std::vector<array> QuantizedMatmul::vjp(
           cotangents[0],
           primals[1],
           primals[2],
-          mode_ == QuantizationMode::Affine ? std::optional<array>(primals[3])
-                                            : std::nullopt,
+          biases,
           !transpose_,
           group_size_,
           bits_,
           quantization_mode_to_string(mode_),
+          global_scale,
           stream()));
     }
 
-    // gradient wrt to w_q, scales or biases
+    // gradient wrt to w_q, scales, biases or the global scale
     else if (arg == 1) {
       throw std::runtime_error(
           "[QuantizedMatmul::vjp] no gradient wrt the quantized weights.");
+    } else if (global_scale && arg == 3) {
+      throw std::runtime_error(
+          "[QuantizedMatmul::vjp] no gradient wrt the global scale.");
     } else {
       if (mode_ != QuantizationMode::Affine) {
         std::ostringstream msg;
@@ -3774,16 +3783,22 @@ std::vector<array> QuantizedMatmul::jvp(
     throw std::runtime_error(
         "[QuantizedMatmul::jvp] No JVP wrt the quantized matrix yet.");
   }
+  auto biases = (mode_ == QuantizationMode::Affine)
+      ? std::optional<array>(primals[3])
+      : std::nullopt;
+  auto global_scale = (mode_ != QuantizationMode::Affine && primals.size() == 4)
+      ? std::optional<array>(primals[3])
+      : std::nullopt;
   return {quantized_matmul(
       tangents[0],
       primals[1],
       primals[2],
-      mode_ == QuantizationMode::Affine ? std::optional<array>(primals[3])
-                                        : std::nullopt,
+      biases,
       transpose_,
       group_size_,
       bits_,
       quantization_mode_to_string(mode_),
+      global_scale,
       stream())};
 }
 

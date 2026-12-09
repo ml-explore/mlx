@@ -4961,9 +4961,11 @@ array quantized_matmul(
     std::optional<int> group_size_ /* = std::nullopt */,
     std::optional<int> bits_ /* = std::nullopt */,
     const std::string& mode /* = "affine" */,
+    const std::optional<array>& global_scale /* = std::nullopt */,
     StreamOrDevice s /* = {} */) {
   auto [dtype, qmode] = validate_mode_with_type(
       "quantized_matmul", scales, biases, std::nullopt, mode);
+  validate_global_scale("quantized_matmul", qmode, global_scale);
 
   auto [group_size, bits] =
       quantization_params_from_mode(qmode, group_size_, bits_);
@@ -4996,6 +4998,9 @@ array quantized_matmul(
 
   if (x.ndim() > 2 && w.ndim() > 2) {
     inputs = broadcast_arrays(inputs, {-2, -1}, s);
+  }
+  if (global_scale.has_value()) {
+    inputs.push_back(*global_scale);
   }
   auto out_shape = inputs[0].shape();
   out_shape.back() = w_outer_dims;
@@ -5764,12 +5769,17 @@ array gather_qmm(
     bool sorted_indices /* = false */,
     StreamOrDevice s /* = {} */) {
   if (!lhs_indices_ && !rhs_indices_) {
-    if (global_scale) {
-      throw std::invalid_argument(
-          "[gather_qmm] Global scale is not supported without indices.");
-    }
     return quantized_matmul(
-        x, w, scales, biases, transpose, group_size_, bits_, mode, s);
+        x,
+        w,
+        scales,
+        biases,
+        transpose,
+        group_size_,
+        bits_,
+        mode,
+        global_scale,
+        s);
   }
 
   auto [out_type, qmode] =

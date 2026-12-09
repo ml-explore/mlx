@@ -553,6 +553,7 @@ void qmv_wide(
     const array& w,
     const array& scales,
     const std::optional<array>& biases,
+    const std::optional<array>& global_scale,
     array& out,
     int group_size,
     int bits,
@@ -596,6 +597,7 @@ void qmv_wide(
       group_size,
       "_b_",
       bits,
+      global_scale ? "_hgs_1" : "_hgs_0",
       "_nv_",
       vecs_per_tg,
       "_kl_",
@@ -609,6 +611,7 @@ void qmv_wide(
       type_string,
       group_size,
       bits,
+      global_scale.has_value(),
       vecs_per_tg,
       k_lanes,
       batched);
@@ -616,12 +619,14 @@ void qmv_wide(
   auto& compute_encoder = metal::get_command_encoder(s);
   compute_encoder.set_compute_pipeline_state(kernel);
 
-  int c = 0;
-  compute_encoder.set_input_array(w, c++);
-  compute_encoder.set_input_array(scales, c++);
+  compute_encoder.set_input_array(w, 0);
+  compute_encoder.set_input_array(scales, 1);
   if (biases) {
-    compute_encoder.set_input_array(*biases, c++);
+    compute_encoder.set_input_array(*biases, 2);
+  } else if (global_scale) {
+    compute_encoder.set_input_array(*global_scale, 2);
   }
+  int c = 3;
   compute_encoder.set_input_array(x, c++);
   compute_encoder.set_output_array(out, c++);
   compute_encoder.set_bytes(K, c++);
@@ -709,6 +714,7 @@ void qmv_mma(
     const array& w,
     const array& scales,
     const std::optional<array>& biases,
+    const std::optional<array>& global_scale,
     array& out,
     int group_size,
     int bits,
@@ -750,6 +756,7 @@ void qmv_mma(
       group_size,
       "_b_",
       bits,
+      global_scale ? "_hgs_1" : "_hgs_0",
       "_wk_",
       wk,
       "_bn_",
@@ -757,21 +764,42 @@ void qmv_mma(
   MTL::ComputePipelineState* kernel;
   if (nax) {
     kernel = get_qmm_nax_kernel_wrapped(
-        d, kname, "qmv_nax", mode, type_string, group_size, bits, wk, bn);
+        d,
+        kname,
+        "qmv_nax",
+        mode,
+        type_string,
+        group_size,
+        bits,
+        global_scale.has_value(),
+        wk,
+        bn);
   } else {
     concatenate(kname, "_tm_", tm);
     kernel = get_quantized_kernel_wrapped(
-        d, kname, "qmv_mma", mode, type_string, group_size, bits, wk, bn, tm);
+        d,
+        kname,
+        "qmv_mma",
+        mode,
+        type_string,
+        group_size,
+        bits,
+        global_scale.has_value(),
+        wk,
+        bn,
+        tm);
   }
 
   auto& compute_encoder = metal::get_command_encoder(s);
   compute_encoder.set_compute_pipeline_state(kernel);
-  int c = 0;
-  compute_encoder.set_input_array(w, c++);
-  compute_encoder.set_input_array(scales, c++);
+  compute_encoder.set_input_array(w, 0);
+  compute_encoder.set_input_array(scales, 1);
   if (biases) {
-    compute_encoder.set_input_array(*biases, c++);
+    compute_encoder.set_input_array(*biases, 2);
+  } else if (global_scale) {
+    compute_encoder.set_input_array(*global_scale, 2);
   }
+  int c = 3;
   compute_encoder.set_input_array(x, c++);
   compute_encoder.set_output_array(out, c++);
   compute_encoder.set_bytes(K, c++);
@@ -786,6 +814,7 @@ void qvm_splitk(
     const array& w,
     const array& scales,
     const std::optional<array>& biases,
+    const std::optional<array>& global_scale,
     array out,
     int group_size,
     int bits,
@@ -867,21 +896,32 @@ void qvm_splitk(
       group_size,
       "_b_",
       bits,
+      global_scale ? "_hgs_1" : "_hgs_0",
       "_spk_",
       split_k);
 
   // Encode and dispatch kernel
   auto kernel = get_quantized_kernel_wrapped(
-      d, kname, "qvm_splitk", mode, type_string, group_size, bits, split_k);
+      d,
+      kname,
+      "qvm_splitk",
+      mode,
+      type_string,
+      group_size,
+      bits,
+      global_scale.has_value(),
+      split_k);
 
   compute_encoder.set_compute_pipeline_state(kernel);
 
-  int c = 0;
-  compute_encoder.set_input_array(w, c++);
-  compute_encoder.set_input_array(scales, c++);
+  compute_encoder.set_input_array(w, 0);
+  compute_encoder.set_input_array(scales, 1);
   if (biases) {
-    compute_encoder.set_input_array(*biases, c++);
+    compute_encoder.set_input_array(*biases, 2);
+  } else if (global_scale) {
+    compute_encoder.set_input_array(*global_scale, 2);
   }
+  int c = 3;
   compute_encoder.set_input_array(x, c++);
   compute_encoder.set_output_array(intermediate, c++);
   compute_encoder.set_bytes(split_D, c++);
@@ -978,12 +1018,8 @@ void qvm(
   compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
 }
 
-bool use_qmm_t_nax_staged(
-    const array& x,
-    bool transpose,
-    bool aligned_n,
-    bool has_global_scale) {
-  return transpose && aligned_n && !has_global_scale &&
+bool use_qmm_t_nax_staged(const array& x, bool transpose, bool aligned_n) {
+  return transpose && aligned_n &&
       (x.dtype() == float16 || x.dtype() == bfloat16) && (x.offset() % 8 == 0);
 }
 
@@ -1015,7 +1051,7 @@ void qmm_nax(
   int bk = 64;
 
   bool aligned_n = transpose && (N % bn == 0);
-  if (use_qmm_t_nax_staged(x, transpose, aligned_n, global_scale.has_value())) {
+  if (use_qmm_t_nax_staged(x, transpose, aligned_n)) {
     wm = 4;
     wn = 1;
     bm = 64;
@@ -1071,7 +1107,7 @@ void qmm_nax(
   compute_encoder.set_input_array(scales, c++);
   if (biases) {
     compute_encoder.set_input_array(*biases, c++);
-  } else if (transpose) {
+  } else {
     if (global_scale) {
       compute_encoder.set_input_array(*global_scale, c);
     }
@@ -1342,12 +1378,9 @@ void gather_qmm_nax(
 }
 
 // Must match use_fp4_half_loader in fp_quantized.h.
-inline bool use_fp4_half_loader(
-    const array& x,
-    const std::string& mode,
-    const std::optional<array>& global_scale,
-    int bits) {
-  return (mode != "affine") && !global_scale && (bits == 4) &&
+inline bool
+use_fp4_half_loader(const array& x, const std::string& mode, int bits) {
+  return (mode != "affine") && (bits == 4) &&
       (x.dtype() == float16 || (x.dtype() == bfloat16 && mode == "nvfp4"));
 }
 
@@ -1368,8 +1401,8 @@ void qmm(
     const Stream& s,
     const std::string& mode) {
   assert(
-      (!global_scale || (transpose && !biases)) &&
-      "qmm global scale requires transposed weights without biases");
+      (!global_scale || !biases) &&
+      "qmm cannot have both biases and global scale");
 
   bool has_nax_kernel =
       metal::is_nax_available() && (transpose || mode == "affine");
@@ -1403,7 +1436,7 @@ void qmm(
   int bn = 32;
 
   // Tune for larger tile with Fp4HalfLoader.
-  if (use_fp4_half_loader(x, mode, global_scale, bits) && transpose) {
+  if (use_fp4_half_loader(x, mode, bits) && transpose) {
     bool ultra = d.get_architecture().back() == 'd';
     bool pad_free = (ceildiv(M, 32) % 2) == 0;
     bool pad_ok = M > ((d.get_architecture_gen() < 15 && !ultra) ? 256 : 2048);
@@ -1461,7 +1494,7 @@ void qmm(
   compute_encoder.set_input_array(scales, c++);
   if (biases) {
     compute_encoder.set_input_array(*biases, c++);
-  } else if (transpose) {
+  } else {
     if (global_scale) {
       compute_encoder.set_input_array(*global_scale, c);
     }
@@ -1514,6 +1547,7 @@ void qmm_splitk_nax(
     const array& w,
     const array& scales,
     const std::optional<array>& biases,
+    const std::optional<array>& global_scale,
     array& out,
     int group_size,
     int bits,
@@ -1529,7 +1563,20 @@ void qmm_splitk_nax(
     array x_copy = contiguous_copy_gpu(x, s);
     compute_encoder.add_temporary(x_copy);
     return qmm_splitk_nax(
-        x_copy, w, scales, biases, out, group_size, bits, M, N, K, d, s, mode);
+        x_copy,
+        w,
+        scales,
+        biases,
+        global_scale,
+        out,
+        group_size,
+        bits,
+        M,
+        N,
+        K,
+        d,
+        s,
+        mode);
   }
 
   int bm = (M <= 32) ? 32 : 64;
@@ -1539,7 +1586,7 @@ void qmm_splitk_nax(
   int wn = 2;
   MTL::Size group_dims(32, wn, wm);
 
-  if (use_qmm_t_nax_staged(x, true, true, false)) {
+  if (use_qmm_t_nax_staged(x, true, true)) {
     bm = 64;
     wm = 4;
     wn = 1;
@@ -1554,7 +1601,7 @@ void qmm_splitk_nax(
         w,
         scales,
         biases,
-        std::nullopt,
+        global_scale,
         out,
         true,
         group_size,
@@ -1585,7 +1632,8 @@ void qmm_splitk_nax(
       group_size,
       "_b_",
       bits,
-      "_hgs_0_alN_1_batch_0",
+      global_scale ? "_hgs_1" : "_hgs_0",
+      "_alN_1_batch_0",
       "_bm_",
       bm,
       "_bn_",
@@ -1602,7 +1650,7 @@ void qmm_splitk_nax(
       type_string,
       group_size,
       bits,
-      false, // has_global_scale
+      global_scale.has_value(),
       true, // aligned_n
       false, // batch
       bm,
@@ -1617,6 +1665,8 @@ void qmm_splitk_nax(
   compute_encoder.set_input_array(scales, c++);
   if (biases) {
     compute_encoder.set_input_array(*biases, c);
+  } else if (global_scale) {
+    compute_encoder.set_input_array(*global_scale, c);
   }
   c++;
   compute_encoder.set_input_array(x, c++);
@@ -1648,6 +1698,7 @@ void qmm_splitk(
     const array& w,
     const array& scales,
     const std::optional<array>& biases,
+    const std::optional<array>& global_scale,
     array& out,
     int group_size,
     int bits,
@@ -1660,7 +1711,20 @@ void qmm_splitk(
   // The split-K NAX route.
   if (use_qmm_nax_splitk(x, M, N, K, group_size)) {
     return qmm_splitk_nax(
-        x, w, scales, biases, out, group_size, bits, M, N, K, d, s, mode);
+        x,
+        w,
+        scales,
+        biases,
+        global_scale,
+        out,
+        group_size,
+        bits,
+        M,
+        N,
+        K,
+        d,
+        s,
+        mode);
   }
 
   // Choose split_k to target ~512 threadgroups
@@ -1687,7 +1751,7 @@ void qmm_splitk(
         w,
         scales,
         biases,
-        std::nullopt,
+        global_scale,
         out,
         true,
         group_size,
@@ -1727,7 +1791,7 @@ void qmm_splitk(
       group_size,
       "_b_",
       bits,
-      "_hgs_0",
+      global_scale ? "_hgs_1" : "_hgs_0",
       aligned ? "_alN_1" : "_alN_0",
       "_batch_0_bm_32_bn_32");
   auto kernel = get_quantized_kernel_wrapped(
@@ -1738,7 +1802,7 @@ void qmm_splitk(
       type_string,
       group_size,
       bits,
-      false, // has_global_scale
+      global_scale.has_value(),
       aligned,
       false, // batched
       bm,
@@ -1747,12 +1811,14 @@ void qmm_splitk(
 
   compute_encoder.set_compute_pipeline_state(kernel);
 
-  int c = 0;
-  compute_encoder.set_input_array(w, c++);
-  compute_encoder.set_input_array(scales, c++);
+  compute_encoder.set_input_array(w, 0);
+  compute_encoder.set_input_array(scales, 1);
   if (biases) {
-    compute_encoder.set_input_array(*biases, c++);
+    compute_encoder.set_input_array(*biases, 2);
+  } else if (global_scale) {
+    compute_encoder.set_input_array(*global_scale, 2);
   }
+  int c = 3;
   compute_encoder.set_input_array(x, c++);
   compute_encoder.set_output_array(intermediate, c++);
   compute_encoder.set_bytes(K, c++);
@@ -2342,8 +2408,22 @@ void dispatch_qmv(
 
   // Small batch so route to qmv_wide, which reuses each weight group across the
   // M vectors.
-  if (M >= 2 && use_qmv_wide(mode, d) && !global_scale) {
-    qmv_wide(x, w, scales, biases, out, group_size, bits, M, N, K, d, s, mode);
+  if (M >= 2 && use_qmv_wide(mode, d)) {
+    qmv_wide(
+        x,
+        w,
+        scales,
+        biases,
+        global_scale,
+        out,
+        group_size,
+        bits,
+        M,
+        N,
+        K,
+        d,
+        s,
+        mode);
     return;
   }
   qmv(x,
@@ -2368,6 +2448,7 @@ void dispatch_qmm_t(
     const array& w,
     const array& scales,
     const std::optional<array>& biases,
+    const std::optional<array>& global_scale,
     array& out,
     int group_size,
     int bits,
@@ -2384,7 +2465,21 @@ void dispatch_qmm_t(
   // For few rows use qmv_mma when N/K is large enough.
   if (non_batched && (M <= 16) &&
       use_qmv_mma(x, w, scales, qmode, group_size, bits, M, N, K, d)) {
-    qmv_mma(x, w, scales, biases, out, group_size, bits, M, N, K, d, s, mode);
+    qmv_mma(
+        x,
+        w,
+        scales,
+        biases,
+        global_scale,
+        out,
+        group_size,
+        bits,
+        M,
+        N,
+        K,
+        d,
+        s,
+        mode);
     return;
   }
 
@@ -2399,7 +2494,20 @@ void dispatch_qmm_t(
   if (non_batched && (M >= 8) && (M < vector_limit) && (M * N >= 16384) &&
       use_qmm_nax_splitk(x, M, N, K, group_size)) {
     qmm_splitk_nax(
-        x, w, scales, biases, out, group_size, bits, M, N, K, d, s, mode);
+        x,
+        w,
+        scales,
+        biases,
+        global_scale,
+        out,
+        group_size,
+        bits,
+        M,
+        N,
+        K,
+        d,
+        s,
+        mode);
     return;
   }
 
@@ -2408,14 +2516,27 @@ void dispatch_qmm_t(
     // Use split-K qmm for small M (non-batched only)
     if (out.size() / M / N == 1) {
       qmm_splitk(
-          x, w, scales, biases, out, group_size, bits, M, N, K, d, s, mode);
+          x,
+          w,
+          scales,
+          biases,
+          global_scale,
+          out,
+          group_size,
+          bits,
+          M,
+          N,
+          K,
+          d,
+          s,
+          mode);
       return;
     }
     qmm(x,
         w,
         scales,
         biases,
-        std::nullopt,
+        global_scale,
         out,
         true,
         group_size,
@@ -2435,7 +2556,7 @@ void dispatch_qmm_t(
       w,
       scales,
       biases,
-      std::nullopt,
+      global_scale,
       out,
       group_size,
       bits,
@@ -2470,8 +2591,11 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   array w = ensure_row_contiguous_matrix(inputs[1], d, s);
   array scales = ensure_row_contiguous_matrix(inputs[2], d, s);
   std::optional<array> biases = std::nullopt;
-  if (inputs.size() == 4) {
+  std::optional<array> global_scale = std::nullopt;
+  if (mode_ == QuantizationMode::Affine) {
     biases = ensure_row_contiguous_matrix(inputs[3], d, s);
+  } else if (inputs.size() == 4) {
+    global_scale = ensure_row_contiguous(inputs[3], d, s);
   }
 
   // Extract the matmul shapes
@@ -2486,6 +2610,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         w,
         scales,
         biases,
+        global_scale,
         out,
         group_size_,
         bits_,
@@ -2507,7 +2632,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         w,
         scales,
         biases,
-        std::nullopt,
+        global_scale,
         out,
         transpose_,
         group_size_,
@@ -2527,7 +2652,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         w,
         scales,
         biases,
-        std::nullopt,
+        global_scale,
         out,
         group_size_,
         bits_,
@@ -2542,7 +2667,20 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   // Qvm with large dimension so route to a split K kernel for more parallelism
   qvm_splitk(
-      x, w, scales, biases, out, group_size_, bits_, M, N, K, d, s, mode);
+      x,
+      w,
+      scales,
+      biases,
+      global_scale,
+      out,
+      group_size_,
+      bits_,
+      M,
+      N,
+      K,
+      d,
+      s,
+      mode);
   return;
 }
 
@@ -2725,6 +2863,7 @@ void QQMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         x,
         w_q,
         scales_w,
+        std::nullopt,
         std::nullopt,
         out,
         group_size_,
