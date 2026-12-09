@@ -34,6 +34,9 @@ namespace io {
 
 ThreadPool& thread_pool();
 
+// What all readers of a file have left to read.
+struct OpenFile;
+
 // Calls `write` with a temporary path next to `file`, then renames that file
 // over `file`. If `write` throws, an existing `file` is left unchanged. A
 // symlink at `file` is followed, and the replaced file keeps its permissions.
@@ -77,11 +80,7 @@ class ParallelFileReader : public Reader {
  public:
   explicit ParallelFileReader(std::string file_path);
 
-  ~ParallelFileReader() override {
-    if (fd_ >= 0) {
-      close(fd_);
-    }
-  }
+  ~ParallelFileReader() override;
 
   bool is_open() const override {
     return fd_ >= 0;
@@ -139,6 +138,11 @@ class ParallelFileReader : public Reader {
 
   int fd_;
   std::string label_;
+#ifdef __APPLE__
+  OpenFile* file_{nullptr};
+  std::once_flag cache_once_;
+  bool cached_{false};
+#endif // __APPLE__
   std::once_flag pool_once_;
   std::shared_ptr<ThreadPool> pool_;
 };
