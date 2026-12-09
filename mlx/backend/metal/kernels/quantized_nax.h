@@ -2021,7 +2021,7 @@ template <
 
   const short sgp_sm = short(clamp(int(tgp_bm) - tm, 0, int(SM)));
   const short sgp_sn =
-      align_N ? SN : min(SN, short(max(0, (N - (y_col + tn)))));
+      align_N ? SN : short(clamp(N - (y_col + tn), 0, int(SN)));
 
   const bool rows_in_bounds = y_row + tm + SM <= M;
   const bool is_unaligned_bn = align_N ? false : (tgp_bn != BN);
