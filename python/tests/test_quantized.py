@@ -3417,6 +3417,50 @@ class TestQuantized(mlx_tests.MLXTestCase):
             self.assertEqual(y_q.shape, y_hat.shape)
             self.assertLess((y_q - y_hat).abs().max(), tol)
 
+    def test_qmv_unaligned_k(self):
+        mx.random.seed(0)
+        f32_tol = 1e-3 if mx.cuda.is_available() else 1e-4
+        dts = ((mx.float32, f32_tol), (mx.float16, 5e-3), (mx.bfloat16, 2e-2))
+        ns = (1, 3, 7, 8, 9, 13)
+        all_bits = (1, 2, 3, 4, 5, 6, 8)[mx.cuda.is_available() :]
+        ks = {1: (192, 1024, 1536), 2: (192, 256, 384, 512, 768)}
+        idx = mx.array([[2, 0], [1, 2]], dtype=mx.uint32)
+
+        def check(x_sh, w_sh, gs, bits, dt, tol, gather=False):
+            x = (mx.random.normal(x_sh) / x_sh[-1] ** 0.5).astype(dt)
+            w = (mx.random.normal(w_sh) / x_sh[-1] ** 0.5).astype(dt)
+            wq, s, b = mx.quantize(w, group_size=gs, bits=bits)
+            wh = mx.dequantize(wq, s, b, group_size=gs, bits=bits)
+            if gather:
+                y = mx.gather_qmm(
+                    x, wq, s, b, rhs_indices=idx, group_size=gs, bits=bits
+                )
+                ref = x @ wh[idx].swapaxes(-1, -2)
+            else:
+                y = mx.quantized_matmul(x, wq, s, b, True, gs, bits)
+                ref = x @ wh.swapaxes(-1, -2)
+            self.assertLess((y - ref).abs().max(), tol)
+
+        i = 0
+        for b in all_bits:
+            for gs in (32, 64, 128):
+                for K in ks.get(b, (192, 256, 384, 768)):
+                    if K % gs == 0:
+                        check((1, K), (ns[i % 6], K), gs, b, *dts[(i // 6) % 3])
+                        i += 1
+        for dt, tol in dts:
+            for N in ns:
+                check((2, 192), (N, 192), 64, 4, dt, tol)
+                check((3, 2, 384), (3, N, 384), 64, 3, dt, tol)
+        for K, N, gs, b, (dt, tol) in (
+            (192, 13, 64, 4, dts[0]),
+            (384, 7, 64, 3, dts[1]),
+            (512, 9, 64, 2, dts[2]),
+            (1536, 8, 128, 1, dts[2]),
+        ):
+            if b in all_bits:
+                check((2, 1, 2, K), (3, N, K), gs, b, dt, tol, gather=True)
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()
