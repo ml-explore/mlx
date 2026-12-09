@@ -21,7 +21,6 @@ struct FenceImpl {
     if (!use_fast) {
       event = std::make_unique<Event>(stream);
     } else {
-      allocator::AllocationScope allocation_scope(-1);
       fence.emplace(allocator::malloc(sizeof(uint32_t)));
       cpu_value()[0] = 0;
     }
@@ -89,6 +88,15 @@ void Fence::wait(Stream stream, const array& x, uint32_t value) {
 uint32_t Fence::update(Stream stream, const array& x, bool cross_device) {
   auto& f = *static_cast<FenceImpl*>(fence_.get());
   f.count++;
+
+  if (stream.device == Device::gpu) {
+    auto& encoder = metal::get_command_encoder(stream);
+    // Another stream can use this array before the command buffer completes.
+    encoder.get_command_buffer()->addCompletedHandler(
+        [data = x.data_shared_ptr()](MTL::CommandBuffer*) mutable {
+          data.reset();
+        });
+  }
 
   if (!f.use_fast) {
     f.event->set_value(f.count);

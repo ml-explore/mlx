@@ -2,6 +2,7 @@
 
 #include <cstdlib>
 #include <functional>
+#include <map>
 #include <sstream>
 
 #include <fmt/format.h>
@@ -348,11 +349,46 @@ MTL::Library* load_library(
 
 } // namespace
 
+// Freed buffers of the command buffer that is encoding.
+struct CommandEncoder::BufferPool {
+  std::mutex mutex;
+  std::multimap<size_t, const void*> available;
+};
+
+struct CommandEncoder::Allocation {
+  allocator::Data data;
+  std::weak_ptr<BufferPool> pool;
+  // Made in malloc(), so that the deleter does not allocate.
+  decltype(BufferPool::available)::node_type entry;
+};
+
+struct CommandEncoder::BufferLease {
+  std::shared_ptr<Allocation> allocation;
+
+  void operator()(allocator::Buffer) {
+    // An earlier command buffer can still hold the buffer.
+    if (auto pool = allocation->pool.lock();
+        pool && allocation.use_count() == 2) {
+      std::lock_guard lock(pool->mutex);
+      pool->available.insert(std::move(allocation->entry));
+    }
+    allocation.reset();
+  }
+};
+
+const std::shared_ptr<CommandEncoder::BufferPool>&
+CommandEncoder::get_buffer_pool() {
+  if (!buffer_pool_) {
+    buffer_pool_ = std::make_shared<BufferPool>();
+  }
+  return buffer_pool_;
+}
+
 CommandEncoder::CommandEncoder(
     Device& d,
     int index,
     ResidencySets& residency_sets)
-    : device_(d), stream_index_(index), residency_sets_(residency_sets) {
+    : device_(d), residency_sets_(residency_sets) {
   auto pool = new_scoped_memory_pool();
   queue_ = NS::TransferPtr(device_.mtl_device()->newCommandQueue());
   if (!queue_) {
@@ -400,7 +436,6 @@ void CommandEncoder::set_input_array(
     const array& a,
     int idx,
     int64_t offset /* = 0 */) {
-  retain_array(a);
   if (all_inputs_.insert(a.buffer().ptr()).second) {
     buffer_sizes_ += a.data_size();
   }
@@ -422,13 +457,18 @@ void CommandEncoder::set_output_array(
     array& a,
     int idx,
     int64_t offset /* = 0 */) {
+  // A donated buffer joins this command buffer.
+  auto* lease = a.data_shared_ptr()->deleter_.target<BufferLease>();
+  if (lease &&
+      allocations_.emplace(a.buffer().ptr(), lease->allocation).second) {
+    lease->allocation->pool = get_buffer_pool();
+  }
   // Add barriers before adding the output to the output set
   set_input_array(a, idx, offset);
   register_output_array(a);
 }
 
 void CommandEncoder::register_output_array(const array& a) {
-  retain_array(a);
   all_outputs_.insert(a.buffer().ptr());
 #ifndef NDEBUG
   if (a.data_shared_ptr()->is_owned()) {
@@ -452,16 +492,40 @@ void CommandEncoder::register_output_array(const array& a) {
   }
 }
 
+allocator::Data CommandEncoder::malloc(size_t size) {
+  if (size == 0) {
+    return allocator::malloc(0);
+  }
+  const auto& pool = get_buffer_pool();
+  std::shared_ptr<Allocation> allocation;
+  // Skip the pool on overflow.
+  if (size_t aligned_size = align_buffer_size(size); aligned_size >= size) {
+    std::lock_guard lock(pool->mutex);
+    auto it = pool->available.lower_bound(aligned_size);
+    if (it != pool->available.end() &&
+        buffer_fits(it->first, aligned_size, vm_page_size)) {
+      allocation = allocations_.at(it->second);
+      allocation->entry = pool->available.extract(it);
+    }
+  }
+  if (!allocation) {
+    allocation =
+        std::make_shared<Allocation>(Allocation{allocator::malloc(size), pool});
+    auto* buffer = static_cast<MTL::Buffer*>(allocation->data.buffer().ptr());
+    decltype(pool->available) entries;
+    allocation->entry =
+        entries.extract(entries.emplace(buffer->length(), buffer));
+    allocations_.emplace(allocation->data.buffer().ptr(), allocation);
+  }
+  auto buffer = allocation->data.buffer();
+  return allocator::Data(
+      buffer, BufferLease{std::move(allocation)}, /* owned = */ true);
+}
+
 void CommandEncoder::retain_array(const array& a) {
   const auto& data = a.data_shared_ptr();
-  if (!data) {
-    return;
-  }
-  if (!data->is_owned()) {
-    retained_data_.insert(data);
-  } else if (auto* buffer = static_cast<MTL::Buffer*>(a.buffer().ptr());
-             buffer && retained_buffers_.insert(buffer).second) {
-    allocator().retain_buffer(buffer, stream_index_);
+  if (data && !allocations_.contains(data->buffer().ptr())) {
+    retained_data_.push_back(data);
   }
 }
 
@@ -577,18 +641,21 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
     }
     // Allocate first, so a failure leaves the records unchanged.
     for (auto* buffer : accesses) {
-      auto& readers = prev_ce_accesses_[buffer].readers;
-      if (readers.size() == readers.capacity()) {
-        readers.reserve(2 * readers.size() + 1);
+      if (all_outputs_.contains(buffer) || allocations_.contains(buffer)) {
+        auto& readers = prev_ce_accesses_[buffer].readers;
+        if (readers.size() == readers.capacity()) {
+          readers.reserve(2 * readers.size() + 1);
+        }
       }
     }
     for (auto* buffer : accesses) {
-      auto& access = prev_ce_accesses_[buffer];
       if (all_outputs_.contains(buffer)) {
+        auto& access = prev_ce_accesses_[buffer];
         access.writer = fence_;
         access.readers.clear();
-      } else {
-        access.readers.push_back(fence_);
+      } else if (allocations_.contains(buffer)) {
+        // Only a buffer from malloc() can be written after this read.
+        prev_ce_accesses_[buffer].readers.push_back(fence_);
       }
     }
   }
@@ -645,15 +712,19 @@ void CommandEncoder::commit(std::function<void()> completion) {
     throw std::runtime_error(
         "[metal::CommandEncoder] Unable to make a command buffer.");
   }
+  struct Held {
+    decltype(allocations_) allocations;
+    decltype(retained_data_) data;
+  };
+  // Move the buffers only after the handler is added, so a failure keeps them.
+  auto held = std::make_shared<Held>();
   buffer_->addCompletedHandler(
       [&error_ = error_,
-       stream_index = stream_index_,
-       buffers = std::move(retained_buffers_),
-       data = std::move(retained_data_),
+       held,
        wait_events = std::move(wait_events_),
        signal_events = std::move(signal_events_),
        completion = std::move(completion)](MTL::CommandBuffer* cbuf) mutable {
-        allocator().release_buffers(buffers, stream_index);
+        held.reset();
         if (completion) {
           completion();
         }
@@ -687,6 +758,9 @@ void CommandEncoder::commit(std::function<void()> completion) {
           }
         }
       });
+  held->allocations = std::move(allocations_);
+  held->data = std::move(retained_data_);
+  buffer_pool_.reset();
   buffer_->commit();
   buffer_ = std::move(next);
   buffer_ops_ = 0;

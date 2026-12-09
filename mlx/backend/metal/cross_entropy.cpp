@@ -59,7 +59,7 @@ void CrossEntropy::eval_gpu(
 
   auto in = ensure_row_contiguous(in_pre, compute_encoder, s);
   auto targets = ensure_row_contiguous(inputs[1], compute_encoder, s);
-  out.set_data(allocator::malloc(out.nbytes()));
+  out.set_data(metal::get_command_encoder(stream()).malloc(out.nbytes()));
 
   int axis_size = in.shape().back();
   int64_t n_rows = in.data_size() / axis_size;
@@ -104,7 +104,7 @@ void CrossEntropyVJP::eval_gpu(
   if (donate_in) {
     out.copy_shared_buffer(in);
   } else {
-    out.set_data(allocator::malloc(out.nbytes()));
+    out.set_data(metal::get_command_encoder(stream()).malloc(out.nbytes()));
   }
 
   int axis_size = in.shape().back();

@@ -4,6 +4,7 @@
 
 #include <Metal/Metal.hpp>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
@@ -51,6 +52,7 @@ class MLX_API CommandEncoder {
   void set_output_array(array& a, int idx, int64_t offset = 0);
   void register_output_array(const array& a);
   void retain_array(const array& a);
+  allocator::Data malloc(size_t size);
 
   void add_temporary(array arr);
   void add_temporaries(std::vector<array> arrays);
@@ -115,7 +117,6 @@ class MLX_API CommandEncoder {
   MTL::ComputeCommandEncoder* get_command_encoder();
 
   Device& device_;
-  int stream_index_;
   bool exiting_{false};
 
   // Buffer that stores encoded commands.
@@ -123,8 +124,13 @@ class MLX_API CommandEncoder {
   NS::SharedPtr<MTL::CommandBuffer> buffer_;
   int buffer_ops_{0};
   size_t buffer_sizes_{0};
-  SmallUnorderedSet<MTL::Buffer*, 0> retained_buffers_;
-  SmallUnorderedSet<std::shared_ptr<array::Data>, 0> retained_data_;
+  struct Allocation;
+  struct BufferPool;
+  struct BufferLease;
+  const std::shared_ptr<BufferPool>& get_buffer_pool();
+  std::shared_ptr<BufferPool> buffer_pool_;
+  std::unordered_map<const void*, std::shared_ptr<Allocation>> allocations_;
+  std::vector<std::shared_ptr<array::Data>> retained_data_;
 
   // The residency set and how many of its sets this queue has attached.
   ResidencySets& residency_sets_;

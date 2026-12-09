@@ -2,7 +2,6 @@
 #include <memory>
 
 #include "mlx/backend/gpu/eval.h"
-#include "mlx/backend/metal/allocator.h"
 #include "mlx/backend/metal/device.h"
 #include "mlx/backend/metal/utils.h"
 #include "mlx/primitives.h"
@@ -30,14 +29,10 @@ void new_thread_unsafe_stream(Stream s) {
 void eval(array& arr) {
   auto pool = metal::new_scoped_memory_pool();
   auto s = arr.primitive().stream();
-  allocator::AllocationScope allocation_scope(s.index);
   auto& encoder = metal::get_command_encoder(s);
   auto* command_buffer = encoder.get_command_buffer();
 
   auto outputs = arr.outputs();
-  for (const auto& input : arr.inputs()) {
-    encoder.retain_array(input);
-  }
   {
     // If the array is a tracer hold a reference
     // to its inputs so they don't get donated
@@ -49,8 +44,14 @@ void eval(array& arr) {
     debug_set_primitive_buffer_label(command_buffer, arr.primitive());
     arr.primitive().eval_gpu(arr.inputs(), outputs);
   }
-  for (const auto& output : outputs) {
-    encoder.retain_array(output);
+  // Skip a donated input, so the output can be donated again.
+  for (const auto& in : arr.inputs()) {
+    if (in.data_shared_ptr() != arr.data_shared_ptr()) {
+      encoder.retain_array(in);
+    }
+  }
+  for (const auto& s : arr.siblings()) {
+    encoder.retain_array(s);
   }
 
 #ifndef NDEBUG

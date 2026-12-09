@@ -23,6 +23,10 @@ class CommandEncoder;
 allocator::Data malloc_async(size_t size, CommandEncoder& encoder);
 } // namespace mlx::core::cu
 
+namespace mlx::core::metal {
+class CommandEncoder;
+}
+
 namespace mlx::core::allocator {
 
 // Simple wrapper around buffer pointers
@@ -53,12 +57,6 @@ class MLX_API Allocator {
   virtual Buffer malloc(size_t size) = 0;
   virtual void free(Buffer buffer) = 0;
   virtual size_t size(Buffer buffer) const = 0;
-  virtual bool is_donatable(Buffer) {
-    return true;
-  }
-  virtual int set_allocation_stream(int) {
-    return -1;
-  }
   virtual Buffer make_buffer(void* ptr, size_t size) {
     return Buffer{nullptr};
   };
@@ -94,29 +92,12 @@ MLX_API Allocator& allocator();
 // Whether the active memory is above the memory limit.
 MLX_API bool over_memory_limit();
 
-class AllocationScope {
- public:
-  explicit AllocationScope(int stream)
-      : allocator_(allocator()),
-        previous_(allocator_.set_allocation_stream(stream)) {}
-  ~AllocationScope() {
-    allocator_.set_allocation_stream(previous_);
-  }
-
-  AllocationScope(const AllocationScope&) = delete;
-  AllocationScope& operator=(const AllocationScope&) = delete;
-
- private:
-  Allocator& allocator_;
-  int previous_;
-};
-
 using Deleter = std::function<void(Buffer)>;
 
 // The allocator owns data from malloc
 class Data {
  public:
-  Data(Buffer buffer, Deleter d) : buffer_(buffer), deleter_(std::move(d)) {}
+  Data(Buffer buffer, Deleter d) : Data(buffer, std::move(d), false) {}
   Data(const Data& other) = delete;
   Data& operator=(const Data& other) = delete;
   Data(Data&& other) noexcept
@@ -124,10 +105,10 @@ class Data {
         deleter_(std::exchange(other.deleter_, nullptr)),
         owned_(std::exchange(other.owned_, false)) {}
   ~Data() {
-    if (owned_) {
-      allocator().free(buffer_);
-    } else if (deleter_) {
+    if (deleter_) {
       deleter_(buffer_);
+    } else if (owned_) {
+      allocator().free(buffer_);
     }
   }
 
@@ -146,8 +127,11 @@ class Data {
   bool owned_{false};
 
   explicit Data(Buffer buffer) : buffer_(buffer), owned_(true) {}
+  Data(Buffer buffer, Deleter d, bool owned)
+      : buffer_(buffer), deleter_(std::move(d)), owned_(owned) {}
   friend Data malloc(size_t size);
   friend Data cu::malloc_async(size_t size, cu::CommandEncoder& encoder);
+  friend class metal::CommandEncoder;
 };
 
 inline Data malloc(size_t size) {

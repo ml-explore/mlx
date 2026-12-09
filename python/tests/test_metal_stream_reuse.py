@@ -1,6 +1,7 @@
 # Copyright © 2026 Apple Inc.
 
 import unittest
+from mmap import PAGESIZE
 
 import mlx.core as mx
 import mlx_tests
@@ -80,7 +81,53 @@ class TestMetalStreamReuse(mlx_tests.MLXTestCase):
                     actual = compiled(x).item()
                     np.testing.assert_allclose(actual, expected, rtol=1e-6)
 
-    def test_reuse_across_command_buffers(self):
+    def test_compiled_donates_input_from_completed_command_buffer(self):
+        compiled = mx.compile(lambda x: mx.sin(x) + 1)
+        x = mx.arange(256, dtype=mx.float32)
+        mx.eval(x)
+        mx.synchronize()
+        ptr = np.asarray(x, copy=False).__array_interface__["data"][0]
+        out = compiled(x)
+        del x
+        mx.eval(out)
+        self.assertEqual(
+            np.asarray(out, copy=False).__array_interface__["data"][0], ptr
+        )
+
+    def test_donated_input_can_be_donated_again(self):
+        x = mx.array(np.arange(1024, dtype=np.float32))
+        ptr = np.asarray(x, copy=False).__array_interface__["data"][0]
+        out = mx.sin(mx.exp(x))
+        del x
+        mx.eval(out)
+        self.assertEqual(
+            np.asarray(out, copy=False).__array_interface__["data"][0], ptr
+        )
+
+    def test_reuse_limits_buffer_capacity(self):
+        x = mx.arange(8 * PAGESIZE // 4, dtype=mx.float32)
+        mx.eval(x)
+        with mx.config.scoped_update(
+            MLX_MAX_OPS_PER_BUFFER=1024, MLX_MAX_MB_PER_BUFFER=1024
+        ):
+            out = x + mx.sum(mx.arange(12 * PAGESIZE // 4, dtype=mx.float32))
+            mx.eval(out)
+        self.assertLess(mx.get_array_buffer_size(out), out.nbytes + 2 * PAGESIZE)
+
+    def test_reuse_matches_rounded_capacity(self):
+        x = mx.arange(3 * PAGESIZE // 8, dtype=mx.float32)
+        mx.eval(x)
+        mx.synchronize()
+        before = mx.get_active_memory()
+        mx.reset_peak_memory()
+        with mx.config.scoped_update(
+            MLX_MAX_OPS_PER_BUFFER=1024, MLX_MAX_MB_PER_BUFFER=1024
+        ):
+            out = x + mx.sum(mx.arange(5 * PAGESIZE // 16, dtype=mx.float32))
+            mx.eval(out)
+        self.assertLess(mx.get_peak_memory() - before, 4 * PAGESIZE)
+
+    def test_short_command_buffers(self):
         with mx.config.scoped_update(MLX_MAX_OPS_PER_BUFFER=1, MLX_MAX_MB_PER_BUFFER=1):
             weight = mx.eye(256) * 0.5
             hidden = mx.arange(256 * 256, dtype=mx.float32).reshape(256, 256)
@@ -89,6 +136,78 @@ class TestMetalStreamReuse(mlx_tests.MLXTestCase):
                 hidden = hidden @ weight
             mx.eval(hidden)
             np.testing.assert_array_equal(np.array(hidden), expected)
+
+    def test_output_survives_command_buffer_completion(self):
+        weight = mx.eye(128)
+        source = mx.arange(128 * 128, dtype=mx.float32).reshape(128, 128)
+        expected = np.array(source)
+        saved = source @ weight
+        mx.eval(saved)
+        mx.synchronize()
+        for _ in range(8):
+            replacement = mx.ones((128, 128)) @ weight
+            mx.eval(replacement)
+        np.testing.assert_array_equal(np.array(saved), expected)
+
+    def test_storage_released_after_last_array(self):
+        weight = mx.eye(128)
+        mx.eval(weight)
+        mx.synchronize()
+        before = mx.get_active_memory()
+        hidden = mx.ones((128, 128))
+        for _ in range(24):
+            hidden = hidden @ weight
+        mx.eval(hidden)
+        mx.synchronize()
+        self.assertGreaterEqual(mx.get_active_memory(), before + hidden.nbytes)
+        del hidden
+        mx.synchronize()
+        self.assertEqual(mx.get_active_memory(), before)
+
+    def test_encoder_output_used_on_another_stream(self):
+        first = mx.new_stream(mx.gpu)
+        second = mx.new_stream(mx.gpu)
+        self.streams.extend((first, second))
+        weight = mx.eye(256)
+        source = mx.arange(256 * 256, dtype=mx.float32).reshape(256, 256)
+        expected = np.array(source)
+        with mx.stream(first):
+            source = source @ weight
+            mx.async_eval(source)
+        with mx.stream(second):
+            delayed = mx.ones((256, 256))
+            for _ in range(24):
+                delayed = delayed @ weight
+            result = source + delayed
+            mx.async_eval(result)
+        del source
+        with mx.stream(first):
+            replacement = mx.full((256, 256), 99.0) @ weight
+            mx.async_eval(replacement)
+        mx.eval(result, replacement)
+        np.testing.assert_array_equal(np.array(result), expected + 1)
+        self.assertTrue(mx.all(replacement == 99))
+
+    def test_fenced_intermediate_cannot_be_donated_on_another_stream(self):
+        for consumer in (mx.gpu, mx.cpu):
+            with self.subTest(consumer=consumer):
+                first = mx.new_stream(mx.gpu)
+                second = mx.new_stream(consumer)
+                self.streams.extend((first, second))
+                with mx.stream(first):
+                    source = mx.arange(256 * 256, dtype=mx.float32).reshape(256, 256)
+                    delayed = mx.ones((256, 256))
+                    weight = mx.eye(256)
+                    for _ in range(24):
+                        delayed = delayed @ weight
+                    result = source + delayed
+                changed = mx.negative(source, stream=second)
+                del source
+                # Encode the reader on first before second tries to donate source.
+                mx.eval(changed, result)
+                expected = np.arange(256 * 256, dtype=np.float32).reshape(256, 256)
+                np.testing.assert_array_equal(np.array(result), expected + 1)
+                np.testing.assert_array_equal(np.array(changed), -expected)
 
     def test_reuse_with_concurrent_copies(self):
         weight = mx.eye(256)

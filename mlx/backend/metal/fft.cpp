@@ -281,7 +281,6 @@ int primitive_root(int n) {
 std::tuple<array, array, array> compute_raders_constants(
     int rader_n,
     const Stream& s) {
-  allocator::AllocationScope allocation_scope(-1);
   int proot = primitive_root(rader_n);
   // Fermat's little theorem
   int inv = mod_exp(proot, rader_n - 2, rader_n);
@@ -325,7 +324,6 @@ std::pair<array, array> compute_bluestein_constants(
     int n,
     int bluestein_n,
     int radix_twiddle_size = 0) {
-  allocator::AllocationScope allocation_scope(-1);
   // We need to calculate the Bluestein twiddle factors
   // in double precision for the overall numerical stability
   // of Bluestein's FFT algorithm to be acceptable.
@@ -587,7 +585,11 @@ void fft_op(
       flags.row_contiguous = is_row_contiguous;
       flags.contiguous = data_size == x_copy.size();
 
-      x_copy.set_data(allocator::malloc(x.nbytes()), data_size, strides, flags);
+      x_copy.set_data(
+          metal::get_command_encoder(s).malloc(x.nbytes()),
+          data_size,
+          strides,
+          flags);
       copy_gpu_inplace(x, x_copy, CopyType::GeneralGeneral, s);
       copies.push_back(x_copy);
       return x_copy;
@@ -618,7 +620,7 @@ void fft_op(
   // TODO: allow donation here
   if (!inplace) {
     out.set_data(
-        allocator::malloc(out.nbytes()),
+        metal::get_command_encoder(s).malloc(out.nbytes()),
         out_data_size,
         out_strides,
         in_contiguous.flags());

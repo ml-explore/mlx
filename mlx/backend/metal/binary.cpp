@@ -171,8 +171,12 @@ void binary_op_gpu(
   auto& a = inputs[0];
   auto& b = inputs[1];
   auto bopt = get_binary_op_type(a, b);
-  set_binary_op_output_data(a, b, outputs[0], bopt);
-  set_binary_op_output_data(a, b, outputs[1], bopt);
+  set_binary_op_output_data(a, b, outputs[0], bopt, [&](size_t size) {
+    return metal::get_command_encoder(s).malloc(size);
+  });
+  set_binary_op_output_data(a, b, outputs[1], bopt, [&](size_t size) {
+    return metal::get_command_encoder(s).malloc(size);
+  });
   binary_op_gpu_inplace(inputs, outputs, op, s);
 }
 
@@ -202,7 +206,9 @@ void binary_op_gpu(
   auto& a = inputs[0];
   auto& b = inputs[1];
   auto bopt = get_binary_op_type(a, b);
-  set_binary_op_output_data(a, b, out, bopt);
+  set_binary_op_output_data(a, b, out, bopt, [&](size_t size) {
+    return metal::get_command_encoder(s).malloc(size);
+  });
   binary_op_gpu_inplace(inputs, out, op, s);
 }
 

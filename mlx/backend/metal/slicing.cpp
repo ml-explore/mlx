@@ -23,7 +23,7 @@ void concatenate_gpu(
   }
   std::partial_sum(sizes.cbegin(), sizes.cend(), sizes.begin());
 
-  out.set_data(allocator::malloc(out.nbytes()));
+  out.set_data(metal::get_command_encoder(s).malloc(out.nbytes()));
 
   Shape start(out.ndim(), 0);
   auto& d = metal::device(s.device);
@@ -59,7 +59,7 @@ array compute_dynamic_offset(
   if (donate) {
     offset.copy_shared_buffer(indices);
   } else {
-    offset.set_data(allocator::malloc(offset.itemsize()));
+    offset.set_data(metal::get_command_encoder(s).malloc(offset.itemsize()));
     compute_encoder.add_temporary(offset);
   }
 
