@@ -300,3 +300,29 @@ TEST_CASE("destroying an encoder runs its work without a next buffer") {
   CHECK(next_buffer_failure == Failure::none);
   CHECK(available);
 }
+
+TEST_CASE("freeing a buffer when the cache cannot grow does not terminate") {
+  clear_cache();
+  auto x = arange(1024.0f);
+  eval(x);
+  auto before = get_active_memory();
+  for (long n = 1;; ++n) {
+    CAPTURE(n);
+    {
+      auto doomed = arange(4096.0f);
+      eval(doomed);
+      // Make the completion handler release its reference first.
+      synchronize();
+      fired = false;
+      countdown = n;
+    }
+    countdown = 0;
+    CHECK_EQ(get_active_memory(), before);
+    auto y = arange(4096.0f);
+    CHECK_EQ(sum(y).item<float>(), 4095.0f * 4096 / 2);
+    if (!fired) {
+      break;
+    }
+  }
+  CHECK_EQ(sum(x).item<float>(), 1023.0f * 1024 / 2);
+}

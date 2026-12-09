@@ -210,17 +210,17 @@ void MetalAllocator::free(Buffer buffer) {
   assert(buf->length() <= active_memory_);
   active_memory_ -= buf->length();
   update_over_memory_limit();
-  if (buffer_cache_.cache_size() < max_pool_size_) {
-    buffer_cache_.recycle_to_cache(buf);
-  } else {
-    num_resources_--;
-    if (!buf->heap()) {
-      residency_sets_.erase(buf);
-    }
-    lk.unlock();
-    auto pool = metal::new_scoped_memory_pool();
-    buf->release();
+  if (buffer_cache_.cache_size() < max_pool_size_ &&
+      buffer_cache_.recycle_to_cache(buf)) {
+    return;
   }
+  --num_resources_;
+  if (!buf->heap()) {
+    residency_sets_.erase(buf);
+  }
+  lk.unlock();
+  auto pool = metal::new_scoped_memory_pool();
+  buf->release();
 }
 
 size_t MetalAllocator::size(Buffer buffer) const {
