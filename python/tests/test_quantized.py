@@ -3418,5 +3418,60 @@ class TestQuantized(mlx_tests.MLXTestCase):
             self.assertLess((y_q - y_hat).abs().max(), tol)
 
 
+    def test_quantized_matmul_large_batch_output_offset(self):
+        if mx.default_device() != mx.gpu or not mx.metal.is_available():
+            self.skipTest("Requires Metal GPU")
+        if mx.device_info().get("memory_size", 0) < 24 * (1024**3):
+            self.skipTest("Requires >= 24 GB unified memory")
+
+        B, M, N, K = 514, 512, 16384, 64  # B * M * N > 2**32; tid.z=512 wraps in int32/uint32
+        batch_vals = mx.ones((B, 1, 1), dtype=mx.float16)
+        batch_vals = batch_vals.at[512].add(mx.array(4.0, dtype=mx.float16))
+        batch_vals = batch_vals.at[513].add(mx.array(6.0, dtype=mx.float16))
+        x = mx.ones((B, M, K), dtype=mx.float16) * batch_vals
+        w = mx.ones((1, N, K), dtype=mx.float16)
+
+        for mode, group_size, bits in (("affine", 64, 4), ("mxfp4", 32, 4)):
+            q_out = mx.quantize(w, group_size=group_size, bits=bits, mode=mode)
+            if mode == "affine":
+                wq, scales, biases = q_out
+            else:
+                wq, scales = q_out
+                biases = None
+            for use_gather in (False, True):
+                with self.subTest(mode=mode, use_gather=use_gather):
+                    if use_gather:
+                        lhs_idx = mx.arange(B, dtype=mx.uint32)
+                        rhs_idx = mx.zeros((B,), dtype=mx.uint32)
+                        y = mx.gather_qmm(
+                            x,
+                            wq,
+                            scales,
+                            biases,
+                            lhs_indices=lhs_idx,
+                            rhs_indices=rhs_idx,
+                            transpose=True,
+                            group_size=group_size,
+                            bits=bits,
+                            mode=mode,
+                        )
+                    else:
+                        y = mx.quantized_matmul(
+                            x,
+                            wq,
+                            scales,
+                            biases,
+                            transpose=True,
+                            group_size=group_size,
+                            bits=bits,
+                            mode=mode,
+                        )
+                    mx.eval(y)
+                    self.assertAlmostEqual(float(mx.max(y[0]).item()), 64.0, delta=1e-1)
+                    self.assertAlmostEqual(float(mx.max(y[1]).item()), 64.0, delta=1e-1)
+                    self.assertAlmostEqual(float(mx.max(y[512]).item()), 320.0, delta=1e-1)
+                    self.assertAlmostEqual(float(mx.max(y[513]).item()), 448.0, delta=1e-1)
+
+
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()

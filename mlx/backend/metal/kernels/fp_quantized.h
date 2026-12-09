@@ -1240,7 +1240,7 @@ METAL_FUNC void adjust_matrix_offsets(
     const device uint32_t*& w,
     const device uint8_t*& scales,
     device T*& y,
-    int output_stride,
+    int64_t output_stride,
     const constant int& x_batch_ndims,
     const constant int* x_shape,
     const constant int64_t* x_strides,
@@ -1266,7 +1266,7 @@ METAL_FUNC void adjust_matrix_offsets(
     w += idx.x;
     scales += idx.y;
   }
-  y += tid.z * output_stride;
+  y += static_cast<int64_t>(tid.z) * output_stride;
 }
 
 template <bool has_global_scale, typename T>
@@ -1278,7 +1278,7 @@ METAL_FUNC void adjust_matrix_offsets(
     const device uint32_t* lhs_indices,
     const device uint32_t* rhs_indices,
     device T*& y,
-    int output_stride,
+    int64_t output_stride,
     const constant int& batch_ndims,
     const constant int* batch_shape,
     const constant int64_t* lhs_strides,
@@ -1321,7 +1321,7 @@ METAL_FUNC void adjust_matrix_offsets(
   if constexpr (has_global_scale) {
     global_scale += w_idx;
   }
-  y += tid.z * output_stride;
+  y += static_cast<int64_t>(tid.z) * output_stride;
 }
 
 template <typename T, int group_size, int bits, int D, bool batched>
@@ -1349,7 +1349,7 @@ template <typename T, int group_size, int bits, int D, bool batched>
         w,
         scales,
         y,
-        out_vec_size * M,
+        int64_t(out_vec_size) * M,
         x_batch_ndims,
         x_shape,
         x_strides,
@@ -1396,7 +1396,7 @@ template <
         w,
         scales,
         y,
-        out_vec_size * M,
+        int64_t(out_vec_size) * M,
         x_batch_ndims,
         x_shape,
         x_strides,
@@ -1458,7 +1458,7 @@ template <
         w,
         scales,
         y,
-        out_vec_size * M,
+        int64_t(out_vec_size) * M,
         x_batch_ndims,
         x_shape,
         x_strides,
@@ -1514,7 +1514,7 @@ template <
         w,
         scales,
         y,
-        out_vec_size * M,
+        int64_t(out_vec_size) * M,
         x_batch_ndims,
         x_shape,
         x_strides,
@@ -1774,7 +1774,7 @@ template <
         w,
         scales,
         y,
-        out_vec_size * M,
+        int64_t(out_vec_size) * M,
         x_batch_ndims,
         x_shape,
         x_strides,
@@ -1829,7 +1829,7 @@ template <
       w,
       scales,
       y,
-      out_vec_size * M,
+      int64_t(out_vec_size) * M,
       x_batch_ndims,
       x_shape,
       x_strides,
@@ -1905,7 +1905,7 @@ template <
         w,
         scales,
         y,
-        M * N,
+        int64_t(M) * N,
         x_batch_ndims,
         x_shape,
         x_strides,
@@ -1986,7 +1986,7 @@ template <
         w,
         scales,
         y,
-        M * N,
+        int64_t(M) * N,
         x_batch_ndims,
         x_shape,
         x_strides,
@@ -2048,7 +2048,7 @@ template <typename T, int group_size, int bits, bool has_global_scale = false>
       lhs_indices,
       rhs_indices,
       y,
-      out_vec_size * M,
+      int64_t(out_vec_size) * M,
       batch_ndims,
       batch_shape,
       lhs_strides,
@@ -2108,7 +2108,7 @@ template <typename T, int group_size, int bits, bool has_global_scale = false>
       lhs_indices,
       rhs_indices,
       y,
-      out_vec_size * M,
+      int64_t(out_vec_size) * M,
       batch_ndims,
       batch_shape,
       lhs_strides,
@@ -2168,7 +2168,7 @@ template <typename T, int group_size, int bits, bool has_global_scale = false>
       lhs_indices,
       rhs_indices,
       y,
-      out_vec_size * M,
+      int64_t(out_vec_size) * M,
       batch_ndims,
       batch_shape,
       lhs_strides,
@@ -2246,7 +2246,7 @@ template <
       lhs_indices,
       rhs_indices,
       y,
-      M * N,
+      int64_t(M) * N,
       batch_ndims,
       batch_shape,
       lhs_strides,
@@ -2409,7 +2409,7 @@ template <
       lhs_indices,
       rhs_indices,
       y,
-      M * N,
+      int64_t(M) * N,
       batch_ndims,
       batch_shape,
       lhs_strides,
