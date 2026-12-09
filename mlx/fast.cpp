@@ -1241,11 +1241,15 @@ std::vector<array> gated_delta_update(
   if (state_step > 0) {
     state_shape.insert(state_shape.begin(), state_step == T ? T : 2);
   }
+  std::vector<array> inputs = {q, k, v, g, beta, h0};
+  if (has_mask) {
+    inputs.push_back(mask);
+  }
   return array::make_arrays(
       {{B, T, Hv, Dv}, std::move(state_shape)},
       {out_dtype, float32},
       std::make_shared<GatedDeltaUpdate>(s, fallback, state_step),
-      {q, k, v, g, beta, h0});
+      std::move(inputs));
 }
 
 std::vector<array> GatedDeltaUpdate::vjp(
@@ -1259,7 +1263,7 @@ std::vector<array> GatedDeltaUpdate::vjp(
   const int Dv = primals[2].shape(3);
 
   // The fused vjp takes the cotangent of the final state only.
-  if (state_step_ > 0 ||
+  if (state_step_ > 0 || primals.size() != 6 ||
       GatedDeltaUpdateVJP::use_fallback(Hk, Dk, Hv, Dv, stream()) ||
       config::get("MLX_GATED_DELTA_VJP_FALLBACK", 0)) {
     return Custom::vjp(primals, cotangents, argnums, outputs);
