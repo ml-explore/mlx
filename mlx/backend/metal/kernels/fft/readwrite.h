@@ -565,11 +565,12 @@ METAL_FUNC void ReadWriter<float2, float>::load_padded(
 
   for (int t = 0; t < elems_per_thread / 2 + 1; t++) {
     int index = metal::min(fft_idx + t * m, n_over_2 - 1);
-    float2 x = in[batch_idx + index];
-    float2 y = in[batch_idx + index + next_in];
     if (index < length_over_2) {
+      float2 x = in[batch_idx + index];
+      float2 y = in[batch_idx + index + next_in];
+      bool first_val = index == 0;
       bool last_val = length % 2 == 0 && index == length_over_2 - 1;
-      if (last_val) {
+      if (first_val || last_val) {
         x = float2(x.x, 0);
         y = float2(y.x, 0);
       }
