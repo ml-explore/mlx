@@ -225,7 +225,8 @@ struct QuantizedBlockLoader {
       return;
     }
 
-    if (bi >= src_tile_dim.y) {
+    // Do not read columns past the tile, they can be past the buffer end.
+    if (bi >= src_tile_dim.y || bj * pack_factor >= src_tile_dim.x) {
       for (int i = 0; i < n_reads * pack_factor; i++) {
         dst[i] = T(0);
       }
