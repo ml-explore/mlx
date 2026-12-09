@@ -47,6 +47,17 @@ MeshGroup::MeshGroup(
   }
 }
 
+MeshGroup::~MeshGroup() {
+  for (auto& wire : connections_) {
+    for (auto& conn : wire) {
+      conn.destroy_queues();
+    }
+  }
+  meshes_.clear();
+  scatter_buffers_.clear();
+  buffers_.clear();
+}
+
 void MeshGroup::initialize() {
   // Create the queue pairs
   for (auto& wire : connections_) {

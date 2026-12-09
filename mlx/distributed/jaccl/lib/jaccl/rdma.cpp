@@ -106,6 +106,7 @@ void SharedBuffer::register_to_protection_domain(ibv_pd* protection_domain) {
       IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ |
           IBV_ACCESS_REMOTE_WRITE);
   if (!it->second) {
+    memory_regions_.erase(it);
     throw std::runtime_error("[jaccl] Register memory region failed");
   }
 }
@@ -130,13 +131,19 @@ Connection::Connection(Connection&& c) : Connection(nullptr) {
   std::swap(last_query_, c.last_query_);
 }
 
-Connection::~Connection() {
+void Connection::destroy_queues() {
   if (queue_pair != nullptr) {
     ibv().destroy_qp(queue_pair);
+    queue_pair = nullptr;
   }
   if (completion_queue != nullptr) {
     ibv().destroy_cq(completion_queue);
+    completion_queue = nullptr;
   }
+}
+
+Connection::~Connection() {
+  destroy_queues();
   if (protection_domain != nullptr) {
     ibv().dealloc_pd(protection_domain);
   }
