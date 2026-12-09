@@ -1,3 +1,4 @@
+import ctypes
 import math
 import os
 import random
@@ -2051,6 +2052,177 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
             text=True,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    @unittest.skipIf(not mx.cuda.is_available(), "CUDA kernel path only")
+    def test_sdpa_head_dim_256_cuda(self):
+        if mx.default_device() != mx.gpu:
+            self.skipTest("requires GPU")
+        D = 256
+        scale = D**-0.5
+
+        cudnn = "cudnn64_9.dll" if sys.platform == "win32" else "libcudnn.so.9"
+        has_fused = (
+            mx.device_info()["compute_capability_major"] >= 8
+            and ctypes.CDLL(cudnn).cudnnGetVersion() >= 91800
+        )
+
+        def make_qkv(qL, kL, dtype=mx.float16):
+            q = mx.random.normal((1, 16, qL, D), dtype)
+            k = mx.random.normal((1, 8, kL, D), dtype)
+            v = mx.random.normal((1, 8, kL, D), dtype)
+            return q, k, v
+
+        def ref_attn(q, k, v, mask, sinks=None):
+            with mx.stream(mx.cpu):
+                return mlx_ref_attn(
+                    q.astype(mx.float32),
+                    k.astype(mx.float32),
+                    v.astype(mx.float32),
+                    scale=scale,
+                    mask=mask,
+                    sinks=None if sinks is None else sinks.astype(mx.float32),
+                )
+
+        for qL, kL, window, causal, dtype in product(
+            (127, 128, 300),
+            (None, 700),
+            (-1, 64),
+            (False, True),
+            (mx.float16, mx.bfloat16),
+        ):
+            kL = kL or qL
+            # Short queries use the fallback, which rounds more.
+            fused = has_fused and qL >= 128
+            with self.subTest(qL=qL, kL=kL, window=window, causal=causal, dtype=dtype):
+                q, k, v = make_qkv(qL, kL, dtype)
+                mask = mx.ones((qL, kL), mx.bool_)
+                if window > 0:
+                    mask = make_window_mask(qL, kL, window)
+                if causal:
+                    mask = mask & make_causal_mask(qL, kL)
+                ref = ref_attn(q, k, v, mask)
+                out = mx.fast.scaled_dot_product_attention(
+                    q,
+                    k,
+                    v,
+                    scale=scale,
+                    window_size=window,
+                    mask="causal" if causal else None,
+                    force_fused=fused,
+                )
+                tol = 1e-3 if dtype == mx.float16 else 1e-2
+                if not fused:
+                    tol *= 2
+                self.assertTrue(mx.allclose(ref, out, atol=tol, rtol=tol))
+
+        with self.subTest("strided sinks"):
+            q, k, v = make_qkv(128, 300)
+            s = mx.array([0, 14] * 16, mx.float16)[::2]
+            mask = make_window_mask(128, 300, 64) & make_causal_mask(128, 300)
+            ref = ref_attn(q, k, v, mask, s)
+            out = mx.fast.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                scale=scale,
+                window_size=64,
+                mask="causal",
+                sinks=s,
+                force_fused=has_fused,
+            )
+            self.assertTrue(mx.allclose(ref, out, atol=2e-3, rtol=2e-3))
+
+        for axis in (1, 2):
+            with self.subTest(broadcast_query_axis=axis):
+                q, k, v = make_qkv(128, 128)
+                q = mx.broadcast_to(mx.take(q, mx.array([0]), axis=axis), q.shape)
+                out = mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=scale, force_fused=has_fused
+                )
+                self.assertTrue(
+                    mx.allclose(ref_attn(q, k, v, None), out, atol=2e-3, rtol=2e-3)
+                )
+
+        for sinks in (None, mx.zeros((16,), mx.float16)):
+            with self.subTest(empty_keys=True, sinks=sinks is not None):
+                q, k, v = make_qkv(128, 0)
+                with self.assertRaises(ValueError):
+                    mx.fast.scaled_dot_product_attention(
+                        q, k, v, scale=scale, sinks=sinks, force_fused=True
+                    )
+                out = mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=scale, sinks=sinks
+                )
+                self.assertEqual(out.shape, q.shape)
+                self.assertTrue(mx.all(out == 0))
+
+        with self.subTest("array mask"):
+            q, k, v = make_qkv(128, 300)
+            mask = mx.random.uniform(shape=(128, 300)) > 0.2
+            with self.assertRaises(ValueError):
+                mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=scale, mask=mask, force_fused=True
+                )
+            out = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale, mask=mask)
+            self.assertTrue(
+                mx.allclose(ref_attn(q, k, v, mask), out, atol=1e-3, rtol=1e-3)
+            )
+
+        # Few query rows over many keys use the fallback unless a window is set.
+        with self.subTest("long keys"):
+            q, k, v = make_qkv(128, 16384)
+            with self.assertRaises(ValueError):
+                mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=scale, mask="causal", force_fused=True
+                )
+            mask = make_window_mask(128, 16384, 1024) & make_causal_mask(128, 16384)
+            out = mx.fast.scaled_dot_product_attention(
+                q,
+                k,
+                v,
+                scale=scale,
+                mask="causal",
+                window_size=1024,
+                force_fused=has_fused,
+            )
+            self.assertTrue(
+                mx.allclose(ref_attn(q, k, v, mask), out, atol=1e-3, rtol=1e-3)
+            )
+
+        for batch in (2, 3):
+            with self.subTest(batch=batch):
+                q = mx.zeros((batch, 8, 128, D), mx.float16)
+                k = mx.zeros((batch, 2, 4097, D), mx.float16)
+                values = mx.arange(batch, dtype=mx.float16).reshape(batch, 1, 1, 1)
+                v = mx.contiguous(mx.broadcast_to(values, k.shape))
+                if batch == 2 or not has_fused:
+                    with self.assertRaises(ValueError):
+                        mx.fast.scaled_dot_product_attention(
+                            q, k, v, scale=scale, force_fused=True
+                        )
+                out = mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=scale, force_fused=batch == 3 and has_fused
+                )
+                self.assertTrue(mx.allclose(out, values, atol=1e-3))
+
+        # The backward is not fused for this head size.
+        with self.subTest("grad"):
+            q, k, v = make_qkv(128, 256)
+            cotan = mx.random.normal(q.shape, mx.float16)
+            mask = make_causal_mask(128, 256)
+
+            def sdpa_ref(q, k, v):
+                return ref_attn(q, k, v, mask)
+
+            def sdpa_fast(q, k, v):
+                return mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=scale, mask="causal"
+                )
+
+            _, ref = mx.vjp(sdpa_ref, [q, k, v], [cotan])
+            _, out = mx.vjp(sdpa_fast, [q, k, v], [cotan])
+            for r, o in zip(ref, out):
+                self.assertTrue(mx.allclose(r, o, atol=1e-2, rtol=1e-2))
 
     def test_sdpa_grad_sinks_and_nested(self):
         D = 64

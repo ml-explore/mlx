@@ -27,12 +27,13 @@ array prepare_sdpa_input(const array& x, Stream s) {
 }
 
 array prepare_sdpa_sinks(const array& sinks, Stream s) {
-  // cuDNN requires sinks to be float32.
-  if (sinks.dtype() == float32) {
+  // cuDNN requires a packed float32 sink for each head.
+  bool packed = sinks.flags().row_contiguous;
+  if (packed && sinks.dtype() == float32) {
     return sinks;
   }
   array sinks_f32(sinks.shape(), float32, nullptr, {});
-  copy_gpu(sinks, sinks_f32, CopyType::Vector, s);
+  copy_gpu(sinks, sinks_f32, packed ? CopyType::Vector : CopyType::General, s);
   auto& encoder = cu::get_command_encoder(s);
   encoder.add_temporary(sinks_f32);
   return sinks_f32;
@@ -46,8 +47,8 @@ void malloc_with_same_layout(
     o.set_data(cu::malloc_async(o.nbytes(), encoder));
     return;
   }
-  // fill_order = argsort(q.strides())
-  Shape fill_order(q.ndim());
+  // Keep the embedding axis contiguous, even when q has broadcast strides.
+  Shape fill_order(q.ndim() - 1);
   std::iota(fill_order.begin(), fill_order.end(), 0);
   std::stable_sort(
       fill_order.begin(), fill_order.end(), [&q](int idx1, int idx2) {
@@ -56,8 +57,8 @@ void malloc_with_same_layout(
         return s1 < s2;
       });
   // Generate o_strides with fill_order
-  Strides o_strides(q.ndim());
-  int64_t stride = 1;
+  Strides o_strides(q.ndim(), 1);
+  int64_t stride = o.shape(-1);
   for (int i : fill_order) {
     o_strides[i] = stride;
     stride *= o.shape(i);
@@ -391,6 +392,7 @@ bool supports_sdpa_cudnn(
     bool has_arr_mask,
     bool do_causal,
     int window_size,
+    bool output_logsumexp,
     Stream s) {
   bool enabled = config::get("MLX_CUDA_USE_CUDNN_SDPA", 1);
 
@@ -425,9 +427,18 @@ bool supports_sdpa_cudnn(
     }
   }
 
-  // D_qk and D_v must be a multiple of 8 with maximum value 128.
-  if ((q.shape(-1) % 8 != 0) || (q.shape(-1) > 128) || (v.shape(-1) % 8 != 0) ||
-      (v.shape(-1) > 128)) {
+  // Without a window, few query rows over many keys can favor the fallback.
+  int64_t rows_per_batch = int64_t(q.shape(1)) * q.shape(2);
+  int max_head_dim = 128;
+  if (q.shape(-1) == 256 && v.shape(-1) == 256 && q.shape(2) >= 128 &&
+      !has_arr_mask && !output_logsumexp &&
+      (window_size > 0 || q.size() / 256 >= 3072 ||
+       k.shape(2) <= 2 * rows_per_batch) &&
+      cudnnGetVersion() >= 91800) {
+    max_head_dim = 256;
+  }
+  if ((q.shape(-1) % 8 != 0) || (q.shape(-1) > max_head_dim) ||
+      (v.shape(-1) % 8 != 0) || (v.shape(-1) > max_head_dim)) {
     return false;
   }
 
@@ -667,12 +678,16 @@ std::tuple<bool, std::string> has_fused_kernel(
   if (s.device != Device::gpu) {
     return {false, "the fused kernels require a GPU stream."};
   }
+  if (k.shape(2) == 0) {
+    return {false, "the fused kernels require at least one key."};
+  }
   window_size = clip_window(q, k, window_size);
   // The vector kernel supports a window only for one query.
   bool vector_ok =
       supports_sdpa_vector(q, k, v, has_arr_mask, output_logsumexp) &&
       (window_size <= 0 || q.shape(2) == 1);
-  if (!supports_sdpa_cudnn(q, k, v, has_arr_mask, do_causal, window_size, s) &&
+  if (!supports_sdpa_cudnn(
+          q, k, v, has_arr_mask, do_causal, window_size, output_logsumexp, s) &&
       !vector_ok) {
     std::ostringstream msg;
     msg << "neither the cuDNN attention nor the vector attention kernel "
@@ -754,7 +769,15 @@ void ScaledDotProductAttention::eval_gpu(
   }
   int window_size = clip_window(q, k, window_size_);
 
-  if (supports_sdpa_cudnn(q, k, v, has_arr_mask, do_causal_, window_size, s)) {
+  if (supports_sdpa_cudnn(
+          q,
+          k,
+          v,
+          has_arr_mask,
+          do_causal_,
+          window_size,
+          output_logsumexp_,
+          s)) {
     if (sinks) {
       sinks = prepare_sdpa_sinks(*sinks, s);
     }
