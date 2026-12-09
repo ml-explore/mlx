@@ -455,14 +455,17 @@ template <typename T, int D, int V = D, int TK = (D + V > 512 ? 2 : 4)>
     }
   }
 
-  // Write the sum and max and outputs
+  // Write the sum, max, and normalized partial outputs so float16
+  // intermediates stay within the range of V and cannot overflow on long
+  // contexts.
   if (simd_lid == 0) {
     sums[0] = sum_exp_score;
     maxs[0] = max_score;
   }
 
+  U inv_sum = sum_exp_score > 0 ? (U(1) / sum_exp_score) : U(0);
   for (int i = 0; i < v_per_thread; i++) {
-    out[i] = static_cast<T>(o[i]);
+    out[i] = static_cast<T>(o[i] * inv_sum);
   }
 }
 
@@ -601,8 +604,9 @@ template <typename T, int D, int V, int G, int HPT>
   const int o_offset = base_head + g;
   device T* op =
       out + o_offset * blocks * V + block_idx * V + simd_lid * v_per_thread;
+  U inv_denom = denom > 0 ? (U(1) / denom) : U(0);
   for (int i = 0; i < v_per_thread; i++) {
-    op[i] = static_cast<T>(acc[i]);
+    op[i] = static_cast<T>(acc[i] * inv_denom);
   }
   if (simd_lid == 0) {
     sums[o_offset * blocks + block_idx] = denom;
@@ -656,9 +660,9 @@ template <typename T, int D>
   }
   sum_exp_score = simd_sum(sum_exp_score);
 
-  // Reduce the sum exp and partials
+  // Reduce the sum exp and normalized partials
   for (int b = 0; b < blocks / BN; ++b) {
-    U factor = fast::exp(maxs[simd_gid] - max_score);
+    U factor = fast::exp(maxs[simd_gid] - max_score) * sums[simd_gid];
 
     // Update the output accumulator
     for (int i = 0; i < elem_per_thread; i++) {
