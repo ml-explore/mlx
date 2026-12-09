@@ -81,7 +81,9 @@ def elu(x, alpha=1.0):
 
     Simply ``mx.where(x > 0, x, alpha * (mx.exp(x) - 1))``.
     """
-    return mx.where(x > 0, x, alpha * (mx.exp(x) - 1))
+    # Avoid inf * 0 NaN gradients when exp(x) overflows for positive x.
+    pos = x > 0
+    return mx.where(pos, x, alpha * (mx.exp(mx.where(pos, 0, x)) - 1))
 
 
 @partial(mx.compile, shapeless=True)
