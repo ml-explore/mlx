@@ -2566,6 +2566,7 @@ TEST_CASE("test take along axis") {
   // Empty arrays
   a = reshape(array({}), {1, 0});
   CHECK_THROWS(take_along_axis(a, array({1}), 0));
+  CHECK_THROWS(take_along_axis(a, array({0}, {1, 1}), 1));
 
   out = take_along_axis(a, reshape(array({1}), {1, 1}), 0);
   eval(out); // Make sure it runs
@@ -2632,6 +2633,8 @@ TEST_CASE("test put along axis") {
   // Empty arrays
   a = reshape(array({}), {1, 0});
   CHECK_THROWS(put_along_axis(a, array({1}), array({0}), 0));
+  CHECK_THROWS(put_along_axis(a, array({0}, {1, 1}), array({0}), 1));
+  CHECK_THROWS(scatter_add_axis(a, array({0}, {1, 1}), array({0}), 1));
 
   auto inds = reshape(astype(array({}), int32), {1, 0});
   out = take_along_axis(a, inds, 0);
