@@ -77,6 +77,24 @@ runs:
         :: Export to all steps.
         >>%GITHUB_ENV% set
 
+    # TODO Remove after following issues gets fixed:
+    # https://github.com/hendrikmuhs/ccache-action/issues/487
+    - name: Create unzip alias
+      if: runner.os == 'Windows'
+      shell: bash
+      run: |
+        mkdir -p "$RUNNER_TEMP/unzip-stand-in"
+        cat > "$RUNNER_TEMP/unzip-stand-in/unzip" <<'EOF'
+        #!/bin/sh
+        if [ "$#" -ne 3 ] || [ "$2" != -d ]; then
+          echo "unzip stand-in: expected <archive> -d <directory>" >&2
+          exit 2
+        fi
+        echo "unzip stand-in: unpacking $1 with Windows' tar" >&2
+        exec /c/Windows/System32/tar.exe -xf "$1" -C "$3"
+        EOF
+        cygpath -w "$RUNNER_TEMP/unzip-stand-in" >> "$GITHUB_PATH"
+
     - uses: astral-sh/setup-uv@v8.2.0
       with:
         enable-cache: false
@@ -84,7 +102,7 @@ runs:
 
     - name: Use ccache
       if: inputs.use-ccache == 'true'
-      uses: hendrikmuhs/ccache-action@v1.2.23
+      uses: hendrikmuhs/ccache-action@v1.2.27
       with:
         key: v7-${{ inputs.ccache-key }}-${{ runner.os }}-${{ runner.arch }}-${{ inputs.ccache-toolkit || inputs.toolkit }}
         max-size: |-

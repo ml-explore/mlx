@@ -1914,7 +1914,10 @@ class TestBlas(mlx_tests.MLXTestCase):
         c = mx.segmented_mm(a, a.T, s)
         self.assertEqual(c.shape, (2, 2, 4, 10, 10))
 
-    @unittest.skipIf("CI" in os.environ, "No device that supports grouped_mm in CI")
+    @unittest.skipIf(
+        not mx.cuda.is_available() or "CI" in os.environ,
+        "only implemented in CUDA backend",
+    )
     def test_grouped_mm(self):
         def token_offsets(sizes):
             offsets = [sum(sizes[:g]) for g in range(len(sizes))]
