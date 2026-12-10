@@ -585,7 +585,11 @@ void fft_op(
       flags.row_contiguous = is_row_contiguous;
       flags.contiguous = data_size == x_copy.size();
 
-      x_copy.set_data(allocator::malloc(x.nbytes()), data_size, strides, flags);
+      x_copy.set_data(
+          metal::get_command_encoder(s).malloc(x.nbytes()),
+          data_size,
+          strides,
+          flags);
       copy_gpu_inplace(x, x_copy, CopyType::GeneralGeneral, s);
       copies.push_back(x_copy);
       return x_copy;
@@ -616,7 +620,7 @@ void fft_op(
   // TODO: allow donation here
   if (!inplace) {
     out.set_data(
-        allocator::malloc(out.nbytes()),
+        metal::get_command_encoder(s).malloc(out.nbytes()),
         out_data_size,
         out_strides,
         in_contiguous.flags());

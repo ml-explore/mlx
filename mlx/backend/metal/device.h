@@ -4,6 +4,7 @@
 
 #include <Metal/Metal.hpp>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
@@ -36,8 +37,9 @@ class MLX_API CommandEncoder {
     }
     ~ConcurrentContext() {
       enc.concurrent_ = false;
-      enc.prev_outputs_.insert(
-          enc.concurrent_outputs_.begin(), enc.concurrent_outputs_.end());
+      for (const auto& [buffer, _] : enc.concurrent_outputs_) {
+        enc.prev_outputs_.insert(buffer);
+      }
       enc.concurrent_outputs_.clear();
     }
 
@@ -49,6 +51,10 @@ class MLX_API CommandEncoder {
   void set_input_array(const array& a, int idx, int64_t offset = 0);
   void set_output_array(array& a, int idx, int64_t offset = 0);
   void register_output_array(const array& a);
+  void retain_array(const array& a);
+  // Mark the array as used by another stream.
+  void share_array(const array& a);
+  allocator::Data malloc(size_t size);
 
   void add_temporary(array arr);
   void add_temporaries(std::vector<array> arrays);
@@ -100,12 +106,11 @@ class MLX_API CommandEncoder {
   void signal_event(Event event, uint64_t value);
   bool needs_commit() const;
   void commit(std::function<void()> completion = nullptr);
+  // Commit at the end of an eval.
+  void finalize();
   void synchronize();
 #ifndef NDEBUG
-  void verify_graph(
-      const char* primitive_name,
-      const std::vector<array>& inputs,
-      const std::vector<array>& outputs);
+  void verify_graph(const char* primitive_name);
 #endif
 
   MTL::CommandBuffer* get_command_buffer() const {
@@ -123,6 +128,15 @@ class MLX_API CommandEncoder {
   NS::SharedPtr<MTL::CommandBuffer> buffer_;
   int buffer_ops_{0};
   size_t buffer_sizes_{0};
+  struct Allocation;
+  struct BufferPool;
+  struct BufferLease;
+  const std::shared_ptr<BufferPool>& get_buffer_pool();
+  std::shared_ptr<BufferPool> buffer_pool_;
+  // Unique for each stream and eval.
+  uint64_t eval_id_;
+  std::unordered_map<const void*, std::shared_ptr<Allocation>> allocations_;
+  std::vector<std::shared_ptr<array::Data>> retained_data_;
 
   // The residency set and how many of its sets this queue has attached.
   ResidencySets& residency_sets_;
@@ -142,20 +156,23 @@ class MLX_API CommandEncoder {
   NS::SharedPtr<MTL::Fence> fence_;
   bool needs_barrier_{false};
   bool concurrent_{false};
-  std::vector<array> temporaries_;
   SmallUnorderedSet<MTL::Resource*> prev_inputs_;
   SmallUnorderedSet<MTL::Resource*> prev_outputs_;
   SmallUnorderedSet<MTL::Resource*> next_inputs_;
   SmallUnorderedSet<MTL::Resource*> next_outputs_;
-  SmallUnorderedSet<MTL::Resource*> concurrent_outputs_;
+  std::unordered_map<MTL::Resource*, std::weak_ptr<array::Data>>
+      concurrent_outputs_;
   SmallUnorderedSet<const void*> all_inputs_;
   SmallUnorderedSet<const void*> all_outputs_;
 #ifndef NDEBUG
   std::vector<void*> registered_data_ptrs_;
 #endif
 
-  // A map of prior command encoder outputs to their corresponding fence.
-  std::unordered_map<const void*, NS::SharedPtr<MTL::Fence>> prev_ce_outputs_;
+  struct BufferAccess {
+    NS::SharedPtr<MTL::Fence> writer;
+    std::vector<NS::SharedPtr<MTL::Fence>> readers;
+  };
+  std::unordered_map<const void*, BufferAccess> prev_ce_accesses_;
   std::mutex outputs_mtx_;
 };
 

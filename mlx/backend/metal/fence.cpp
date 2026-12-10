@@ -89,6 +89,16 @@ uint32_t Fence::update(Stream stream, const array& x, bool cross_device) {
   auto& f = *static_cast<FenceImpl*>(fence_.get());
   f.count++;
 
+  if (stream.device == Device::gpu) {
+    auto& encoder = metal::get_command_encoder(stream);
+    encoder.share_array(x);
+    // Another stream can use this array before the command buffer completes.
+    encoder.get_command_buffer()->addCompletedHandler(
+        [data = x.data_shared_ptr()](MTL::CommandBuffer*) mutable {
+          data.reset();
+        });
+  }
+
   if (!f.use_fast) {
     f.event->set_value(f.count);
     f.event->signal(stream);

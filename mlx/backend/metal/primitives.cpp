@@ -28,7 +28,7 @@ void arange_set_scalars(T start, T next, metal::CommandEncoder& enc) {
 
 void Arange::eval_gpu(const std::vector<array>& inputs, array& out) {
   assert(inputs.size() == 0);
-  out.set_data(allocator::malloc(out.nbytes()));
+  out.set_data(metal::get_command_encoder(stream()).malloc(out.nbytes()));
   if (out.size() == 0) {
     return;
   }
@@ -62,7 +62,7 @@ void Arange::eval_gpu(const std::vector<array>& inputs, array& out) {
 void ArgReduce::eval_gpu(const std::vector<array>& inputs, array& out) {
   assert(inputs.size() == 1);
   auto& in = inputs[0];
-  out.set_data(allocator::malloc(out.nbytes()));
+  out.set_data(metal::get_command_encoder(stream()).malloc(out.nbytes()));
   if (out.size() == 0) {
     return;
   }
@@ -140,7 +140,7 @@ void RandomBits::eval_gpu(const std::vector<array>& inputs, array& out) {
   // keys has shape (N1, ..., NK, 2)
   // out has shape (N1, ..., NK, M1, M2, ...)
   auto& keys = inputs[0];
-  out.set_data(allocator::malloc(out.nbytes()));
+  out.set_data(metal::get_command_encoder(stream()).malloc(out.nbytes()));
   if (out.size() == 0) {
     return;
   }

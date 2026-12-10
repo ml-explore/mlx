@@ -32,7 +32,7 @@ void Softmax::eval_gpu(const std::vector<array>& inputs, array& out) {
         out.copy_shared_buffer(x);
       } else {
         out.set_data(
-            allocator::malloc(x.data_size() * x.itemsize()),
+            metal::get_command_encoder(s).malloc(x.data_size() * x.itemsize()),
             x.data_size(),
             x.strides(),
             x.flags());

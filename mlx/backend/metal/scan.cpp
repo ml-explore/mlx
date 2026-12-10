@@ -128,7 +128,8 @@ void Scan::eval_gpu(const std::vector<array>& inputs, array& out) {
       out.copy_shared_buffer(in);
     } else {
       out.set_data(
-          allocator::malloc(in.data_size() * out.itemsize()),
+          metal::get_command_encoder(stream()).malloc(
+              in.data_size() * out.itemsize()),
           in.data_size(),
           in.strides(),
           in.flags());

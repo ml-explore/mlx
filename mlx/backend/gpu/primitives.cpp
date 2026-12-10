@@ -284,9 +284,7 @@ void View::eval_gpu(const std::vector<array>& inputs, array& out) {
     }
     out.copy_shared_buffer(in, strides, flags, data_size);
   } else {
-    auto tmp = array(in.shape(), in.dtype(), nullptr, {});
-    tmp.set_data(allocator::malloc(tmp.nbytes()));
-    copy_gpu_inplace(in, tmp, CopyType::General, stream());
+    auto tmp = contiguous_copy_gpu(in, stream());
 
     auto flags = out.flags();
     flags.contiguous = true;

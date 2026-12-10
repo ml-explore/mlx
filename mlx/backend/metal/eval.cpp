@@ -44,44 +44,37 @@ void eval(array& arr) {
     debug_set_primitive_buffer_label(command_buffer, arr.primitive());
     arr.primitive().eval_gpu(arr.inputs(), outputs);
   }
-
-  // Use a std::vector backed unordered_set, which is effient to insert/erase,
-  // and cheap to move.
-  SmallUnorderedSet<std::shared_ptr<array::Data>, 0> buffers;
-
-  for (auto& in : arr.inputs()) {
-    buffers.insert(in.data_shared_ptr());
+  // Skip a donated input, so the output can be donated again.
+  for (const auto& in : arr.inputs()) {
+    if (in.data_shared_ptr() != arr.data_shared_ptr()) {
+      encoder.retain_array(in);
+    }
   }
-  for (auto& s : arr.siblings()) {
-    buffers.insert(s.data_shared_ptr());
-  }
-  // Remove the output if it was donated to by an input
-  if (auto it = buffers.find(arr.data_shared_ptr()); it != buffers.end()) {
-    buffers.erase(it);
+  for (const auto& s : arr.siblings()) {
+    encoder.retain_array(s);
   }
 
 #ifndef NDEBUG
-  encoder.verify_graph(arr.primitive().name(), arr.inputs(), outputs);
+  encoder.verify_graph(arr.primitive().name());
 #endif
 
   if (encoder.needs_commit()) {
     encoder.end_encoding();
     scheduler::notify_new_task(s);
-    encoder.commit([s, buffers = std::move(buffers)]() {
-      scheduler::notify_task_completion(s);
-    });
-  } else {
-    command_buffer->addCompletedHandler(
-        [buffers = std::move(buffers)](MTL::CommandBuffer* cbuf) {});
+    encoder.commit([s]() { scheduler::notify_task_completion(s); });
   }
+}
+
+void commit(Stream s) {
+  auto pool = metal::new_scoped_memory_pool();
+  auto& encoder = metal::get_command_encoder(s);
+  encoder.end_encoding();
+  encoder.commit();
 }
 
 void finalize(Stream s) {
   auto pool = metal::new_scoped_memory_pool();
-  auto& encoder = metal::get_command_encoder(s);
-  auto* cb = encoder.get_command_buffer();
-  encoder.end_encoding();
-  encoder.commit();
+  metal::get_command_encoder(s).finalize();
 }
 
 void synchronize(Stream s) {

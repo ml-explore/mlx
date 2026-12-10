@@ -14,6 +14,8 @@ void init();
 void new_stream(Stream s);
 void new_thread_unsafe_stream(Stream s);
 void eval(array& arr);
+void commit(Stream s);
+// Commit at the end of an eval.
 void finalize(Stream s);
 void synchronize(Stream s);
 void clear_streams();

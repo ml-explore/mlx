@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <mach/vm_page_size.h>
 #include <atomic>
 #include <map>
 #include <mutex>
@@ -14,6 +15,12 @@
 namespace mlx::core::metal {
 
 using allocator::Buffer;
+
+inline size_t align_buffer_size(size_t size) {
+  const size_t page_size = vm_page_size;
+  return size > page_size ? page_size * ((size + page_size - 1) / page_size)
+                          : size;
+}
 
 class MetalAllocator : public allocator::Allocator {
   /** Allocator for Metal GPUs. */

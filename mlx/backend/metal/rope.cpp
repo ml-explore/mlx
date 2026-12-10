@@ -61,14 +61,14 @@ void RoPE::eval_gpu(
       donated = true;
       out.copy_shared_buffer(in);
     } else {
-      out.set_data(allocator::malloc(out.nbytes()));
+      out.set_data(metal::get_command_encoder(stream()).malloc(out.nbytes()));
     }
     strides[0] = mat_size;
     strides[1] = in.strides()[ndim - 2];
     strides[2] = in.strides()[ndim - 1];
   } else if (dispatch_ndim == 3) {
     // Handle non-contiguous 3D inputs
-    out.set_data(allocator::malloc(out.nbytes()));
+    out.set_data(metal::get_command_encoder(stream()).malloc(out.nbytes()));
     strides[0] = in.strides()[ndim - 3];
     strides[1] = in.strides()[ndim - 2];
     strides[2] = in.strides()[ndim - 1];
@@ -79,7 +79,7 @@ void RoPE::eval_gpu(
       // sequence and head dimensions are transposed
       in.strides()[1] == D && in.strides()[2] == N * D) {
     head_seq_transpose = true;
-    out.set_data(allocator::malloc(out.nbytes()));
+    out.set_data(metal::get_command_encoder(stream()).malloc(out.nbytes()));
     strides[0] = in.strides()[1];
     strides[1] = in.strides()[2];
     strides[2] = in.strides()[3];
