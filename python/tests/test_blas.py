@@ -1613,6 +1613,53 @@ class TestBlas(mlx_tests.MLXTestCase):
                     c2 = gather_mm_test(a, b, rhs)
                     self.assertTrue(mx.allclose(c1, c2, rtol=tol, atol=tol))
 
+    def test_gather_mm_sorted_tf32(self):
+        # conftest.py turns TF32 off, so this is the only test of the TF32
+        # grouped GEMM that sorted M == 1 gather_mm and segmented_mm use on
+        # CUDA. TF32 keeps 10 mantissa bits: each input is off by at most
+        # 2^-10 relative, so each product by 2^-9, and the output by
+        # 2^-9 * sum(|a| * |b|), plus the float32 accumulation error.
+        def tf32_bound(a_abs, b_abs, K):
+            return (2**-9 + K * 2**-24) * (a_abs @ b_abs)
+
+        def check(out, ref, bound):
+            self.assertEqual(out.shape, ref.shape)
+            self.assertTrue(mx.all(mx.abs(out - ref) <= bound).item())
+
+        E, R = 8, 100
+        for K, N, b_transposed in product((100, 1000), (64, 100), (False, True)):
+            with self.subTest(K=K, N=N, b_transposed=b_transposed):
+                a = mx.random.normal((R, 1, K))
+                b = mx.random.normal((E, N, K) if b_transposed else (E, K, N))
+                if b_transposed:
+                    b = b.swapaxes(-1, -2)
+                # Expert 0 gets no rows.
+                rhs = mx.sort(mx.random.randint(1, E, shape=(R,)))
+                with mx.config.scoped_update(MLX_ENABLE_TF32=1):
+                    out = mx.gather_mm(a, b, rhs_indices=rhs, sorted_indices=True)
+                    mx.eval(out)
+                with mx.stream(mx.cpu):
+                    ref = a @ b[rhs]
+                    bound = tf32_bound(mx.abs(a), mx.abs(b[rhs]), K)
+                check(out, ref, bound)
+
+        M, N, K = 64, 100, 1000
+        a = mx.random.normal((M, K))
+        b = mx.random.normal((K, N))
+        segments = mx.array([[0, 300], [300, 300], [300, K]], dtype=mx.uint32)
+        with mx.config.scoped_update(MLX_ENABLE_TF32=1):
+            out = mx.segmented_mm(a, b, segments)
+            mx.eval(out)
+        with mx.stream(mx.cpu):
+            ref = mx.stack([a[:, s:e] @ b[s:e] for s, e in segments.tolist()])
+            bound = mx.stack(
+                [
+                    tf32_bound(mx.abs(a[:, s:e]), mx.abs(b[s:e]), K)
+                    for s, e in segments.tolist()
+                ]
+            )
+        check(out, ref, bound)
+
     def test_gather_mm_sorted_vjp(self):
         def gather_mm_ref(a, b, rhs):
             b = b[rhs]
