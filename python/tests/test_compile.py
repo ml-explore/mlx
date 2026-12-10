@@ -98,6 +98,13 @@ class TestCompile(mlx_tests.MLXTestCase):
 
             self.assertTrue(mx.array_equal(mx.compile(fun)(x), fun(x)))
 
+    def test_compile_constants_do_not_collide(self):
+        x = mx.array([1.0, 2.0, 3.0])
+        f1 = mx.compile(lambda x: x * 1.0 + 23.0)
+        f2 = mx.compile(lambda x: x * 12.0 + 3.0)
+        self.assertTrue(mx.array_equal(f1(x), mx.array([24.0, 25.0, 26.0])))
+        self.assertTrue(mx.array_equal(f2(x), mx.array([15.0, 27.0, 39.0])))
+
     def test_compile_tuple_output_in_thread(self):
         @mx.compile
         def fun(x):
