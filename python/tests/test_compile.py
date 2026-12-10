@@ -933,6 +933,39 @@ class TestCompile(mlx_tests.MLXTestCase):
         self.assertEqual(value.item(), 3.0)
         self.assertEqual(grad.item(), 1.0)
 
+    def test_compile_container_sizes_in_cache_key(self):
+        def fun(a, *rest):
+            if len(rest) == 1:
+                return a[0] * 10 + rest[0]
+            return a[0] * 10 + rest[0] * 100 + rest[1]
+
+        x, y, z = mx.array([1.0]), mx.array([2.0]), mx.array([3.0])
+        cfun = mx.compile(fun)
+        for _ in range(2):
+            self.assertEqual(cfun([x], y, z).item(), fun([x], y, z).item())
+        self.assertEqual(cfun([x, y], z).item(), fun([x, y], z).item())
+
+        def fun(*args):
+            if len(args) == 1:
+                return args[0]["a"] + args[0]["b"]
+            return args[0]["a"] * 10 + args[2]
+
+        cfun = mx.compile(fun)
+        for _ in range(2):
+            self.assertEqual(
+                cfun({"a": x}, "b", y).item(), fun({"a": x}, "b", y).item()
+            )
+        self.assertEqual(cfun({"a": x, "b": y}).item(), fun({"a": x, "b": y}).item())
+
+    def test_compile_tuple_list_in_cache_key(self):
+        x = mx.array([1.0])
+        cfun = mx.compile(lambda t: type(t)(e * 2 for e in t))
+        for _ in range(2):
+            self.assertIsInstance(cfun([x]), list)
+        out = cfun((x,))
+        self.assertIsInstance(out, tuple)
+        self.assertEqual(out[0].item(), 2.0)
+
     def test_compile_with_constant(self):
         # Test float
         @partial(mx.compile)
