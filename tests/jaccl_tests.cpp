@@ -951,6 +951,12 @@ TEST_CASE("test jaccl mesh teardown order, failed reg_mr, and config default") {
       CHECK_THROWS_AS(
           buf.register_to_protection_domain(c.protection_domain),
           std::runtime_error);
+      buf.register_to_protection_domain(c.protection_domain);
+      CHECK_EQ(fabric.active_mrs.load(), 1);
+      CHECK_THROWS_AS(
+          buf.register_to_protection_domain(c.protection_domain),
+          std::runtime_error);
+      CHECK_EQ(fabric.active_mrs.load(), 1);
     }
     CHECK_EQ(fabric.dereg_null_mr.load(), 0);
     CHECK_EQ(fabric.active_mrs.load(), 0);

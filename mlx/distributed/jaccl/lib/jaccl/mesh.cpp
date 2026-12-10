@@ -53,9 +53,6 @@ MeshGroup::~MeshGroup() {
       conn.destroy_queues();
     }
   }
-  meshes_.clear();
-  scatter_buffers_.clear();
-  buffers_.clear();
 }
 
 void MeshGroup::initialize() {

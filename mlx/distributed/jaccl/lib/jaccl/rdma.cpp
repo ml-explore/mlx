@@ -93,21 +93,26 @@ SharedBuffer::~SharedBuffer() {
 }
 
 void SharedBuffer::register_to_protection_domain(ibv_pd* protection_domain) {
-  auto [it, inserted] = memory_regions_.insert({protection_domain, nullptr});
-  if (!inserted) {
+  if (memory_regions_.find(protection_domain) != memory_regions_.end()) {
     throw std::runtime_error(
         "[jaccl] Buffer can be registered once per protection domain");
   }
 
-  it->second = ibv().reg_mr(
+  ibv_mr* mr = ibv().reg_mr(
       protection_domain,
       data_,
       num_bytes_,
       IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ |
           IBV_ACCESS_REMOTE_WRITE);
-  if (!it->second) {
-    memory_regions_.erase(it);
+  if (!mr) {
     throw std::runtime_error("[jaccl] Register memory region failed");
+  }
+
+  try {
+    memory_regions_.emplace(protection_domain, mr);
+  } catch (...) {
+    ibv().dereg_mr(mr);
+    throw;
   }
 }
 
