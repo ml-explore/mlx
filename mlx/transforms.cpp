@@ -374,15 +374,25 @@ array eval_impl(std::vector<array> outputs, bool async) {
         arr.detach();
       }
     }
+
+    // Signal the event in its stream
+    for (auto& s : open_streams) {
+      if (auto e = events.find(s.index); e != events.end()) {
+        e->second.signal(s);
+      }
+      if (s.device == Device::gpu) {
+        gpu::finalize(s);
+      }
+    }
   } catch (...) {
     // A primitive threw from inside its eval (e.g. argument validation in
-    // eval_gpu, or a JIT compile failure). Arrays evaluated earlier in this
-    // tape are already marked evaluated, but their kernels sit in pending
-    // command buffers that only the epilogue below would commit, and events
-    // attached during this eval would never be signaled. Left that way, a
-    // later read of an affected array returns an unwritten buffer or blocks
-    // forever. Signal the events and flush the touched streams, then let the
-    // exception propagate.
+    // eval_gpu, or a JIT compile failure), or signaling or finalizing a stream
+    // failed. Arrays evaluated earlier in this tape are already marked
+    // evaluated, but their kernels sit in pending command buffers that only
+    // the finalize step would commit, and events attached during this eval
+    // would never be signaled. Left that way, a later read of an affected
+    // array returns an unwritten buffer or blocks forever. Signal the events
+    // and flush the touched streams, then let the exception propagate.
     for (auto& [idx, e] : events) {
       try {
         auto es = e.stream();
@@ -408,16 +418,6 @@ array eval_impl(std::vector<array> outputs, bool async) {
       }
     }
     throw;
-  }
-
-  // Signal the event in its stream
-  for (auto& s : open_streams) {
-    if (auto e = events.find(s.index); e != events.end()) {
-      e->second.signal(s);
-    }
-    if (s.device == Device::gpu) {
-      gpu::finalize(s);
-    }
   }
 
   return synchronizer;

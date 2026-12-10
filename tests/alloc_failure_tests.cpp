@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdlib>
 #include <new>
 #include <span>
@@ -285,9 +286,9 @@ TEST_CASE("destroying an encoder runs its work without a next buffer") {
   std::thread([&] {
     auto s = new_stream(Device::gpu);
     auto x = exp(ones({16}, s), s);
-    // Fail the commit in async_eval, then the one in the destructor.
+    // Fail the commits in async_eval, in its cleanup, then in the destructor.
     next_buffer_failure = Failure::returns_nil;
-    next_buffer_failure_repeats = 1;
+    next_buffer_failure_repeats = 3;
     try {
       async_eval(x);
     } catch (const std::runtime_error&) {
@@ -325,4 +326,88 @@ TEST_CASE("freeing a buffer when the cache cannot grow does not terminate") {
     }
   }
   CHECK_EQ(sum(x).item<float>(), 1023.0f * 1024 / 2);
+}
+
+namespace {
+
+bool available_within(const array& a, std::chrono::milliseconds timeout) {
+  auto deadline = std::chrono::steady_clock::now() + timeout;
+  while (!a.is_available()) {
+    if (std::chrono::steady_clock::now() > deadline) {
+      return false;
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  }
+  return true;
+}
+
+} // namespace
+
+TEST_CASE("an allocation failure at the end of async_eval signals its event") {
+  using namespace std::chrono_literals;
+  auto w = ones({64, 64});
+  for (long n = 1;; ++n) {
+    CAPTURE(n);
+    auto cache = zeros({1, 4, 16, 64});
+    eval(cache, w);
+    auto out = decode_step(cache, w, 1);
+
+    fired = false;
+    bool threw = false;
+    countdown = n;
+    try {
+      async_eval({out, cache});
+    } catch (const std::bad_alloc&) {
+      threw = true;
+    }
+    countdown = 0;
+    CHECK_EQ(threw, fired);
+    // An evaluated array whose event is never signaled blocks eval forever.
+    for (const auto* a : {&out, &cache}) {
+      if (a->status() == array::Status::evaluated) {
+        REQUIRE(available_within(*a, 10s));
+      }
+    }
+    eval(out);
+    CHECK_EQ(sum(out).item<float>(), 4 * 64 * 64);
+    if (!fired) {
+      break;
+    }
+  }
+}
+
+TEST_CASE(
+    "an allocation failure in async_eval signals the events of all streams") {
+  using namespace std::chrono_literals;
+  auto s1 = new_stream(Device::gpu);
+  auto s2 = new_stream(Device::gpu);
+  auto w = ones({64, 64});
+  eval(w);
+  for (long n = 1;; ++n) {
+    CAPTURE(n);
+    auto a = matmul(w, w, s1);
+    auto b = matmul(w, w, s2);
+
+    fired = false;
+    bool threw = false;
+    countdown = n;
+    try {
+      async_eval({a, b});
+    } catch (const std::bad_alloc&) {
+      threw = true;
+    }
+    countdown = 0;
+    CHECK_EQ(threw, fired);
+    for (const auto* x : {&a, &b}) {
+      if (x->status() == array::Status::evaluated) {
+        REQUIRE(available_within(*x, 10s));
+      }
+    }
+    eval(a, b);
+    CHECK_EQ(sum(a).item<float>(), 64 * 64 * 64);
+    CHECK_EQ(sum(b).item<float>(), 64 * 64 * 64);
+    if (!fired) {
+      break;
+    }
+  }
 }
