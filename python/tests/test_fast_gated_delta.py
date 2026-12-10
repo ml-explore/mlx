@@ -215,6 +215,7 @@ class TestGatedDelta(mlx_tests.MLXTestCase):
                 self.assertEqualArray(out_ref, out, atol=1e-4, rtol=1e-4)
                 self.assertEqualArray(hf_ref, hf, atol=1e-4, rtol=1e-4)
 
+    @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
     def test_gated_delta_masked(self):
         if mx.default_device() != mx.gpu:
             self.skipTest("requires GPU")
