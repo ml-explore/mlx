@@ -2330,6 +2330,37 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
             )
             self.assertTrue(mx.allclose(out_bool, expected))
 
+    def test_sdpa_fallback_masked_rows(self):
+        # D=4 exercises the unfused fallback on both CPU and GPU.
+        ninf, sdpa = float("-inf"), mx.fast.scaled_dot_product_attention
+        qv = [[[[1.0, -0.5, 0.25, 0.75], [-0.25, 0.5, 1.0, -0.5]]]]
+        kv = [[[[1.0, 0.0, -1.0, 0.5], [-0.5, 1.0, 0.5, -1.0], [2.0] * 4, [-2.0] * 4]]]
+        vv = [[[[1.0] * 4, [2.0] * 4, [100.0] * 4, [200.0] * 4]]]
+        bm_vals = [[[[True, True, False, False], [False] * 4]]]
+        dev, f32_tol = mx.default_device(), 1e-3 if mx.cuda.is_available() else 1e-5
+        cases = [(mx.float32, dev, f32_tol), (mx.float16, dev, 2e-3)]
+        cases += [(mx.bfloat16, dev, 2e-2), (mx.float64, mx.cpu, 1e-6)]
+        for dt, stream, tol in cases:
+            with mx.stream(stream):
+                q, k, v = mx.array(qv, dt), mx.array(kv, dt), mx.array(vv, dt)
+                ref0 = sdpa(q[..., :1, :], k[..., :2, :], v[..., :2, :], scale=0.5)
+                add_m = mx.array([[[[0.0, 0.0, ninf, ninf], [ninf] * 4]]], dt)
+                for mask in (add_m, mx.array(bm_vals)):
+                    out = sdpa(q, k, v, scale=0.5, mask=mask)
+                    self.assertTrue(mx.allclose(out[..., :1, :], ref0, tol, tol))
+                    self.assertTrue(mx.all(out[..., 1, :] == 0))
+        q, k, v, bool_m = mx.array(qv), mx.array(kv), mx.array(vv), mx.array(bm_vals)
+        # Partially masked additive row (all-inf additive backward NaN is pre-existing).
+        part_m = mx.array([[[[0.0, 0.0, ninf, ninf], [0.0, ninf, ninf, ninf]]]])
+        for mask in (bool_m, part_m):
+            grads = mx.grad(
+                lambda q, k, v: sdpa(q, k, v, scale=0.5, mask=mask).sum(), (0, 1, 2)
+            )(q, k, v)
+            self.assertTrue(all(mx.all(mx.isfinite(g)).item() for g in grads))
+            if mask is bool_m:
+                self.assertTrue(mx.all(grads[0][..., 0, :] != 0))
+                self.assertTrue(mx.all(grads[0][..., 1, :] == 0))
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()
