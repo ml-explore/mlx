@@ -340,6 +340,11 @@ array eval_impl(std::vector<array> outputs, bool async) {
       } else {
         cpu::eval(arr);
       }
+      // The kernel is queued, so a later failure must not run it again.
+      arr.set_status(array::Status::evaluated);
+      for (auto& sib : arr.siblings()) {
+        sib.set_status(array::Status::evaluated);
+      }
 
 #ifndef NDEBUG
       // The synchronizer has no output data.
@@ -362,12 +367,10 @@ array eval_impl(std::vector<array> outputs, bool async) {
             }
           };
 
-      arr.set_status(array::Status::evaluated);
       // TODO Maybe always want the fence coherent kernel in the same cbuf
       // as the other kernels?
       maybe_update_fence(arr);
       for (auto& sib : arr.siblings()) {
-        sib.set_status(array::Status::evaluated);
         maybe_update_fence(sib);
       }
       if (!arr.is_tracer()) {

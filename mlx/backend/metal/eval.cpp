@@ -44,6 +44,11 @@ void eval(array& arr) {
     debug_set_primitive_buffer_label(command_buffer, arr.primitive());
     arr.primitive().eval_gpu(arr.inputs(), outputs);
   }
+  // The kernel is queued, so a later failure must not run it again.
+  arr.set_status(array::Status::evaluated);
+  for (auto& sib : arr.siblings()) {
+    sib.set_status(array::Status::evaluated);
+  }
 
   // Use a std::vector backed unordered_set, which is effient to insert/erase,
   // and cheap to move.
@@ -66,10 +71,8 @@ void eval(array& arr) {
 
   if (encoder.needs_commit()) {
     encoder.end_encoding();
-    scheduler::notify_new_task(s);
-    encoder.commit([s, buffers = std::move(buffers)]() {
-      scheduler::notify_task_completion(s);
-    });
+    auto task = std::make_shared<scheduler::ActiveTask>(s);
+    encoder.commit([task, buffers = std::move(buffers)]() { task->done(); });
   } else {
     command_buffer->addCompletedHandler(
         [buffers = std::move(buffers)](MTL::CommandBuffer* cbuf) {});
