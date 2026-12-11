@@ -140,6 +140,8 @@ void multi_block_sort(
   int size_sorted_axis = in.shape(axis);
   int stride_sorted_axis = in.strides()[axis];
 
+  auto& compute_encoder = metal::get_command_encoder(s);
+
   // Make temporary copies
   array dev_vals_0({n_rows, size_sorted_axis}, in.dtype(), nullptr, {});
   array dev_vals_1({n_rows, size_sorted_axis}, in.dtype(), nullptr, {});
@@ -150,17 +152,14 @@ void multi_block_sort(
   array block_partitions({n_rows, n_blocks + 1}, uint32, nullptr, {});
 
   // Do allocations
-  dev_vals_0.set_data(allocator::malloc(dev_vals_0.nbytes()));
-  dev_vals_1.set_data(allocator::malloc(dev_vals_1.nbytes()));
-  dev_idxs_0.set_data(allocator::malloc(dev_idxs_0.nbytes()));
-  dev_idxs_1.set_data(allocator::malloc(dev_idxs_1.nbytes()));
-  block_partitions.set_data(allocator::malloc(block_partitions.nbytes()));
+  dev_vals_0.set_data(compute_encoder.malloc(dev_vals_0.nbytes()));
+  dev_vals_1.set_data(compute_encoder.malloc(dev_vals_1.nbytes()));
+  dev_idxs_0.set_data(compute_encoder.malloc(dev_idxs_0.nbytes()));
+  dev_idxs_1.set_data(compute_encoder.malloc(dev_idxs_1.nbytes()));
+  block_partitions.set_data(compute_encoder.malloc(block_partitions.nbytes()));
 
   std::vector<array> copies = {
       dev_vals_0, dev_vals_1, dev_idxs_0, dev_idxs_1, block_partitions};
-
-  // Prepare command encoder
-  auto& compute_encoder = metal::get_command_encoder(s);
 
   // Do blockwise sort
   {
@@ -334,7 +333,7 @@ void gpu_merge_sort(
   int n_blocks = (size_sorted_axis + n_per_block - 1) / n_per_block;
 
   if (n_blocks == 1 || axis != in.ndim() - 1) {
-    out.set_data(allocator::malloc(out.nbytes()));
+    out.set_data(metal::get_command_encoder(s).malloc(out.nbytes()));
   }
 
   if (n_blocks > 1) {
@@ -393,14 +392,14 @@ void SearchSorted::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto& a = inputs[0];
   auto v = inputs[1];
 
-  out.set_data(allocator::malloc(out.nbytes()));
+  auto& s = stream();
+  auto& compute_encoder = metal::get_command_encoder(s);
+  out.set_data(compute_encoder.malloc(out.nbytes()));
   if (out.size() == 0) {
     return;
   }
 
-  auto& s = stream();
   auto& d = metal::device(s.device);
-  auto& compute_encoder = metal::get_command_encoder(s);
 
   if (a.size() == 0) {
     array zero = array(0, out.dtype());

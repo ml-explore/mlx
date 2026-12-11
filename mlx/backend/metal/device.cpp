@@ -443,6 +443,10 @@ void CommandEncoder::register_output_array(const array& a) {
   }
 }
 
+allocator::Data CommandEncoder::malloc(size_t size) {
+  return allocator::malloc(size);
+}
+
 void CommandEncoder::add_temporary(array arr) {
   temporaries_.push_back(std::move(arr));
 }
