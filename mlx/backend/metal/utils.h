@@ -16,10 +16,10 @@ MLX_API std::string type_to_name(const Dtype& t);
 MLX_API std::string type_to_name(const array& a);
 
 inline array
-scratch_alloc(const Shape& shape, Dtype dtype, metal::CommandEncoder& enc) {
+scratch_alloc(const Shape& shape, Dtype dtype, metal::CommandEncoder& encoder) {
   array a(shape, dtype, nullptr, {});
-  a.set_data(allocator::malloc(a.nbytes()));
-  enc.add_temporary(a);
+  a.set_data(encoder.malloc(a.nbytes()));
+  encoder.add_temporary(a);
   return a;
 }
 
