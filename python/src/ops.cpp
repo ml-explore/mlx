@@ -3295,11 +3295,9 @@ void init_ops(nb::module_& m) {
             long long ival = PyLong_AsLongLongAndOverflow(pv->ptr(), &overflow);
             if (overflow == 0 && !PyErr_Occurred()) {
               auto info = mx::iinfo(seq_dtype);
-              if (ival >= info.min &&
-                  (ival < 0 || static_cast<uint64_t>(ival) <= info.max)) {
-                return mx::array(static_cast<int64_t>(ival), seq_dtype);
-              }
-              return mx::array(static_cast<int64_t>(ival), mx::int64);
+              bool fits = ival >= info.min &&
+                  (ival < 0 || static_cast<uint64_t>(ival) <= info.max);
+              return to_array(values, fits ? seq_dtype : mx::int64);
             }
             PyErr_Clear();
             return mx::array(
