@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include "mlx/backend/metal/kernels/indexing/indexing.h"
+
 template <typename T, typename IdxT, typename LocT, bool SrcC, bool IdxC>
 [[kernel]] void gather_axis(
     const device T* src [[buffer(0)]],
@@ -27,10 +29,7 @@ template <typename T, typename IdxT, typename LocT, bool SrcC, bool IdxC>
     idx_loc += elem_to_loc<LocT>(elem_idx + index.x, shape, idx_strides, ndim);
   }
 
-  auto idx_val = indices[idx_loc];
-  if (is_signed_v<IdxT>) {
-    idx_val = (idx_val < 0) ? idx_val + axis_size : idx_val;
-  }
+  auto idx_val = offset_neg_idx(indices[idx_loc], axis_size);
 
   LocT src_idx = idx_val * static_cast<LocT>(src_ax_stride);
   if (SrcC) {
