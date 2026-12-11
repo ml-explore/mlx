@@ -60,7 +60,7 @@ class Config {
   int size_;
   std::string coordinator_;
   std::vector<std::vector<std::vector<std::string>>> devices_;
-  bool prefer_ring_;
+  bool prefer_ring_{false};
   AllGatherFn all_gather_fn_;
   std::function<AllGatherFn(int, int)> all_gather_factory_;
 };

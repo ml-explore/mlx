@@ -56,6 +56,10 @@ Device::Device(int device) : device_(device) {
       &managed_memory_, cudaDevAttrManagedMemory, device_));
   CHECK_CUDA_ERROR(cudaDeviceGetAttribute(
       &memory_pools_, cudaDevAttrMemoryPoolsSupported, device_));
+  CHECK_CUDA_ERROR(cudaDeviceGetAttribute(
+      &max_shared_memory_per_block_optin_,
+      cudaDevAttrMaxSharedMemoryPerBlockOptin,
+      device_));
 }
 
 Device::~Device() = default;

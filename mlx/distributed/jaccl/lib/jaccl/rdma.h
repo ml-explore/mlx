@@ -184,6 +184,7 @@ struct Connection {
   Connection& operator=(Connection&) = delete;
 
   ~Connection();
+  void destroy_queues();
   void allocate_protection_domain();
   void create_completion_queue(int num_entries);
   void create_queue_pair();

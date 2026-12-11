@@ -207,6 +207,10 @@ class MLX_API Device {
   bool memory_pools() const {
     return memory_pools_ == 1;
   }
+  // Largest dynamic shared memory a kernel can opt in to, in bytes.
+  int max_shared_memory_per_block_optin() const {
+    return max_shared_memory_per_block_optin_;
+  }
 
  private:
   int device_;
@@ -216,6 +220,7 @@ class MLX_API Device {
   int host_native_atomic_;
   int managed_memory_;
   int memory_pools_;
+  int max_shared_memory_per_block_optin_;
   std::string device_name_;
 };
 

@@ -86,9 +86,6 @@ bool GatedDeltaUpdate::use_fallback(
   if (s.device == Device::cpu) {
     return true;
   }
-  if (has_mask) {
-    return true;
-  }
   return !supported_gated_delta_shape(Hk, Dk, Hv, Dv);
 }
 
@@ -118,6 +115,10 @@ void GatedDeltaUpdate::eval_gpu(
   auto g = ensure_row_contiguous(inputs[3], d, s);
   auto beta = ensure_row_contiguous(inputs[4], d, s);
   auto h0 = ensure_row_contiguous(inputs[5], d, s);
+  bool has_mask = inputs.size() > 6;
+  std::optional<array> mask = has_mask
+      ? std::optional<array>(ensure_row_contiguous(inputs[6], d, s))
+      : std::nullopt;
 
   int B = q.shape(0);
   int T = q.shape(1);
@@ -127,9 +128,11 @@ void GatedDeltaUpdate::eval_gpu(
   int Dv = v.shape(3);
 
   bool vectorized_g = (g.ndim() == 4);
-  // Only the sequential kernel stores intermediate states.
+  // Only the sequential kernel supports masks and intermediate states.
   bool store_steps = state_step_ > 0;
-  int C = store_steps ? 1 : gated_delta_chunk_size(q.dtype(), vectorized_g, T);
+  int C = (store_steps || has_mask)
+      ? 1
+      : gated_delta_chunk_size(q.dtype(), vectorized_g, T);
   const int ckpt = gated_delta_ckpt(C);
 
   std::string suffix =
@@ -140,10 +143,6 @@ void GatedDeltaUpdate::eval_gpu(
   out.set_data(allocator::malloc(out.nbytes()));
   hf.set_data(allocator::malloc(hf.nbytes()));
 
-  array zero(0, out.dtype());
-  compute_encoder.add_temporary(zero);
-  fill_gpu(zero, out, s);
-
   // The forward is inference-only here: the vjp runs its own save pass. The
   // kernel declares buffers 9, 10 and 11 unconditionally, so bind a placeholder
   // and turn the stores off with the function constant.
@@ -152,6 +151,7 @@ void GatedDeltaUpdate::eval_gpu(
       {&save_state, MTL::DataType::DataTypeBool, 200},
       {&vectorized_g, MTL::DataType::DataTypeBool, 201},
       {&store_steps, MTL::DataType::DataTypeBool, 202},
+      {&has_mask, MTL::DataType::DataTypeBool, 203},
   };
 
   array dummy = scratch_alloc({1}, float32, s);
@@ -219,6 +219,9 @@ void GatedDeltaUpdate::eval_gpu(
       if (store_steps) {
         hash_name += "_steps";
       }
+      if (has_mask) {
+        hash_name += "_mask";
+      }
 
       auto delta_kernel =
           get_gated_delta_kernel(d, base_name, hash_name, func_consts);
@@ -240,6 +243,9 @@ void GatedDeltaUpdate::eval_gpu(
         size_t state_stride = size_t(B) * Hv * Dv * Dk;
         compute_encoder.set_bytes(state_step_, 10);
         compute_encoder.set_bytes(state_stride, 11);
+      }
+      if (has_mask) {
+        compute_encoder.set_input_array(*mask, 12);
       }
 
       auto grid = MTL::Size(32, Dv, B * Hv);
@@ -369,10 +375,12 @@ void GatedDeltaUpdateVJP::eval_gpu(
 
   bool save_state = true;
   bool store_steps = false;
+  bool has_mask = false;
   metal::MTLFCList save_consts = {
       {&save_state, MTL::DataType::DataTypeBool, 200},
       {&vectorized_g, MTL::DataType::DataTypeBool, 201},
       {&store_steps, MTL::DataType::DataTypeBool, 202},
+      {&has_mask, MTL::DataType::DataTypeBool, 203},
   };
   metal::MTLFCList vjp_consts = {
       {&vectorized_g, MTL::DataType::DataTypeBool, 201},
