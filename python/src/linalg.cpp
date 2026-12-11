@@ -171,6 +171,46 @@ void init_linalg(nb::module_& parent_module) {
           (array(3.74166, dtype=float32), array(11.225, dtype=float32))
       )pbdoc");
   m.def(
+      "vector_norm",
+      [](const mx::array& x,
+         const std::variant<std::monostate, int, std::vector<int>>& axis_,
+         const bool keepdims,
+         const double ord,
+         const mx::StreamOrDevice stream) {
+        std::optional<std::vector<int>> axis = std::nullopt;
+        if (auto pv = std::get_if<int>(&axis_); pv) {
+          axis = std::vector<int>{*pv};
+        } else if (auto pv = std::get_if<std::vector<int>>(&axis_); pv) {
+          axis = *pv;
+        }
+        return mx::linalg::vector_norm(x, ord, axis, keepdims, stream);
+      },
+      nb::arg(),
+      nb::kw_only(),
+      "axis"_a = nb::none(),
+      "keepdims"_a = false,
+      "ord"_a = 2,
+      "stream"_a = nb::none(),
+      nb::sig(
+          "def vector_norm(x: array, /, *, axis: None | int | Sequence[int] = None, keepdims: bool = False, ord: int | float = 2, stream: StreamOrDevice = None) -> array"),
+      R"pbdoc(
+        Computes the vector norm of an array.
+
+        Args:
+          x (array): Input array.
+          axis (int or Sequence[int], optional): Axis or axes along which to
+            compute vector norms. If ``None``, the vector norm is computed over
+            all array values. Default: ``None``.
+          keepdims (bool, optional): If ``True``, the normed axes are left in
+            the result as dimensions with size one. Default: ``False``.
+          ord (int or float, optional): Order of the norm. Default: ``2``.
+          stream (Stream, optional): Stream or device. Defaults to ``None``
+            in which case the default stream of the default device is used.
+
+        Returns:
+          array: The vector norm(s).
+      )pbdoc");
+  m.def(
       "qr",
       &mx::linalg::qr,
       "a"_a,

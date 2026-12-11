@@ -53,38 +53,99 @@ Dtype at_least_float(const Dtype& d) {
   return issubdtype(d, inexact) ? d : promote_types(d, float32);
 }
 
+Dtype real_dtype(const Dtype& d) {
+  return d == complex64 ? float32 : at_least_float(d);
+}
+
 inline array l2_norm(
     const array& a,
     const std::vector<int>& axis,
     bool keepdims,
     StreamOrDevice s) {
   if (issubdtype(a.dtype(), complexfloating)) {
-    return sqrt(sum(multiply(abs(a, s), abs(a, s), s), axis, keepdims, s), s);
+    auto abs_a = abs(a, s);
+    return sqrt(sum(multiply(abs_a, abs_a, s), axis, keepdims, s), s);
   } else {
-    return sqrt(sum(square(a, s), axis, keepdims, s), s);
+    auto a_float = astype(a, at_least_float(a.dtype()), s);
+    return sqrt(sum(square(a_float, s), axis, keepdims, s), s);
   }
 }
 
-inline array vector_norm(
+array vector_norm(
     const array& a,
-    const double ord,
-    const std::vector<int>& axis,
-    bool keepdims,
-    StreamOrDevice s) {
-  auto dtype = at_least_float(a.dtype());
-  if (ord == 0.0) {
-    return astype(sum(not_equal(a, array(0), s), axis, keepdims, s), dtype, s);
-  } else if (ord == 1.0) {
-    return astype(sum(abs(a, s), axis, keepdims, s), dtype, s);
-  } else if (ord == 2.0) {
-    return l2_norm(a, axis, keepdims, s);
-  } else if (ord == std::numeric_limits<double>::infinity()) {
-    return astype(max(abs(a, s), axis, keepdims, s), dtype, s);
-  } else if (ord == -std::numeric_limits<double>::infinity()) {
-    return astype(min(abs(a, s), axis, keepdims, s), dtype, s);
+    const double ord /* = 2.0 */,
+    const std::optional<std::vector<int>>& axis /* = std::nullopt */,
+    bool keepdims /* = false */,
+    StreamOrDevice s /* = {} */) {
+  std::vector<int> ax;
+  if (!axis.has_value()) {
+    ax.resize(a.ndim());
+    std::iota(ax.begin(), ax.end(), 0);
   } else {
+    ax = axis.value();
+    std::vector<bool> seen(a.ndim(), false);
+    for (auto& x : ax) {
+      x = normalize_axis_index(x, a.ndim(), "[linalg::vector_norm] ");
+      if (seen[x]) {
+        throw std::invalid_argument("[linalg::vector_norm] Duplicate axis.");
+      }
+      seen[x] = true;
+    }
+  }
+
+  auto dtype = real_dtype(a.dtype());
+
+  if (ax.empty()) {
+    if (ord == 0.0) {
+      return astype(not_equal(a, array(0, a.dtype()), s), dtype, s);
+    }
+    return astype(abs(a, s), dtype, s);
+  }
+
+  bool has_zero_dim = false;
+  for (int x : ax) {
+    if (a.shape(x) == 0) {
+      has_zero_dim = true;
+      break;
+    }
+  }
+  if (has_zero_dim) {
+    Shape out_shape;
+    std::vector<bool> is_reduced(a.ndim(), false);
+    for (int x : ax) {
+      is_reduced[x] = true;
+    }
+    for (int i = 0; i < a.ndim(); ++i) {
+      if (is_reduced[i]) {
+        if (keepdims) {
+          out_shape.push_back(1);
+        }
+      } else {
+        out_shape.push_back(a.shape(i));
+      }
+    }
+    if (ord >= 0.0) {
+      return zeros(out_shape, dtype, s);
+    } else {
+      return full(out_shape, std::numeric_limits<float>::infinity(), dtype, s);
+    }
+  }
+
+  if (ord == 0.0) {
+    return astype(
+        sum(not_equal(a, array(0, a.dtype()), s), ax, keepdims, s), dtype, s);
+  } else if (ord == 1.0) {
+    return astype(sum(abs(a, s), ax, keepdims, s), dtype, s);
+  } else if (ord == 2.0) {
+    return l2_norm(a, ax, keepdims, s);
+  } else if (ord == std::numeric_limits<double>::infinity()) {
+    return astype(max(abs(a, s), ax, keepdims, s), dtype, s);
+  } else if (ord == -std::numeric_limits<double>::infinity()) {
+    return astype(min(abs(a, s), ax, keepdims, s), dtype, s);
+  } else {
+    auto abs_a = astype(abs(a, s), dtype, s);
     return power(
-        sum(power(abs(a, s), array(ord, dtype), s), axis, keepdims, s),
+        sum(power(abs_a, array(ord, dtype), s), ax, keepdims, s),
         array(1.0 / ord, dtype),
         s);
   }
