@@ -364,6 +364,27 @@ class TestOptimizers(mlx_tests.MLXTestCase):
         optim_no_momentum = opt.Muon(learning_rate=1e-2, momentum=0.0)
         optim_no_momentum.apply_gradients(grads, params)
 
+        # >2D parameters should match applying Muon to their flattened (out, -1) 2D view
+        mx.random.seed(0)
+        for shape in [
+            (64, 3, 3, 3),  # 4D tall when flattened: (64, 27)
+            (16, 7, 7, 3),  # 4D wide when flattened: (16, 147)
+            (32, 5, 3),  # 3D (Conv1d): (32, 15)
+            (32, 2, 2, 2, 3),  # 5D (Conv3d): (32, 24)
+        ]:
+            w_nd = mx.random.normal(shape)
+            g_nd = mx.random.normal(shape)
+            flat_shape = (shape[0], -1)
+            w_2d = mx.reshape(w_nd, flat_shape)
+            g_2d = mx.reshape(g_nd, flat_shape)
+
+            opt_nd = opt.Muon(learning_rate=0.1, momentum=0.95, weight_decay=0.01)
+            opt_2d = opt.Muon(learning_rate=0.1, momentum=0.95, weight_decay=0.01)
+            for _ in range(2):
+                w_nd = opt_nd.apply_gradients({"w": g_nd}, {"w": w_nd})["w"]
+                w_2d = opt_2d.apply_gradients({"w": g_2d}, {"w": w_2d})["w"]
+            self.assertTrue(mx.allclose(w_nd, mx.reshape(w_2d, shape)))
+
     def test_weight_decay_keeps_inputs_unchanged(self):
         # Weight decay must not write into the gradients or the parameters
         # that the caller passed in.
