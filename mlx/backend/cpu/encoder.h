@@ -45,11 +45,13 @@ struct MLX_API CommandEncoder {
     num_ops_ = (num_ops_ + 1) % DISPATCHES_PER_TASK;
     auto task = std::bind(std::forward<F>(f), std::forward<Args>(args)...);
     if (num_ops_ == 0) {
-      scheduler::notify_new_task(stream_);
-      scheduler::enqueue(stream_, std::move(task));
-      // Notify completion separately as |task| may throw exception.
-      scheduler::enqueue(
-          stream_, [s = stream_] { scheduler::notify_task_completion(s); });
+      // One task, so a failed enqueue leaves nothing queued. The scheduler
+      // catches task errors, and active is done when the task is destroyed.
+      auto active = std::make_shared<scheduler::ActiveTask>(stream_);
+      scheduler::enqueue(stream_, [task = std::move(task), active]() mutable {
+        task();
+        active->done();
+      });
     } else {
       scheduler::enqueue(stream_, std::move(task));
     }

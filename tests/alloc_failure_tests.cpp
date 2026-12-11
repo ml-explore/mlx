@@ -7,7 +7,9 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <future>
 #include <new>
 #include <span>
 #include <thread>
@@ -437,5 +439,86 @@ TEST_CASE(
     if (!fired) {
       break;
     }
+  }
+}
+
+TEST_CASE("retrying a failed eval does not reuse a donated input") {
+  for (auto d : {Device::gpu, Device::cpu}) {
+    bool on_gpu = d == Device::gpu;
+    CAPTURE(on_gpu);
+    for (long n = 1;; ++n) {
+      CAPTURE(n);
+      // Unnamed inputs, so add can write its output into one of them.
+      auto a = add(ones({16}, d), ones({16}, d), d);
+
+      fired = false;
+      countdown = n;
+      try {
+        eval(a);
+      } catch (const std::bad_alloc&) {
+      }
+      countdown = 0;
+      eval(a);
+      CHECK_EQ(sum(a).item<float>(), 32.0f);
+      if (!fired) {
+        break;
+      }
+    }
+  }
+}
+
+namespace {
+
+void scan_eval_for_leaked_tasks(Device device) {
+  // A leaked task never completes, so eval would wait for capacity forever.
+  std::promise<void> finished;
+  auto watchdog = std::thread([done = finished.get_future()]() {
+    if (done.wait_for(std::chrono::seconds(120)) != std::future_status::ready) {
+      std::fprintf(stderr, "eval still waits for capacity after 120s\n");
+      std::_Exit(1);
+    }
+  });
+
+  // Commit after every operation, so each one counts as an active task.
+  auto ops = config::scoped_update({{"MLX_MAX_OPS_PER_BUFFER", 1}});
+  StreamContext ctx(device);
+  auto x = ones({256});
+  eval(x);
+  for (int round = 0; round < 3; ++round) {
+    for (long n = 1;; ++n) {
+      auto y = x;
+      for (int i = 0; i < 10; ++i) {
+        y = exp(negative(add(y, x)));
+      }
+      fired = false;
+      countdown = n;
+      try {
+        eval(y);
+      } catch (const std::bad_alloc&) {
+      }
+      countdown = 0;
+      if (!fired) {
+        break;
+      }
+    }
+  }
+  auto y = x;
+  for (int i = 0; i < 64; ++i) {
+    y = negative(y);
+  }
+  eval(y);
+  finished.set_value();
+  watchdog.join();
+  CHECK_EQ(sum(y).item<float>(), 256.0f);
+}
+
+} // namespace
+
+TEST_CASE("an allocation failure in eval does not leak an active task") {
+  SUBCASE("gpu") {
+    scan_eval_for_leaked_tasks(Device::gpu);
+  }
+  SUBCASE("cpu") {
+    scan_eval_for_leaked_tasks(Device::cpu);
   }
 }
