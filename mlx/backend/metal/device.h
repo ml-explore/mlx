@@ -49,6 +49,7 @@ class MLX_API CommandEncoder {
   void set_input_array(const array& a, int idx, int64_t offset = 0);
   void set_output_array(array& a, int idx, int64_t offset = 0);
   void register_output_array(const array& a);
+  allocator::Data malloc(size_t size);
 
   void add_temporary(array arr);
   void add_temporaries(std::vector<array> arrays);

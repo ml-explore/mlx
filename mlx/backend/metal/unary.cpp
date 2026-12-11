@@ -100,7 +100,9 @@ void unary_op_gpu(
     array& out,
     const char* op,
     const Stream& s) {
-  set_unary_output_data(inputs[0], out);
+  set_unary_output_data(inputs[0], out, [&](size_t size) {
+    return metal::get_command_encoder(s).malloc(size);
+  });
   unary_op_gpu_inplace(inputs, out, op, s);
 }
 

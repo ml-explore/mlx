@@ -377,7 +377,7 @@ void all_reduce_dispatch(
 
     // Allocate an intermediate tensor to hold results if needed
     array intermediate({n_rows}, out_type, nullptr, {});
-    intermediate.set_data(allocator::malloc(intermediate.nbytes()));
+    intermediate.set_data(compute_encoder.malloc(intermediate.nbytes()));
     compute_encoder.add_temporary(intermediate);
 
     // 1st pass
@@ -671,7 +671,7 @@ void strided_reduce_longcolumn(
   intermediate_shape.insert(
       intermediate_shape.end(), out.shape().begin(), out.shape().end());
   array intermediate(std::move(intermediate_shape), out_type, nullptr, {});
-  intermediate.set_data(allocator::malloc(intermediate.nbytes()));
+  intermediate.set_data(compute_encoder.malloc(intermediate.nbytes()));
   compute_encoder.add_temporary(intermediate);
 
   // Prepare the arguments for the kernel
@@ -846,7 +846,7 @@ void strided_reduce_2pass(
   intermediate_shape.insert(
       intermediate_shape.end(), out.shape().begin(), out.shape().end());
   array intermediate(std::move(intermediate_shape), out_type, nullptr, {});
-  intermediate.set_data(allocator::malloc(intermediate.nbytes()));
+  intermediate.set_data(compute_encoder.malloc(intermediate.nbytes()));
   compute_encoder.add_temporary(intermediate);
 
   // Prepare the arguments for the kernel
@@ -996,7 +996,7 @@ void Reduce::eval_gpu(const std::vector<array>& inputs, array& out) {
   // Minimum of 4 bytes since we use size 4 structs for all reduce
   // and metal will complain o/w
   size_t min_bytes = std::max(out.nbytes(), 4ul);
-  out.set_data(allocator::malloc(min_bytes));
+  out.set_data(metal::get_command_encoder(stream()).malloc(min_bytes));
   std::string op_name;
   switch (reduce_type_) {
     case Reduce::And:
