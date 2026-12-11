@@ -675,6 +675,56 @@ TEST_CASE("test jaccl device-free mesh and unplug error handling") {
   }
 }
 
+TEST_CASE(
+    "test jaccl mesh all_gather with messages over 2 GiB" * doctest::skip()) {
+  constexpr size_t page = 4096;
+  constexpr size_t n_bytes = (size_t{1} << 31) + (size_t{1} << 20);
+  constexpr size_t n_pages = n_bytes / page;
+  auto pattern = [](int rank, size_t p) {
+    return static_cast<char>(((p + 1) * 0x9E3779B97F4A7C15ULL >> 56) + rank);
+  };
+
+  FakeRDMAFabric fabric;
+  auto [g0, g1] = make_groups(
+      fabric,
+      {
+          {{}, {"fake_rdma_0"}},
+          {{"fake_rdma_1"}, {}},
+      },
+      false);
+  REQUIRE(g0);
+  REQUIRE(g1);
+
+  auto make_input = [&](int rank) {
+    auto in = std::make_unique_for_overwrite<char[]>(n_bytes);
+    std::ranges::for_each(std::views::iota(size_t{0}, n_pages), [&](size_t p) {
+      std::fill_n(in.get() + p * page, page, pattern(rank, p));
+    });
+    return in;
+  };
+  auto in0 = make_input(0);
+  auto in1 = make_input(1);
+  auto out0 = std::make_unique_for_overwrite<char[]>(2 * n_bytes);
+  auto out1 = std::make_unique_for_overwrite<char[]>(2 * n_bytes);
+
+  std::thread t0([&] { g0->all_gather(in0.get(), out0.get(), n_bytes); });
+  std::thread t1([&] { g1->all_gather(in1.get(), out1.get(), n_bytes); });
+  t0.join();
+  t1.join();
+
+  for (auto* out : {out0.get(), out1.get()}) {
+    for (int src = 0; src < 2; src++) {
+      const char* slot = out + src * n_bytes;
+      CHECK(
+          std::ranges::all_of(
+              std::views::iota(size_t{0}, n_pages), [&](size_t p) {
+                return slot[p * page] == pattern(src, p) &&
+                    slot[p * page + page - 1] == pattern(src, p);
+              }));
+    }
+  }
+}
+
 TEST_CASE("test jaccl device-free silent kernel error and multi-wire ring") {
   FakeRDMAFabric fabric;
   auto [g0, g1] = make_groups(
