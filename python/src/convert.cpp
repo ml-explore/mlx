@@ -209,11 +209,6 @@ std::optional<mx::array> cpu_nd_array_to_mlx_no_copy(
   if (buf.ptr() == nullptr) {
     return std::nullopt;
   }
-  // Mark the buffer as caller-owned host memory. It is wrapped in an MTLBuffer
-  // for kernel access, but DLPack export must still report the CPU device.
-  buf = mx::allocator::Buffer(buf.ptr(), /*host_wrapped=*/true);
-
-  auto byte_offset = nd_array.byte_offset();
   mx::array out(shape, dst_dtype, nullptr, {});
   out.set_data(
       // The buffer wraps caller-owned memory, so release the wrapper rather
@@ -226,8 +221,7 @@ std::optional<mx::array> cpu_nd_array_to_mlx_no_copy(
           }),
       storage_size,
       std::move(strides),
-      flags,
-      byte_offset);
+      flags);
   out.set_status(mx::array::Status::available);
   return out;
 }
@@ -336,21 +330,26 @@ mx::array nd_array_to_mlx(
   }
 }
 
+std::tuple<int, int> dlpack_device(mx::array a) {
+  nb::gil_scoped_release nogil;
+  a.eval();
+  return {mx::metal::is_available() && !a.buffer().host_wrapped()
+              ? nb::device::metal::value
+              : nb::device::cpu::value,
+          0};
+}
+
 template <typename... NDParams>
 nb::ndarray<NDParams...> mlx_to_nd_array(
     const mx::array& a,
     std::optional<std::tuple<int, int>> dl_device) {
-  auto default_device = mx::metal::is_available()
-      ? std::tuple{nb::device::metal::value, 0}
-      : std::tuple{nb::device::cpu::value, 0};
-  auto [device_type, device_id] = dl_device.value_or(default_device);
-  if (a.buffer().host_wrapped()) {
-    // The array wraps caller-owned host memory, so it is a CPU buffer even
-    // though the Metal allocator wrapped it in an MTLBuffer.
-    device_type = nb::device::cpu::value;
-    device_id = 0;
+  auto native_device = dlpack_device(a);
+  auto [device_type, device_id] = dl_device.value_or(native_device);
+  if (device_id != 0 ||
+      (device_type == nb::device::metal::value && a.buffer().host_wrapped())) {
+    throw nb::buffer_error(
+        "Cannot export mlx array to requested DLPack device.");
   }
-
   if (device_type == nb::device::cuda::value ||
       device_type == nb::device::cuda_managed::value) {
     throw nb::buffer_error("CUDA DLPack export is not supported.");
@@ -364,26 +363,19 @@ nb::ndarray<NDParams...> mlx_to_nd_array(
     throw nb::buffer_error("Metal DLPack export is not available.");
   }
 
-  auto arr = a;
-  void* data = nullptr;
-  uint64_t byte_offset = 0;
-  {
-    nb::gil_scoped_release nogil;
-    arr.eval();
-  }
-  data = device_type == nb::device::cpu::value ? arr.buffer().raw_ptr()
-                                               : arr.buffer().ptr();
-  byte_offset = arr.offset();
+  auto data = device_type == nb::device::cpu::value ? a.buffer().raw_ptr()
+                                                   : a.buffer().ptr();
+  auto byte_offset = a.offset();
 
-  std::vector<size_t> shape(arr.shape().begin(), arr.shape().end());
-  auto owner = nb::cast(arr);
+  std::vector<size_t> shape(a.shape().begin(), a.shape().end());
+  auto owner = nb::cast(a);
   return nb::ndarray<NDParams...>(
       data,
-      arr.ndim(),
+      a.ndim(),
       shape.data(),
       /* owner= */ owner,
-      arr.strides().data(),
-      mlx_dtype_to_dl_dtype(arr.dtype()),
+      a.strides().data(),
+      mlx_dtype_to_dl_dtype(a.dtype()),
       device_type,
       device_id,
       '\0',
@@ -402,6 +394,9 @@ nb::ndarray<> mlx_to_dlpack(
     bool force_copy,
     std::optional<std::tuple<int, int>> dl_device) {
   if (force_copy) {
+    if (!dl_device) {
+      dl_device = dlpack_device(a);
+    }
     return mlx_to_nd_array<>(mx::astype(a, a.dtype(), true), dl_device);
   }
   return mlx_to_nd_array<>(a, dl_device);

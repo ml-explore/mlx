@@ -49,6 +49,7 @@ mx::array nd_array_to_mlx(
     std::optional<nb::dlpack::dtype> src_dlpack_dtype_override = std::nullopt,
     std::optional<bool> copy = std::nullopt);
 
+std::tuple<int, int> dlpack_device(mx::array a);
 nb::ndarray<nb::numpy> mlx_to_np_array(const mx::array& a);
 nb::ndarray<> mlx_to_dlpack(
     const mx::array& a,

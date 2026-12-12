@@ -100,8 +100,6 @@ array::array(
     }
     allocator::move_to_device_memory(this->buffer());
   } else {
-    // The buffer wraps caller-owned memory, so export it as a CPU buffer.
-    buffer = allocator::Buffer(buffer.ptr(), /*host_wrapped=*/true);
     auto wrapped_deleter = [deleter](allocator::Buffer buffer) {
       auto ptr = buffer.raw_ptr();
       allocator::release(buffer);

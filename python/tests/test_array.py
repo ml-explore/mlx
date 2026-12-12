@@ -1,5 +1,6 @@
 # Copyright © 2023-2024 Apple Inc.
 
+import mmap
 import operator
 import pickle
 import platform
@@ -31,6 +32,7 @@ try:
     )
     has_torch_mps = (
         is_torch_212
+        and mx.metal.is_available()
         and hasattr(torch.backends, "mps")
         and torch.backends.mps.is_available()
     )
@@ -2525,16 +2527,30 @@ class TestArray(mlx_tests.MLXTestCase):
         else:
             self.assertEqual(y.tolist(), [10.0, 11.0, 12.0])
 
-    def test_from_dlpack_cpu_reports_cpu_device(self):
-        # A CPU DLPack buffer is wrapped for kernel access but stays a CPU
-        # buffer for export. Reporting Metal here would hand consumers a
-        # Metal array that aliases caller-owned host memory.
-        x = np.arange(3, dtype=np.float32)
-        y = mx.from_dlpack(x)
-        self.assertEqual(y.__dlpack_device__(), (1, 0))
+    def test_lazy_dlpack_device(self):
+        x = mx.arange(8) + 1
+        device = (8 if mx.metal.is_available() else 1, 0)
+        self.assertEqual(x.__dlpack_device__(), device)
+        np.testing.assert_array_equal(np.asarray(mx.arange(4) + 2), [2, 3, 4, 5])
 
-        z = np.from_dlpack(y)
-        np.testing.assert_array_equal(z, x)
+    @unittest.skipUnless(mx.metal.is_available(), "Metal is required for adoption")
+    def test_from_dlpack_cpu_reports_cpu_device(self):
+        storage = mmap.mmap(-1, 3 * mmap.PAGESIZE)
+        x = np.frombuffer(storage, dtype=np.int32)
+        x[:] = np.arange(x.size)
+        y = mx.from_dlpack(x, copy=False)
+        self.assertEqual(y.__dlpack_device__(), (1, 0))
+        self.assertTrue(np.shares_memory(np.from_dlpack(y), x))
+
+        start = mmap.PAGESIZE // x.itemsize
+        view = y[start : 2 * start]
+        self.assertEqual(view.__dlpack_device__(), (1, 0))
+        imported = mx.from_dlpack(view, copy=False)
+        np.testing.assert_array_equal(np.asarray(imported), x[start : 2 * start])
+        for device in [(2, 0), (8, 0), (1, 1)]:
+            with self.subTest(device=device), self.assertRaises(BufferError):
+                y.__dlpack__(dl_device=device, copy=False)
+        self.assertEqual(mx.from_dlpack(x, copy=True).__dlpack_device__(), (8, 0))
 
     def test_dlpack_cpu_dtype_mapping(self):
         class CpuDLPack:
