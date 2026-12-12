@@ -243,7 +243,7 @@ Buffer MetalAllocator::make_buffer(void* ptr, size_t size) {
   update_over_memory_limit();
   peak_memory_ = std::max(peak_memory_, active_memory_);
   num_resources_++;
-  return Buffer{static_cast<void*>(buf)};
+  return Buffer{static_cast<void*>(buf), /*host_wrapped=*/true};
 }
 
 void MetalAllocator::release(Buffer buffer) {

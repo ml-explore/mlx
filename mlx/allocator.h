@@ -31,9 +31,19 @@ namespace mlx::core::allocator {
 class MLX_API Buffer {
  private:
   void* ptr_;
+  bool host_wrapped_{false};
 
  public:
   explicit Buffer(void* ptr) : ptr_(ptr) {};
+
+  Buffer(void* ptr, bool host_wrapped)
+      : ptr_(ptr), host_wrapped_(host_wrapped) {};
+
+  // Whether this buffer wraps caller-owned host memory instead of memory the
+  // allocator owns. Such a buffer must be exported as a CPU DLPack buffer.
+  bool host_wrapped() const {
+    return host_wrapped_;
+  }
 
   // Get the raw data pointer from the buffer
   void* raw_ptr();
