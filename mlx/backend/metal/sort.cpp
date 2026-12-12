@@ -60,15 +60,17 @@ void single_block_sort(
   contiguous &= single_dim(nc_shape, out_nc_str, out_stride_segment_axis);
 
   // Prepare kernel name
-  std::ostringstream kname;
-  kname << (contiguous ? "c" : "nc");
-  if (argsort) {
-    kname << "arg";
-  }
-
-  kname << "_block_sort_" << type_to_name(in) << "_" << type_to_name(out)
-        << "_bn" << bn << "_tn" << tn;
-  auto kernel = get_sort_kernel(d, kname.str(), in, out, bn, tn);
+  std::string kname;
+  kname.reserve(64);
+  // clang-format off
+  concatenate_small_int(
+      kname,
+      contiguous ? "c" : "nc",
+      argsort ? "arg" : "",
+      "_block_sort_", type_to_name(in),
+      '_', type_to_name(out),
+      "_bn", bn, "_tn", tn); // clang-format on
+  auto kernel = get_sort_kernel(d, kname, in, out, bn, tn);
 
   // Prepare command encoder
   auto& compute_encoder = metal::get_command_encoder(s);
@@ -162,11 +164,15 @@ void multi_block_sort(
 
   // Do blockwise sort
   {
-    std::ostringstream kname;
-    kname << "sort_mbsort_" << type_to_name(dev_vals_0) << "_"
-          << type_to_name(dev_idxs_0) << "_bn" << bn << "_tn" << tn;
-    auto kernel =
-        get_mb_sort_kernel(d, kname.str(), dev_vals_0, dev_idxs_0, bn, tn);
+    std::string kname;
+    kname.reserve(64);
+    // clang-format off
+    concatenate_small_int(
+        kname,
+        "sort_mbsort_", type_to_name(dev_vals_0),
+        '_', type_to_name(dev_idxs_0),
+        "_bn", bn, "_tn", tn); // clang-format on
+    auto kernel = get_mb_sort_kernel(d, kname, dev_vals_0, dev_idxs_0, bn, tn);
     compute_encoder.set_compute_pipeline_state(kernel);
 
     compute_encoder.set_input_array(in, 0);
@@ -202,12 +208,17 @@ void multi_block_sort(
 
     // Do partition
     {
-      std::ostringstream kname;
-      kname << "partition_mbsort_" << type_to_name(dev_vals_in) << "_"
-            << type_to_name(dev_idxs_in) << "_bn" << bn << "_tn" << tn;
+      std::string kname;
+      kname.reserve(64);
+      // clang-format off
+      concatenate_small_int(
+          kname,
+          "partition_mbsort_", type_to_name(dev_vals_in),
+          '_', type_to_name(dev_idxs_in),
+          "_bn", bn, "_tn", tn); // clang-format on
 
       auto kernel =
-          get_mb_sort_kernel(d, kname.str(), dev_vals_0, dev_idxs_0, bn, tn);
+          get_mb_sort_kernel(d, kname, dev_vals_0, dev_idxs_0, bn, tn);
       compute_encoder.set_compute_pipeline_state(kernel);
 
       compute_encoder.set_output_array(block_partitions, 0);
@@ -225,12 +236,17 @@ void multi_block_sort(
 
     // Do merge
     {
-      std::ostringstream kname;
-      kname << "merge_mbsort_" << type_to_name(dev_vals_in) << "_"
-            << type_to_name(dev_idxs_in) << "_bn" << bn << "_tn" << tn;
+      std::string kname;
+      kname.reserve(64);
+      // clang-format off
+      concatenate_small_int(
+          kname,
+          "merge_mbsort_", type_to_name(dev_vals_in),
+          '_', type_to_name(dev_idxs_in),
+          "_bn", bn, "_tn", tn); // clang-format on
 
       auto kernel =
-          get_mb_sort_kernel(d, kname.str(), dev_vals_0, dev_idxs_0, bn, tn);
+          get_mb_sort_kernel(d, kname, dev_vals_0, dev_idxs_0, bn, tn);
       compute_encoder.set_compute_pipeline_state(kernel);
 
       compute_encoder.set_input_array(block_partitions, 0);

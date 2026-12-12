@@ -422,18 +422,16 @@ void row_reduce_small(
   int n = get_kernel_reduce_ndim(args.reduce_ndim);
   auto [in_type, out_type] = remap_reduce_types(in, op_name);
   const std::string func_name = "row_reduce_small";
-  std::string kname = func_name;
+  std::string kname;
+  kname.reserve(64);
+  kname += func_name;
+
   bool large = in.size() > INT32_MAX || in.data_size() > INT32_MAX;
   if (large) {
     kname += "_large";
   }
-  concatenate(
-      kname,
-      "_",
-      std::to_string(n),
-      "_reduce_",
-      op_name,
-      type_to_name(in_type));
+  concatenate_small_int(
+      kname, "_", n, "_reduce_", op_name, type_to_name(in_type));
   auto kernel = get_reduce_kernel(
       d,
       kname,
@@ -519,18 +517,15 @@ void row_reduce_looped(
   // Set the kernel
   int n = get_kernel_reduce_ndim(args.reduce_ndim);
   const std::string func_name = "row_reduce_looped";
-  std::string kname = func_name;
+  std::string kname;
+  kname.reserve(64);
+  kname += func_name;
   bool large = in.size() > INT32_MAX || in.data_size() > INT32_MAX;
   if (large) {
     kname += "_large";
   }
-  concatenate(
-      kname,
-      "_",
-      std::to_string(n),
-      "_reduce_",
-      op_name,
-      type_to_name(in_type));
+  concatenate_small_int(
+      kname, "_", n, "_reduce_", op_name, type_to_name(in_type));
   auto kernel = get_reduce_kernel(
       d,
       kname,
@@ -603,18 +598,16 @@ void strided_reduce_small(
 
   int n = get_kernel_reduce_ndim(args.reduce_ndim);
   const std::string func_name = "col_reduce_small";
-  std::string kname = func_name;
+  std::string kname;
+  kname.reserve(64);
+  kname += func_name;
+
   bool large = in.size() > INT32_MAX || in.data_size() > INT32_MAX;
   if (large) {
     kname += "_large";
   }
-  concatenate(
-      kname,
-      "_",
-      std::to_string(n),
-      "_reduce_",
-      op_name,
-      type_to_name(in_type));
+  concatenate_small_int(
+      kname, "_", n, "_reduce_", op_name, type_to_name(in_type));
   auto kernel = get_reduce_kernel(
       d,
       kname,
@@ -694,18 +687,15 @@ void strided_reduce_longcolumn(
   // Set the kernel
   int n = get_kernel_reduce_ndim(args.reduce_ndim);
   std::string func_name = "col_reduce_longcolumn";
-  std::string kname = func_name;
+  std::string kname;
+  kname.reserve(64);
+  kname += func_name;
   bool large = in.size() > INT32_MAX || in.data_size() > INT32_MAX;
   if (large) {
     kname += "_large";
   }
-  concatenate(
-      kname,
-      "_",
-      std::to_string(n),
-      "_reduce_",
-      op_name,
-      type_to_name(in_type));
+  concatenate_small_int(
+      kname, "_", n, "_reduce_", op_name, type_to_name(in_type));
   auto kernel = get_reduce_kernel(
       d,
       kname,
@@ -787,19 +777,21 @@ void strided_reduce_looped(
   // Set the kernel
   int n = get_kernel_reduce_ndim(args.reduce_ndim);
   std::string func_name = "col_reduce_looped";
-  std::string kname = func_name;
+  std::string kname;
+  kname.reserve(64);
+  kname += func_name;
   bool large = in.size() > INT32_MAX || in.data_size() > INT32_MAX;
   if (large) {
     kname += "_large";
   }
-  concatenate(
+  concatenate_small_int(
       kname,
       "_",
-      std::to_string(n),
+      n,
       "_",
-      std::to_string(BM),
+      BM,
       "_",
-      std::to_string(BN),
+      BN,
       "_reduce_",
       op_name,
       type_to_name(in_type));
@@ -865,19 +857,22 @@ void strided_reduce_2pass(
   // Set the kernel
   int n = get_kernel_reduce_ndim(args.reduce_ndim);
   std::string func_name = "col_reduce_2pass";
-  std::string kname = func_name;
+  std::string kname;
+  kname.reserve(64);
+  kname += func_name;
+
   bool large = in.size() > INT32_MAX || in.data_size() > INT32_MAX;
   if (large) {
     kname += "_large";
   }
-  concatenate(
+  concatenate_small_int(
       kname,
       "_",
-      std::to_string(n),
+      n,
       "_",
-      std::to_string(BM),
+      BM,
       "_",
-      std::to_string(BN),
+      BN,
       "_reduce_",
       op_name,
       type_to_name(in_type));

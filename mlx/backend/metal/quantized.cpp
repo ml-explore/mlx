@@ -281,7 +281,8 @@ void quantize_impl(
                                 : get_type_string(w_pre.dtype());
   auto mode_string = quantization_mode_to_string(mode);
   std::string kname;
-  concatenate(
+  kname.reserve(64);
+  concatenate_small_int(
       kname,
       mode_string + (dequantize ? "_dequantize" : "_quantize"),
       "_",
@@ -354,8 +355,8 @@ void fp_quantize_dequantize(
   }
   compute_encoder.set_output_array(out, 2);
   auto type_string = get_type_string(in.dtype());
-  std::string kname;
-  concatenate(
+  std::string kname; // kname.reserve(64);
+  concatenate_small_int(
       kname,
       mode + "_quantize_dequantize_",
       type_string,
@@ -430,7 +431,7 @@ void qmv_quad(
   kname.reserve(64);
   std::string type_string = get_type_string(x.dtype());
 
-  concatenate(
+  concatenate_small_int(
       kname,
       mode + "_qmv_quad_",
       type_string,
@@ -495,7 +496,7 @@ void qmv(
   MTL::Size group_dims(bk, 2, 1);
   MTL::Size grid_dims(M, (N + bn - 1) / bn, B);
 
-  concatenate(
+  concatenate_small_int(
       kname,
       mode + (fast ? "_qmv_fast_" : "_qmv_"),
       type_string,
@@ -589,7 +590,7 @@ void qmv_wide(
   std::string kname;
   kname.reserve(64);
   std::string type_string = get_type_string(x.dtype());
-  concatenate(
+  concatenate_small_int(
       kname,
       mode + "_qmv_wide_",
       type_string,
@@ -747,7 +748,7 @@ void qmv_mma(
   std::string type_string = get_type_string(x.dtype());
   std::string kname;
   kname.reserve(64);
-  concatenate(
+  concatenate_small_int(
       kname,
       mode,
       nax ? "_qmv_nax_" : "_qmv_mma_",
@@ -775,7 +776,7 @@ void qmv_mma(
         wk,
         bn);
   } else {
-    concatenate(kname, "_tm_", tm);
+    concatenate_small_int(kname, "_tm_", tm);
     kernel = get_quantized_kernel_wrapped(
         d,
         kname,
@@ -888,7 +889,7 @@ void qvm_splitk(
   std::string type_string = get_type_string(x.dtype());
   std::string kname;
   kname.reserve(64);
-  concatenate(
+  concatenate_small_int(
       kname,
       mode + "_qvm_splitk_",
       type_string,
@@ -978,7 +979,7 @@ void qvm(
   std::string kname;
   kname.reserve(64);
   std::string type_string = get_type_string(x.dtype());
-  concatenate(
+  concatenate_small_int(
       kname,
       mode + "_qvm_",
       type_string,
@@ -1063,7 +1064,7 @@ void qmm_nax(
   kname.reserve(64);
   bool batched = B > 1;
   std::string type_string = get_type_string(x.dtype());
-  concatenate(
+  concatenate_small_int(
       kname,
       mode + (transpose ? "_qmm_t_nax_" : "_qmm_n_nax_"),
       type_string,
@@ -1167,7 +1168,8 @@ std::pair<array, array> quantize_rows_int8(
 
   std::string type_string = get_type_string(x.dtype());
   std::string kname;
-  concatenate(
+  kname.reserve(64);
+  concatenate_small_int(
       kname,
       "affine_quantize_rows_",
       type_string,
@@ -1226,7 +1228,8 @@ void qmm_int_nax(
   auto& compute_encoder = metal::get_command_encoder(s);
   std::string type_string = get_type_string(x.dtype());
   std::string kname;
-  concatenate(
+  kname.reserve(64);
+  concatenate_small_int(
       kname,
       split_k > 1 ? "affine_qmm_t_int_nax_splitk_" : "affine_qmm_t_int_nax_",
       type_string,
@@ -1270,8 +1273,14 @@ void qmm_int_nax(
   compute_encoder.dispatch_threadgroups(
       MTL::Size(N / 64, ceildiv(M, bm), split_k), group_dims);
 
-  auto accum_kname = "steel_gemm_splitk_accum_" + type_to_name(out) + "_" +
-      type_to_name(intermediate);
+  std::string accum_kname;
+  accum_kname.reserve(64);
+  concatenate(
+      accum_kname,
+      "steel_gemm_splitk_accum_",
+      type_to_name(out),
+      '_',
+      type_to_name(intermediate));
   auto accum_kernel = get_steel_gemm_splitk_accum_kernel(
       d, accum_kname, intermediate, out, false);
   compute_encoder.set_compute_pipeline_state(accum_kernel);
@@ -1317,7 +1326,7 @@ void gather_qmm_nax(
   kname.reserve(64);
   bool aligned_n = transpose && (N % bn == 0);
   std::string type_string = get_type_string(x.dtype());
-  concatenate(
+  concatenate_small_int(
       kname,
       mode + (transpose ? "_gather_qmm_t_nax_" : "_gather_qmm_n_nax_"),
       type_string,
@@ -1456,7 +1465,7 @@ void qmm(
   bool aligned_n = transpose && (N % bn == 0);
   bool batched = B > 1;
   std::string type_string = get_type_string(x.dtype());
-  concatenate(
+  concatenate_small_int(
       kname,
       mode + (transpose ? "_qmm_t_" : "_qmm_n_"),
       type_string,
@@ -1624,7 +1633,7 @@ void qmm_splitk_nax(
   std::string type_string = get_type_string(x.dtype());
   std::string kname;
   kname.reserve(64);
-  concatenate(
+  concatenate_small_int(
       kname,
       mode + "_qmm_t_nax_splitk_",
       type_string,
@@ -1680,8 +1689,14 @@ void qmm_splitk_nax(
       MTL::Size(N / bn, ceildiv(M, bm), split_k), group_dims);
 
   // Sum the partitions and cast to the output type.
-  auto accum_kname = "steel_gemm_splitk_accum_" + type_to_name(out) + "_" +
-      type_to_name(intermediate);
+  std::string accum_kname;
+  accum_kname.reserve(64);
+  concatenate(
+      accum_kname,
+      "steel_gemm_splitk_accum_",
+      type_to_name(out),
+      '_',
+      type_to_name(intermediate));
   auto accum_kernel = get_steel_gemm_splitk_accum_kernel(
       d, accum_kname, intermediate, out, false);
   compute_encoder.set_compute_pipeline_state(accum_kernel);
@@ -1783,7 +1798,7 @@ void qmm_splitk(
   std::string type_string = get_type_string(x.dtype());
   std::string kname;
   kname.reserve(64);
-  concatenate(
+  concatenate_small_int(
       kname,
       mode + "_qmm_t_splitk_",
       type_string,
@@ -1830,8 +1845,14 @@ void qmm_splitk(
   compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
 
   // Sum the partitions and cast to the output type
-  auto accum_kname = "steel_gemm_splitk_accum_" + type_to_name(out) + "_" +
-      type_to_name(intermediate);
+  std::string accum_kname;
+  accum_kname.reserve(64);
+  concatenate(
+      accum_kname,
+      "steel_gemm_splitk_accum_",
+      type_to_name(out),
+      '_',
+      type_to_name(intermediate));
   auto accum_kernel = get_steel_gemm_splitk_accum_kernel(
       d, accum_kname, intermediate, out, false);
   compute_encoder.set_compute_pipeline_state(accum_kernel);
@@ -1896,7 +1917,7 @@ void gather_qmm(
   kname.reserve(64);
   bool aligned_n = transpose && (N % bn == 0);
   std::string type_string = get_type_string(x.dtype());
-  concatenate(
+  concatenate_small_int(
       kname,
       mode + (transpose ? "_gather_qmm_t_" : "_gather_qmm_n_"),
       type_string,
@@ -1978,7 +1999,7 @@ void gather_qmv(
   kname.reserve(64);
   std::string type_string = get_type_string(x.dtype());
   bool fast = N % bn == 0 && K % qmv_fast_k_alignment(bits) == 0;
-  concatenate(
+  concatenate_small_int(
       kname,
       mode + (fast ? "_gather_qmv_fast_" : "_gather_qmv_"),
       type_string,
@@ -2049,7 +2070,7 @@ void gather_qvm(
   std::string kname;
   kname.reserve(64);
   std::string type_string = get_type_string(x.dtype());
-  concatenate(
+  concatenate_small_int(
       kname,
       mode + "_gather_qvm_",
       type_string,
@@ -2153,7 +2174,7 @@ void gather_qmm_rhs_nax(
   std::string kname;
   kname.reserve(64);
   std::string type_string = get_type_string(x.dtype());
-  concatenate(
+  concatenate_small_int(
       kname,
       mode + "_gather_qmm_rhs_nax_",
       type_string,
@@ -2312,7 +2333,7 @@ void gather_qmm_rhs(
   std::string kname;
   kname.reserve(64);
   std::string type_string = get_type_string(x.dtype());
-  concatenate(
+  concatenate_small_int(
       kname,
       mode + "_gather_qmm_rhs_",
       type_string,
