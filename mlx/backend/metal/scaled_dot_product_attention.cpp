@@ -897,6 +897,11 @@ void sdpa_vector_2pass(
       blocks = 32;
     }
   }
+  if (v.shape(-1) == 512) {
+    while (blocks > 32 && blocks * n_simds > n_keys) {
+      blocks /= 2;
+    }
+  }
   if (int blocks_env = config::get("MLX_SDPA_BLOCKS", 0); blocks_env > 0) {
     // The 2-pass reduction consumes the partials in simd-width (32) chunks
     // and silently drops the tail otherwise, so round up to a multiple of 32.
@@ -961,11 +966,10 @@ void sdpa_vector_2pass(
 
   // Get the kernel
   auto kernel = d.get_kernel(kname, hash_name, func_consts);
-  // M1/M2 do not have enough threads per threadgroup for default TK=4 kernel
-  bool has_tk1_variant = ((q.dtype() == float16 || q.dtype() == bfloat16) &&
-                          q.shape(-1) == 256 && v.shape(-1) == 256) ||
-      (q.dtype() == float32 && q.shape(-1) == v.shape(-1) &&
-       (q.shape(-1) == 192 || q.shape(-1) == 256));
+  // M1/M2 do not have enough threads per threadgroup for default TK=2/4 kernel
+  bool has_tk1_variant = q.shape(-1) == v.shape(-1) &&
+      (q.shape(-1) == 256 || q.shape(-1) == 512 ||
+       (q.dtype() == float32 && q.shape(-1) == 192));
   if (has_tk1_variant &&
       group_dims.width * group_dims.height * group_dims.depth >
           kernel->maxTotalThreadsPerThreadgroup()) {
@@ -1283,9 +1287,7 @@ std::tuple<bool, std::string> has_fused_kernel(
   } else {
     if (output_logsumexp) {
       return {
-          false,
-          "the vector attention kernels do not produce the logsumexp needed by "
-          "the backward pass."};
+          false, "the vector attention kernel does not produce a logsumexp."};
     }
     const bool supported_head_dim =
         (query_head_dim == value_head_dim &&
@@ -1318,33 +1320,58 @@ std::tuple<bool, std::string> has_fused_kernel(
       return {false, msg.str()};
     }
     // Head dim 512 uses the generic vector kernel, reading K/V is its main
-    // cost. By default, use it only for one query, GQA factor 8, and no array
-    // mask.
+    // cost. By default, use it for single-token queries in half precision
+    // (including array masks) with GQA in [4, 8], or GQA in [9, 20] when
+    // batch_size * num_kv_heads > 1, and in float32 with GQA 8 and no array
+    // masks.
     if (query_head_dim == 512) {
-      int min_key_sequence_length = config::get("MLX_SDPA_D512_MIN_KL", 1024);
-      bool always = (min_key_sequence_length == 0);
-      if (!always && query_sequence_length != 1) {
-        msg << "the vector attention kernel for head dim 512 defaults to "
-               "single-token queries; got query length "
-            << query_sequence_length << ".";
-        return {false, msg.str()};
+      const bool is_half = (q.dtype() == float16 || q.dtype() == bfloat16);
+      // config::get caches the default value in thread-local storage, so the
+      // default argument must not depend on dtype.
+      int min_key_sequence_length = config::get("MLX_SDPA_D512_MIN_KL", -1);
+      const bool always = (min_key_sequence_length == 0);
+      if (min_key_sequence_length < 0) {
+        min_key_sequence_length = is_half ? 512 : 1024;
       }
-      if (!always && gqa_factor != 8) {
-        msg << "the vector attention kernel for head dim 512 defaults to "
-               "GQA factor 8; got GQA factor "
-            << gqa_factor << ".";
-        return {false, msg.str()};
-      }
-      if (!always && has_arr_mask) {
-        msg << "the vector attention kernel for head dim 512 defaults to "
-               "calls without array masks.";
-        return {false, msg.str()};
-      }
-      if (key_sequence_length < min_key_sequence_length) {
-        msg << "the vector attention kernel for head dim 512 requires at "
-            << "least " << min_key_sequence_length << " keys; got key length "
-            << key_sequence_length << ".";
-        return {false, msg.str()};
+      if (!always) {
+        if (query_sequence_length != 1) {
+          msg << "the vector attention kernel for head dim 512 defaults to "
+                 "single-token queries; got query length "
+              << query_sequence_length << ".";
+          return {false, msg.str()};
+        }
+        if (is_half) {
+          if (gqa_factor < 4 || gqa_factor > 20) {
+            msg << "the vector attention kernel for head dim 512 defaults to "
+                   "GQA factor in [4, 20] for float16/bfloat16; got GQA factor "
+                << gqa_factor << ".";
+            return {false, msg.str()};
+          }
+          if (gqa_factor > 8 &&
+              static_cast<int64_t>(q.shape(0)) * num_kv_heads <= 1) {
+            msg << "the vector attention kernel for head dim 512 with GQA "
+                   "factor > 8 defaults to batch_size * num_kv_heads > 1.";
+            return {false, msg.str()};
+          }
+        } else {
+          if (gqa_factor != 8) {
+            msg << "the vector attention kernel for head dim 512 defaults to "
+                   "GQA factor 8 for float32; got GQA factor "
+                << gqa_factor << ".";
+            return {false, msg.str()};
+          }
+          if (has_arr_mask) {
+            msg << "the vector attention kernel for head dim 512 defaults to "
+                   "calls without array masks for float32.";
+            return {false, msg.str()};
+          }
+        }
+        if (key_sequence_length < min_key_sequence_length) {
+          msg << "the vector attention kernel for head dim 512 requires at "
+              << "least " << min_key_sequence_length << " keys; got key length "
+              << key_sequence_length << ".";
+          return {false, msg.str()};
+        }
       }
     }
   }
@@ -2020,12 +2047,15 @@ void ScaledDotProductAttention::eval_gpu(
     // We route to the 2 pass fused attention if
     // - The device is large and the sequence length long
     // - The sequence length is even longer and we have gqa
+    // - Head dim is 512 with GQA >= 4. Group query heads in one threadgroup
+    //   per block instead of one per query head, and split keys across blocks.
     bool csl = do_causal_ && q.shape(2) > 1;
     int ws = window_size_;
     int n_keys = visible_keys(k.shape(2), q.shape(2), ws, csl);
     char devc = d.get_architecture().back();
     if (((devc == 'd' || devc == 's') && n_keys >= 1024) ||
-        (k.shape(1) < q.shape(1) && n_keys >= 4096)) {
+        (k.shape(1) < q.shape(1) && n_keys >= 4096) ||
+        (q.shape(-1) == 512 && q.shape(1) / k.shape(1) >= 4)) {
       sdpa_vector_2pass(s, d, q, k, v, o, scale_, csl, ws, mask, sinks);
     } else if (!sdpa_vector(s, d, q, k, v, o, scale_, csl, ws, mask, sinks)) {
       sdpa_vector_2pass(s, d, q, k, v, o, scale_, csl, ws, mask, sinks);
