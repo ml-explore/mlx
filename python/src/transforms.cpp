@@ -22,6 +22,7 @@
 #include "mlx/transforms_impl.h"
 #include "mlx/utils.h"
 #include "python/src/mlx_func.h"
+#include "python/src/random.h"
 #include "python/src/small_vector.h"
 #include "python/src/trees.h"
 
@@ -701,18 +702,25 @@ class PyCheckpointedFun {
     fun_.reset();
   }
 
+  // The last input is the random key of `mx.random.state`. Every call runs
+  // `fun` with that key and restores the previous one, so a recomputation
+  // draws the same random numbers as the first call. The key `fun` leaves
+  // behind on the first call is kept in `key_after_` for `call_impl`.
   struct InnerFunction {
     nb::object fun_;
     nb::object args_structure_;
     std::weak_ptr<nb::object> output_structure_;
+    std::shared_ptr<std::optional<mx::array>> key_after_;
 
     InnerFunction(
         nb::object fun,
         nb::object args_structure,
-        std::weak_ptr<nb::object> output_structure)
+        std::weak_ptr<nb::object> output_structure,
+        std::shared_ptr<std::optional<mx::array>> key_after)
         : fun_(std::move(fun)),
           args_structure_(std::move(args_structure)),
-          output_structure_(output_structure) {}
+          output_structure_(output_structure),
+          key_after_(std::move(key_after)) {}
     ~InnerFunction() {
       nb::gil_scoped_acquire gil;
 
@@ -721,10 +729,24 @@ class PyCheckpointedFun {
     }
 
     std::vector<mx::array> operator()(const std::vector<mx::array>& inputs) {
-      auto args = nb::cast<nb::tuple>(
-          tree_unflatten_from_structure(args_structure_, inputs));
+      auto args = nb::cast<nb::tuple>(tree_unflatten_from_structure(
+          args_structure_, {inputs.begin(), inputs.end() - 1}));
+      auto saved = random_state_key();
+      set_random_state_key(inputs.back());
+      nb::object result;
+      try {
+        result = fun_(*args[0], **args[1]);
+      } catch (...) {
+        set_random_state_key(saved);
+        throw;
+      }
+      auto key_after = random_state_key();
+      set_random_state_key(saved);
+      if (!key_after_->has_value() && key_after.id() != inputs.back().id()) {
+        *key_after_ = key_after;
+      }
       auto [outputs, output_structure] =
-          tree_flatten_with_structure(fun_(*args[0], **args[1]), false);
+          tree_flatten_with_structure(result, false);
       if (auto s = output_structure_.lock()) {
         *s = output_structure;
       }
@@ -734,12 +756,17 @@ class PyCheckpointedFun {
 
   nb::object call_impl(const nb::args& args, const nb::kwargs& kwargs) {
     auto output_structure = std::make_shared<nb::object>();
+    auto key_after = std::make_shared<std::optional<mx::array>>();
     auto full_args = nb::make_tuple(args, kwargs);
     auto [inputs, args_structure] =
         tree_flatten_with_structure(full_args, false);
+    inputs.push_back(random_state_key());
 
-    auto outputs = mx::checkpoint(
-        InnerFunction(fun_, args_structure, output_structure))(inputs);
+    auto outputs = mx::checkpoint(InnerFunction(
+        fun_, args_structure, output_structure, key_after))(inputs);
+    if (key_after->has_value()) {
+      set_random_state_key(**key_after);
+    }
 
     return tree_unflatten_from_structure(*output_structure, outputs);
   }
@@ -1632,6 +1659,15 @@ void init_transforms(nb::module_& m) {
 
       Use this to reduce memory use for gradient computations at the expense of
       increased computation.
+
+      Arrays that ``fun`` reads without receiving them as arguments, for
+      instance arrays captured by a closure or the parameters of an
+      :class:`mlx.nn.Module`, get the same gradients as without
+      checkpointing. The key in :data:`mlx.core.random.state` counts as an
+      argument, so random arrays are recomputed and equal to the first call.
+      Only the arrays ``fun`` computes from its arguments are recomputed. The
+      ones it computes without them, for instance from captured arrays, are
+      kept from the first call.
 
       Args:
           fun (Callable): The function to checkpoint.

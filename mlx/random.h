@@ -11,6 +11,10 @@
 
 namespace mlx::core::random {
 
+namespace detail {
+struct DefaultKey;
+} // namespace detail
+
 class MLX_API KeySequence {
  public:
   explicit KeySequence(uint64_t seed);
@@ -28,6 +32,8 @@ class MLX_API KeySequence {
   static uint64_t default_seed();
 
  private:
+  friend struct detail::DefaultKey;
+
   array key_;
 };
 

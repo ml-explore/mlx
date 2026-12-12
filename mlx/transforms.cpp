@@ -16,6 +16,7 @@
 #include "mlx/memory.h"
 #include "mlx/ops.h"
 #include "mlx/primitives.h"
+#include "mlx/random_impl.h"
 #include "mlx/scheduler.h"
 #include "mlx/transforms.h"
 #include "mlx/transforms_impl.h"
@@ -744,9 +745,9 @@ std::pair<std::vector<array>, std::vector<array>> jvp(
 
     auto jvps = a.primitive().jvp(a.inputs(), tangents, argnums);
     auto outputs = a.outputs();
-    // A primitive's jvp returns one tangent per output
-    assert(jvps.size() <= outputs.size());
-    for (int i = 0; i < jvps.size(); ++i) {
+    // A primitive's jvp returns one tangent per output, except Depends which
+    // returns one per input
+    for (int i = 0; i < std::min(jvps.size(), outputs.size()); ++i) {
       tan_map.insert({outputs[i].id(), jvps[i]});
     }
   }
@@ -1073,102 +1074,447 @@ std::function<array(const array&)> vmap(
 
 namespace {
 
-std::function<std::vector<array>(const std::vector<array>&)>
-custom_function_impl(
-    std::function<std::vector<array>(const std::vector<array>&)> fun,
-    std::optional<std::function<std::vector<array>(
+using CustomVjp = std::function<std::vector<array>(
+    const std::vector<array>&,
+    const std::vector<array>&,
+    const std::vector<array>&)>;
+using CustomJvp = std::function<std::vector<array>(
+    const std::vector<array>&,
+    const std::vector<array>&,
+    const std::vector<int>&)>;
+using CustomVmap =
+    std::function<std::pair<std::vector<array>, std::vector<int>>(
         const std::vector<array>&,
-        const std::vector<array>&,
-        const std::vector<array>&)>> fun_vjp,
-    std::optional<std::function<std::vector<array>(
-        const std::vector<array>&,
-        const std::vector<array>&,
-        const std::vector<int>&)>> fun_jvp,
-    std::optional<std::function<std::pair<std::vector<array>, std::vector<int>>(
-        const std::vector<array>&,
-        const std::vector<int>&)>> fun_vmap,
+        const std::vector<int>&)>;
+using ArraysFun = std::function<std::vector<array>(const std::vector<array>&)>;
+using ArgnumsVjp = std::function<std::vector<array>(
+    const std::vector<array>&,
+    const std::vector<array>&,
+    const std::vector<int>&,
+    const std::vector<array>&)>;
+
+// Wrap `outputs`, the result of `fun(inputs)`, in a CustomTransforms primitive.
+// Transforms that are not passed are derived from `fun`.
+std::vector<array> make_custom_transforms(
+    const ArraysFun& fun,
+    std::vector<array> inputs,
+    std::vector<array> outputs,
+    ArgnumsVjp fun_vjp,
+    const std::optional<CustomJvp>& fun_jvp,
+    const std::optional<CustomVmap>& fun_vmap,
     bool synchronize_vjps) {
+  StreamOrDevice s = find_stream(outputs);
+  for (auto& out : outputs) {
+    out = stop_gradient(out, s);
+  }
+
+  // Prepare the inputs to the primitive
+  // We also add the outputs to the primitive so that it can "run" the forward
+  // pass.
+  inputs.insert(inputs.end(), outputs.begin(), outputs.end());
+
+  // Make the output info
+  std::vector<Shape> shapes;
+  std::vector<Dtype> dtypes;
+  for (const auto& out : outputs) {
+    shapes.emplace_back(out.shape());
+    dtypes.emplace_back(out.dtype());
+  }
+
+  return array::make_arrays(
+      std::move(shapes),
+      dtypes,
+      std::make_shared<CustomTransforms>(
+          to_stream(s),
+          outputs.size(),
+
+          std::move(fun_vjp),
+
+          // We use the passed jvp function or compute it from the primals
+          // and tangents. Only the requested primals are differentiated, the
+          // others are closed over.
+          fun_jvp.value_or([fun](auto primals, auto tangents, auto argnums) {
+            auto partial = [&](const std::vector<array>& active) {
+              auto inputs = primals;
+              for (int i = 0; i < argnums.size(); i++) {
+                inputs[argnums[i]] = active[i];
+              }
+              return fun(inputs);
+            };
+            std::vector<array> active;
+            for (auto i : argnums) {
+              active.push_back(primals[i]);
+            }
+            return jvp(partial, active, tangents).second;
+          }),
+
+          // Same as above, we use the passed vmap function or we compute it
+          // from `fun`. The output axes is selected to be all 0s which again
+          // may be suboptimal but the only thing we can do without any
+          // information for `fun`.
+          fun_vmap.value_or(
+              [fun, out_size = outputs.size()](auto inputs, auto in_axes)
+                  -> std::pair<std::vector<array>, std::vector<int>> {
+                std::vector<int> out_axes(out_size, 0);
+                return {vmap(fun, in_axes, out_axes)(inputs), out_axes};
+              }),
+          synchronize_vjps),
+      inputs);
+}
+
+ArraysFun custom_function_impl(
+    ArraysFun fun,
+    std::optional<CustomVjp> fun_vjp,
+    std::optional<CustomJvp> fun_jvp,
+    std::optional<CustomVmap> fun_vmap) {
   if (!fun_vjp.has_value() && !fun_jvp.has_value() && !fun_vmap.has_value()) {
     return fun;
   }
 
+  // We use the passed vjp function or compute it from the inputs and passed
+  // cotangents. Note that this may be less efficient than using `fun`
+  // directly because we may not be able to fully reuse the outputs of the
+  // forward pass.
+  ArgnumsVjp vjp_fun;
+  if (fun_vjp) {
+    vjp_fun = [fun_vjp = std::move(*fun_vjp)](
+                  const std::vector<array>& primals,
+                  const std::vector<array>& cotangents,
+                  const std::vector<int>& argnums,
+                  const std::vector<array>& outputs) {
+      auto all_vjps = fun_vjp(primals, cotangents, outputs);
+      std::vector<array> vjps;
+      vjps.reserve(argnums.size());
+      for (auto arg : argnums) {
+        vjps.push_back(all_vjps[arg]);
+      }
+      return vjps;
+    };
+  } else {
+    vjp_fun = [fun](
+                  const std::vector<array>& primals,
+                  const std::vector<array>& cotangents,
+                  const std::vector<int>& argnums,
+                  const std::vector<array>&) {
+      return vjp(fun, primals, cotangents, argnums).second;
+    };
+  }
+
   return [fun = std::move(fun),
-          fun_vjp = std::move(fun_vjp),
+          vjp_fun = std::move(vjp_fun),
           fun_jvp = std::move(fun_jvp),
-          fun_vmap = std::move(fun_vmap),
-          synchronize_vjps](const std::vector<array>& args) {
-    // Compute the outputs
-    auto outputs = fun(args);
+          fun_vmap = std::move(fun_vmap)](const std::vector<array>& args) {
+    return make_custom_transforms(
+        fun, args, fun(args), vjp_fun, fun_jvp, fun_vmap, false);
+  };
+}
 
+// The part of a checkpointed function's graph that is built from its
+// arguments. This part is recomputed for the gradient. Every other array it
+// reads, for instance an array captured by a closure, is a capture. Captures
+// are inputs of the CustomTransforms node so that enclosing transforms can
+// propagate cotangents, tangents and batch axes to them.
+//
+// `record` stores the structure of the region on the first call. `replace`
+// walks a graph with that structure and swaps the arrays it reads, which
+// moves the first call onto the original arguments and makes every
+// recomputation read the inputs of the transform that recomputes it.
+class CheckpointRegion {
+ public:
+  // Returns the captures of the graph from `args` to `outputs`. `args` must
+  // be arrays that `fun` did not see before so that depending on them means
+  // being built inside `fun`.
+  std::vector<array> record(
+      const std::vector<array>& args,
+      const std::vector<array>& outputs);
+
+  // Replaces the arguments and the captures read by `outputs`, which must
+  // have the recorded structure on top of `args`, with `new_args` and
+  // `new_captures`. Pass an empty vector to keep the arrays of a kind.
+  void replace(
+      const std::vector<array>& args,
+      const std::vector<array>& new_args,
+      const std::vector<array>& new_captures,
+      std::vector<array>& outputs) const;
+
+ private:
+  enum class Kind : uint8_t { Node, Seen, Arg, Capture };
+
+  struct Slot {
+    Kind kind;
+    int position; // The sibling position of the array for Node and Seen
+    int index; // Node, argument or capture index
+  };
+
+  struct Node {
+    const std::type_info* primitive;
+    int first_slot;
+    int num_slots;
+  };
+
+  std::vector<Slot> outputs_;
+  std::vector<Node> nodes_;
+  std::vector<Slot> slots_;
+};
+
+int num_graph_inputs(const array& a) {
+  return a.has_primitive() ? std::ranges::size(get_inputs(a)) : 0;
+}
+
+// Whether each array in the graph of `outputs` is in `args` or depends on
+// them, by id. The walk is iterative because the arrays that do not depend on
+// `args` can have arbitrarily deep graphs.
+std::unordered_map<std::uintptr_t, bool> depends_on(
+    const std::vector<array>& args,
+    const std::vector<array>& outputs) {
+  std::unordered_map<std::uintptr_t, bool> dependent;
+  for (auto& a : args) {
+    dependent.insert({a.id(), true});
+  }
+  std::vector<std::pair<const array*, int>> stack;
+  for (auto& out : outputs) {
+    if (!dependent.contains(out.id())) {
+      stack.emplace_back(&out, 0);
+    }
+  }
+  while (!stack.empty()) {
+    auto [a, i] = stack.back();
+    auto& inputs = a->inputs();
+    int n = num_graph_inputs(*a);
+    while (i < n && dependent.contains(inputs[i].id())) {
+      i++;
+    }
+    if (i < n) {
+      stack.back().second = i + 1;
+      stack.emplace_back(&inputs[i], 0);
+      continue;
+    }
+    stack.pop_back();
+    bool d = std::any_of(inputs.begin(), inputs.begin() + n, [&](auto& in) {
+      return dependent.at(in.id());
+    });
+    dependent.insert({a->id(), d});
+    for (auto& s : a->siblings()) {
+      dependent.insert({s.id(), d});
+    }
+  }
+  return dependent;
+}
+
+std::vector<array> CheckpointRegion::record(
+    const std::vector<array>& args,
+    const std::vector<array>& outputs) {
+  auto dependent = depends_on(args, outputs);
+  std::unordered_map<std::uintptr_t, int> arg_index;
+  std::unordered_map<std::uintptr_t, int> node_index;
+  std::unordered_map<std::uintptr_t, int> capture_index;
+  std::vector<array> captures;
+  for (int i = 0; i < args.size(); i++) {
+    arg_index.insert({args[i].id(), i});
+  }
+
+  // The nodes whose inputs are still to be recorded, with the first slot,
+  // the number of slots and the next input of each. The walk is iterative
+  // because the region can be arbitrarily deep.
+  struct Frame {
+    const array* a;
+    int first;
+    int n;
+    int k;
+  };
+  std::vector<Frame> stack;
+
+  // The slot of `a`. A new node is numbered now and its inputs are recorded
+  // before those of any node below it on the stack.
+  auto slot_of = [&](const array& a) -> Slot {
+    if (auto it = arg_index.find(a.id()); it != arg_index.end()) {
+      return {Kind::Arg, 0, it->second};
+    }
+    if (!dependent.at(a.id())) {
+      auto [it, inserted] = capture_index.insert({a.id(), captures.size()});
+      if (inserted) {
+        captures.push_back(a);
+      }
+      return {Kind::Capture, 0, it->second};
+    }
+    int position = a.sibling_position();
+    if (auto it = node_index.find(a.id()); it != node_index.end()) {
+      return {Kind::Seen, position, it->second};
+    }
+    int index = nodes_.size();
+    for (auto& o : a.outputs()) {
+      node_index.insert({o.id(), index});
+    }
+    int first = slots_.size();
+    int n = num_graph_inputs(a);
+    nodes_.push_back({&typeid(a.primitive()), first, n});
+    slots_.resize(first + n);
+    stack.push_back({&a, first, n, 0});
+    return {Kind::Node, position, index};
+  };
+
+  for (auto& out : outputs) {
+    outputs_.push_back(slot_of(out));
+    while (!stack.empty()) {
+      auto& f = stack.back();
+      if (f.k == f.n) {
+        stack.pop_back();
+        continue;
+      }
+      int k = f.k++;
+      int first = f.first;
+      auto& in = f.a->inputs()[k];
+      auto slot = slot_of(in);
+      slots_[first + k] = slot;
+    }
+  }
+  return captures;
+}
+
+void CheckpointRegion::replace(
+    const std::vector<array>& args,
+    const std::vector<array>& new_args,
+    const std::vector<array>& new_captures,
+    std::vector<array>& outputs) const {
+  auto mismatch = []() {
+    throw std::runtime_error(
+        "[checkpoint] The function built a different graph when it was "
+        "recomputed. A checkpointed function must perform the same "
+        "operations every time it is called with the same inputs.");
+  };
+
+  // The array that replaces `old` in `slot` or `old` itself.
+  auto replacement = [&](const Slot& slot, const array& old) -> const array& {
+    auto& values = (slot.kind == Kind::Arg) ? new_args : new_captures;
+    if ((slot.kind != Kind::Arg && slot.kind != Kind::Capture) ||
+        values.empty()) {
+      return old;
+    }
+    auto& value = values[slot.index];
+    if (old.shape() != value.shape() || old.dtype() != value.dtype()) {
+      mismatch();
+    }
+    return value;
+  };
+
+  // Checks `a` against `slot` and returns whether it is a node whose inputs
+  // must be walked.
+  std::vector<array> nodes;
+  auto check = [&](const Slot& slot, const array& a) {
+    switch (slot.kind) {
+      case Kind::Capture:
+        return false;
+      case Kind::Arg:
+        if (a.id() != args[slot.index].id()) {
+          mismatch();
+        }
+        return false;
+      case Kind::Seen:
+        if (slot.index >= nodes.size() ||
+            a.sibling_position() != slot.position || !a.has_primitive() ||
+            a.primitive_id() != nodes[slot.index].primitive_id()) {
+          mismatch();
+        }
+        return false;
+      case Kind::Node:
+        break;
+    }
+    auto& node = nodes_[slot.index];
+    if (slot.index != nodes.size() || !a.has_primitive() ||
+        typeid(a.primitive()) != *node.primitive ||
+        a.sibling_position() != slot.position ||
+        num_graph_inputs(a) != node.num_slots) {
+      mismatch();
+    }
+    nodes.push_back(a);
+    return true;
+  };
+
+  if (outputs.size() != outputs_.size()) {
+    mismatch();
+  }
+
+  // The nodes whose inputs are still to be walked, with the index of each
+  // node and its next input. Only argument and capture slots are replaced and
+  // they have no inputs, so each one is replaced as soon as it is checked.
+  // The walk is iterative because the region can be arbitrarily deep.
+  struct Frame {
+    array a;
+    int index;
+    int k;
+  };
+  std::vector<Frame> stack;
+  for (int i = 0; i < outputs.size(); i++) {
+    if (check(outputs_[i], outputs[i])) {
+      stack.push_back({outputs[i], outputs_[i].index, 0});
+    }
+    while (!stack.empty()) {
+      auto& f = stack.back();
+      auto& node = nodes_[f.index];
+      if (f.k == node.num_slots) {
+        stack.pop_back();
+        continue;
+      }
+      int k = f.k++;
+      auto& s = slots_[node.first_slot + k];
+      auto in = f.a.inputs()[k];
+      if (check(s, in)) {
+        stack.push_back({std::move(in), s.index, 0});
+        continue;
+      }
+      auto& value = replacement(s, in);
+      if (value.id() != in.id()) {
+        for (auto o : f.a.outputs()) {
+          o.inputs()[k] = value;
+        }
+      }
+    }
+    outputs[i] = replacement(outputs_[i], outputs[i]);
+  }
+}
+
+// Runs `fun` on all but the last input with the default random key set to
+// the last input, then restores the key, so that a recomputation draws the
+// same random numbers as the first call without consuming any.
+ArraysFun with_random_key(ArraysFun fun) {
+  return [fun = std::move(fun)](const std::vector<array>& inputs) {
+    using random::detail::DefaultKey;
+    auto saved = DefaultKey::get();
+    DefaultKey::set(inputs.back());
+    try {
+      auto outputs = fun({inputs.begin(), inputs.end() - 1});
+      DefaultKey::set(std::move(saved));
+      return outputs;
+    } catch (...) {
+      DefaultKey::set(std::move(saved));
+      throw;
+    }
+  };
+}
+
+ArgnumsVjp checkpoint_vjp(ArraysFun fun) {
+  return [fun = std::move(fun)](
+             const std::vector<array>& primals,
+             const std::vector<array>& cotangents,
+             const std::vector<int>& argnums,
+             const std::vector<array>& outputs) -> std::vector<array> {
+    // Do not recompute before the outputs and the cotangents are available.
+    // Each primal waits on its own and the dependencies are not
+    // differentiated, so a primal only carries the tangents it had.
     StreamOrDevice s = find_stream(outputs);
-    for (auto& out : outputs) {
-      out = stop_gradient(out, s);
+    std::vector<array> dependencies;
+    for (auto& a : outputs) {
+      dependencies.push_back(stop_gradient(a, s));
     }
-
-    // Prepare the inputs to the primitive
-    // We also add the outputs to the primitive so that it can "run" the forward
-    // pass.
-    std::vector<array> inputs = args;
-    inputs.insert(inputs.end(), outputs.begin(), outputs.end());
-
-    // Make the output info
-    std::vector<Shape> shapes;
-    std::vector<Dtype> dtypes;
-    for (const auto& out : outputs) {
-      shapes.emplace_back(out.shape());
-      dtypes.emplace_back(out.dtype());
+    for (auto& a : cotangents) {
+      dependencies.push_back(stop_gradient(a, s));
     }
-
-    return array::make_arrays(
-        std::move(shapes),
-        dtypes,
-        std::make_shared<CustomTransforms>(
-            to_stream(s),
-            outputs.size(),
-
-            // We use the passed vjp function or compute it from the inputs and
-            // passed cotangents. Note that this may be less efficient than
-            // using `fun` directly because we may not be able to fully reuse
-            // the outputs of the forward pass.
-            fun_vjp.value_or(
-                [fun](auto primals, auto cotangents, auto outputs) {
-                  auto [__, vjps] = vjp(fun, primals, cotangents);
-                  return vjps;
-                }),
-
-            // We use the passed jvp function or compute it from the primals
-            // and tangents. Similarly we can't take full advantage of the
-            // argnums so it is best to use `fun` directly if we don't need a
-            // custom transform.
-            //
-            // TODO: Use stop_gradient to make full use of argnums and not
-            //       waste computation.
-            fun_jvp.value_or(
-                [fun, s](auto primals, auto tangents, auto argnums) {
-                  std::vector<array> all_tangents;
-                  for (int i = 0, j = 0; i < primals.size(); i++) {
-                    if (j < argnums.size() && i == argnums[j]) {
-                      all_tangents.emplace_back(tangents[j++]);
-                    } else {
-                      all_tangents.emplace_back(zeros_like(primals[i], s));
-                    }
-                  }
-                  auto [__, jvps] = jvp(fun, primals, all_tangents);
-                  return jvps;
-                }),
-
-            // Same as above, we use the passed vmap function or we compute it
-            // from `fun`. The output axes is selected to be all 0s which again
-            // may be suboptimal but the only thing we can do without any
-            // information for `fun`.
-            fun_vmap.value_or(
-                [fun, out_size = outputs.size()](auto inputs, auto in_axes)
-                    -> std::pair<std::vector<array>, std::vector<int>> {
-                  std::vector<int> out_axes(out_size, 0);
-                  return {vmap(fun, in_axes, out_axes)(inputs), out_axes};
-                }),
-            synchronize_vjps),
-        inputs);
+    std::vector<array> delayed;
+    for (auto& p : primals) {
+      delayed.push_back(depends({p}, dependencies)[0]);
+    }
+    auto [__, vjps] = vjp(fun, delayed, cotangents, argnums);
+    return vjps;
   };
 }
 
@@ -1191,8 +1537,7 @@ std::function<std::vector<array>(const std::vector<array>&)> custom_function(
       std::move(fun),
       std::move(fun_vjp),
       std::move(fun_jvp),
-      std::move(fun_vmap),
-      false);
+      std::move(fun_vmap));
 }
 
 std::function<std::vector<array>(const std::vector<array>&)> custom_vjp(
@@ -1206,20 +1551,74 @@ std::function<std::vector<array>(const std::vector<array>&)> custom_vjp(
 
 std::function<std::vector<array>(const std::vector<array>&)> checkpoint(
     std::function<std::vector<array>(const std::vector<array>&)> fun) {
-  auto vjp_fun = [fun](
-                     const std::vector<array>& primals,
-                     const std::vector<array>& cotangents,
-                     const std::vector<array>& outputs) -> std::vector<array> {
-    // Do not recompute before the outputs and the cotangents are available.
-    auto dependencies = outputs;
-    dependencies.insert(
-        dependencies.end(), cotangents.begin(), cotangents.end());
-    auto [__, vjps] = vjp(fun, depends(primals, dependencies), cotangents);
-    return vjps;
-  };
+  return [fun = std::move(fun)](const std::vector<array>& args) {
+    // Outside of a transform the vjp of the result can never be taken.
+    if (!detail::in_tracing()) {
+      return make_custom_transforms(
+          fun,
+          args,
+          fun(args),
+          checkpoint_vjp(fun),
+          std::nullopt,
+          std::nullopt,
+          true);
+    }
 
-  return custom_function_impl(
-      std::move(fun), std::move(vjp_fun), std::nullopt, std::nullopt, true);
+    // The default random key is the last argument, so the random arrays are
+    // recomputed from it like any array built from the arguments.
+    using random::detail::DefaultKey;
+    auto all_args = args;
+    all_args.push_back(DefaultKey::get());
+    auto keyed_fun = with_random_key(fun);
+
+    // Trace `fun` on fresh copies of the arguments so that the arrays built
+    // from them are exactly the arrays `fun` builds from its arguments. The
+    // copies only delimit the region, the graph is then moved onto the
+    // arguments.
+    auto fallback_stream = find_stream(args);
+    std::vector<array> tracers;
+    for (auto& a : all_args) {
+      tracers.push_back(make_tracer(a, fallback_stream));
+    }
+    DefaultKey::set(tracers.back());
+    auto outputs = fun({tracers.begin(), tracers.end() - 1});
+    if (DefaultKey::get().id() == tracers.back().id()) {
+      DefaultKey::set(all_args.back());
+    }
+    auto region = std::make_shared<CheckpointRegion>();
+    auto captures = region->record(tracers, outputs);
+    region->replace(tracers, all_args, {}, outputs);
+    if (captures.empty()) {
+      return make_custom_transforms(
+          keyed_fun,
+          std::move(all_args),
+          std::move(outputs),
+          checkpoint_vjp(keyed_fun),
+          std::nullopt,
+          std::nullopt,
+          true);
+    }
+
+    // The transforms see the captures as additional inputs.
+    ArraysFun recompute = [keyed_fun, region, num_args = all_args.size()](
+                              const std::vector<array>& inputs) {
+      std::vector<array> args(inputs.begin(), inputs.begin() + num_args);
+      std::vector<array> captures(inputs.begin() + num_args, inputs.end());
+      auto outputs = keyed_fun(args);
+      region->replace(args, {}, captures, outputs);
+      return outputs;
+    };
+    auto inputs = std::move(all_args);
+    inputs.insert(inputs.end(), captures.begin(), captures.end());
+    return make_custom_transforms(
+        recompute,
+        std::move(inputs),
+        std::move(outputs),
+        checkpoint_vjp(recompute),
+        std::nullopt,
+        std::nullopt,
+        true);
+  };
 }
 
 } // namespace mlx::core
