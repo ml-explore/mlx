@@ -474,10 +474,12 @@ void sdpa_full_self_attention_metal(
   // amortize the padding and output copy. The override is read per call.
   //
   // Skipped when the logsumexp is needed
-  bool pad_default = qL >= 512 && kL >= 512 && !do_causal_ && !mask && !sinks;
+  int pad_head_dim = config::get("MLX_SDPA_PAD_HEAD_DIM", -1);
+  if (pad_head_dim < 0) {
+    pad_head_dim = qL >= 512 && kL >= 512 && !do_causal_ && !mask && !sinks;
+  }
   if ((D == 72 || D == 80) && lse == nullptr && metal::is_nax_available() &&
-      (q.dtype() == float16 || q.dtype() == bfloat16) &&
-      config::get("MLX_SDPA_PAD_HEAD_DIM", pad_default ? 1 : 0) == 1) {
+      (q.dtype() == float16 || q.dtype() == bfloat16) && pad_head_dim == 1) {
     constexpr int pad_to = 96;
     auto& enc = metal::get_command_encoder(s);
     array zero = array(0, q.dtype());

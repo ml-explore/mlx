@@ -6,6 +6,7 @@
 #include <future>
 
 #include "doctest/doctest.h"
+#include "mlx/config.h"
 #include "mlx/mlx.h"
 
 using namespace mlx::core;
@@ -782,4 +783,32 @@ TEST_CASE("test layer norm vjp bias grad race") {
     }
   }
   CHECK(worst <= 1e-5);
+}
+
+TEST_CASE("test gpu gated delta chunk size does not stick to the first call") {
+  auto step = [](int T) {
+    auto q =
+        random::normal({1, T, 16, 128}, bfloat16, 0.0, 0.1, random::key(0));
+    auto k =
+        random::normal({1, T, 16, 128}, bfloat16, 0.0, 0.1, random::key(1));
+    auto v =
+        random::normal({1, T, 32, 128}, bfloat16, 0.0, 1.0, random::key(2));
+    auto g = random::uniform(0.9, 1.0, {1, T, 32}, float32, random::key(3));
+    auto beta = random::uniform({1, T, 32}, float32, random::key(4));
+    auto h =
+        random::normal({1, 32, 128, 128}, float32, 0.0, 1.0, random::key(5));
+    return fast::gated_delta_update(q, k, v, g, beta, h)[1];
+  };
+
+  // A long first call must not change the kernel of later one-step calls.
+  eval(step(32));
+  auto state = step(1);
+  eval(state);
+
+  auto expected = step(1);
+  {
+    auto sequential = config::scoped_update({{"MLX_GATED_DELTA_CHUNK", 1}});
+    eval(expected);
+  }
+  CHECK(array_equal(state, expected).item<bool>());
 }
