@@ -128,7 +128,13 @@ runs:
         path: /tmp/mlx-ptx-cache
         key: >-
           ptx-${{ runner.os }}-${{ runner.arch }}-${{ inputs.toolkit }}-
-          ${{ hashFiles('mlx/backend/cuda/**') }}
+          ${{ hashFiles('mlx/backend/cuda/device/**') }} -
+          ${{ hashFiles('mlx/backend/cuda/quantized/qmm/**') }} -
+          ${{ hashFiles('mlx/backend/cuda/gemms/gather_gemm.*') }} -
+          ${{ hashFiles('mlx/backend/cuda/indexing.*') }}
+          ${{ hashFiles('mlx/backend/cuda/jit_module.*') }}
+          ${{ hashFiles('mlx/backend/cuda/hadamard.*') }}
+          ${{ hashFiles('mlx/backend/cuda/slicing.*') }}
 
     - name: Setup Python venv
       if: runner.os != 'Windows'

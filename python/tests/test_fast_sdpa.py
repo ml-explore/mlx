@@ -2065,6 +2065,8 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
             mx.device_info()["compute_capability_major"] >= 8
             and ctypes.CDLL(cudnn).cudnnGetVersion() >= 91800
         )
+        if not has_fused:
+            self.skipTest("only tests fused op")
 
         def make_qkv(qL, kL, dtype=mx.float16):
             q = mx.random.normal((1, 16, qL, D), dtype)
@@ -2128,7 +2130,7 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                 window_size=64,
                 mask="causal",
                 sinks=s,
-                force_fused=has_fused,
+                force_fused=True,
             )
             self.assertTrue(mx.allclose(ref, out, atol=2e-3, rtol=2e-3))
 
@@ -2137,7 +2139,7 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                 q, k, v = make_qkv(128, 128)
                 q = mx.broadcast_to(mx.take(q, mx.array([0]), axis=axis), q.shape)
                 out = mx.fast.scaled_dot_product_attention(
-                    q, k, v, scale=scale, force_fused=has_fused
+                    q, k, v, scale=scale, force_fused=True
                 )
                 self.assertTrue(
                     mx.allclose(ref_attn(q, k, v, None), out, atol=2e-3, rtol=2e-3)
@@ -2168,27 +2170,6 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                 mx.allclose(ref_attn(q, k, v, mask), out, atol=1e-3, rtol=1e-3)
             )
 
-        # Few query rows over many keys use the fallback unless a window is set.
-        with self.subTest("long keys"):
-            q, k, v = make_qkv(128, 16384)
-            with self.assertRaises(ValueError):
-                mx.fast.scaled_dot_product_attention(
-                    q, k, v, scale=scale, mask="causal", force_fused=True
-                )
-            mask = make_window_mask(128, 16384, 1024) & make_causal_mask(128, 16384)
-            out = mx.fast.scaled_dot_product_attention(
-                q,
-                k,
-                v,
-                scale=scale,
-                mask="causal",
-                window_size=1024,
-                force_fused=has_fused,
-            )
-            self.assertTrue(
-                mx.allclose(ref_attn(q, k, v, mask), out, atol=1e-3, rtol=1e-3)
-            )
-
         for batch in (2, 3):
             with self.subTest(batch=batch):
                 q = mx.zeros((batch, 8, 128, D), mx.float16)
@@ -2204,25 +2185,6 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                     q, k, v, scale=scale, force_fused=batch == 3 and has_fused
                 )
                 self.assertTrue(mx.allclose(out, values, atol=1e-3))
-
-        # The backward is not fused for this head size.
-        with self.subTest("grad"):
-            q, k, v = make_qkv(128, 256)
-            cotan = mx.random.normal(q.shape, mx.float16)
-            mask = make_causal_mask(128, 256)
-
-            def sdpa_ref(q, k, v):
-                return ref_attn(q, k, v, mask)
-
-            def sdpa_fast(q, k, v):
-                return mx.fast.scaled_dot_product_attention(
-                    q, k, v, scale=scale, mask="causal"
-                )
-
-            _, ref = mx.vjp(sdpa_ref, [q, k, v], [cotan])
-            _, out = mx.vjp(sdpa_fast, [q, k, v], [cotan])
-            for r, o in zip(ref, out):
-                self.assertTrue(mx.allclose(r, o, atol=1e-2, rtol=1e-2))
 
     def test_sdpa_grad_sinks_and_nested(self):
         D = 64

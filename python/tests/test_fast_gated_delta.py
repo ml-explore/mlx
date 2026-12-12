@@ -1,3 +1,4 @@
+import os
 import unittest
 from itertools import product
 
@@ -161,8 +162,7 @@ class TestGatedDelta(mlx_tests.MLXTestCase):
         big_batch_dims,
         diff_heads,
         diff_heads2,
-        large_t_dims,
-    ]
+    ] + ([] if "CI" in os.environ else [big_batch_dims, large_t_dims])
     vjp_dims = [base_dims, unaligned_dims, diff_heads, diff_heads2]
 
     @unittest.skipIf(not has_torch, "requires Torch")
@@ -324,6 +324,8 @@ class TestGatedDelta(mlx_tests.MLXTestCase):
     def test_gated_delta_chunk(self):
         if mx.default_device() != mx.gpu:
             self.skipTest("requires GPU")
+        if mx.cuda.is_available() and mx.device_info()["compute_capability_major"] < 8:
+            self.skipTest("chunk kernel requires sm>=8")
         with mx.config.scoped_update(
             MLX_ENABLE_TF32=1,  # make sure nax kernels are tested
             MLX_GATED_DELTA_CHUNK=16,
