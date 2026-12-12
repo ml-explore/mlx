@@ -53,21 +53,15 @@ Dtype at_least_float(const Dtype& d) {
   return issubdtype(d, inexact) ? d : promote_types(d, float32);
 }
 
-Dtype real_dtype(const Dtype& d) {
-  return d == complex64 ? float32 : at_least_float(d);
-}
-
 inline array l2_norm(
     const array& a,
     const std::vector<int>& axis,
     bool keepdims,
     StreamOrDevice s) {
   if (issubdtype(a.dtype(), complexfloating)) {
-    auto abs_a = abs(a, s);
-    return sqrt(sum(multiply(abs_a, abs_a, s), axis, keepdims, s), s);
+    return sqrt(sum(multiply(abs(a, s), abs(a, s), s), axis, keepdims, s), s);
   } else {
-    auto a_float = astype(a, at_least_float(a.dtype()), s);
-    return sqrt(sum(square(a_float, s), axis, keepdims, s), s);
+    return sqrt(sum(square(a, s), axis, keepdims, s), s);
   }
 }
 
@@ -78,74 +72,54 @@ array vector_norm(
     bool keepdims /* = false */,
     StreamOrDevice s /* = {} */) {
   std::vector<int> ax;
-  if (!axis.has_value()) {
+  if (!axis) {
     ax.resize(a.ndim());
     std::iota(ax.begin(), ax.end(), 0);
   } else {
     ax = axis.value();
-    std::vector<bool> seen(a.ndim(), false);
-    for (auto& x : ax) {
-      x = normalize_axis_index(x, a.ndim(), "[linalg::vector_norm] ");
-      if (seen[x]) {
-        throw std::invalid_argument("[linalg::vector_norm] Duplicate axis.");
-      }
-      seen[x] = true;
-    }
   }
-
-  auto dtype = real_dtype(a.dtype());
+  auto dtype = a.dtype() == complex64 ? float32 : at_least_float(a.dtype());
+  auto x = issubdtype(a.dtype(), inexact) ? a : astype(a, dtype, s);
 
   if (ax.empty()) {
-    if (ord == 0.0) {
-      return astype(not_equal(a, array(0, a.dtype()), s), dtype, s);
-    }
-    return astype(abs(a, s), dtype, s);
+    return ord == 0.0
+        ? astype(not_equal(x, array(0, x.dtype()), s), dtype, s)
+        : astype(abs(x, s), dtype, s);
   }
-
-  bool has_zero_dim = false;
-  for (int x : ax) {
-    if (a.shape(x) == 0) {
-      has_zero_dim = true;
-      break;
-    }
-  }
-  if (has_zero_dim) {
-    Shape out_shape;
-    std::vector<bool> is_reduced(a.ndim(), false);
-    for (int x : ax) {
-      is_reduced[x] = true;
-    }
-    for (int i = 0; i < a.ndim(); ++i) {
-      if (is_reduced[i]) {
-        if (keepdims) {
+  for (int i : ax) {
+    if (a.shape(normalize_axis_index(i, a.ndim(), "[linalg::vector_norm] ")) == 0) {
+      Shape out_shape;
+      std::vector<bool> reduced(a.ndim(), false);
+      for (int r : ax) {
+        reduced[normalize_axis_index(r, a.ndim(), "[linalg::vector_norm] ")] = true;
+      }
+      for (int d = 0; d < a.ndim(); ++d) {
+        if (!reduced[d]) {
+          out_shape.push_back(a.shape(d));
+        } else if (keepdims) {
           out_shape.push_back(1);
         }
-      } else {
-        out_shape.push_back(a.shape(i));
       }
-    }
-    if (ord >= 0.0) {
-      return zeros(out_shape, dtype, s);
-    } else {
-      return full(out_shape, std::numeric_limits<float>::infinity(), dtype, s);
+      return ord >= 0.0
+          ? zeros(out_shape, dtype, s)
+          : full(out_shape, std::numeric_limits<float>::infinity(), dtype, s);
     }
   }
 
   if (ord == 0.0) {
     return astype(
-        sum(not_equal(a, array(0, a.dtype()), s), ax, keepdims, s), dtype, s);
+        sum(not_equal(x, array(0, x.dtype()), s), ax, keepdims, s), dtype, s);
   } else if (ord == 1.0) {
-    return astype(sum(abs(a, s), ax, keepdims, s), dtype, s);
+    return sum(abs(x, s), ax, keepdims, s);
   } else if (ord == 2.0) {
-    return l2_norm(a, ax, keepdims, s);
+    return l2_norm(x, ax, keepdims, s);
   } else if (ord == std::numeric_limits<double>::infinity()) {
-    return astype(max(abs(a, s), ax, keepdims, s), dtype, s);
+    return max(abs(x, s), ax, keepdims, s);
   } else if (ord == -std::numeric_limits<double>::infinity()) {
-    return astype(min(abs(a, s), ax, keepdims, s), dtype, s);
+    return min(abs(x, s), ax, keepdims, s);
   } else {
-    auto abs_a = astype(abs(a, s), dtype, s);
     return power(
-        sum(power(abs_a, array(ord, dtype), s), ax, keepdims, s),
+        sum(power(abs(x, s), array(ord, dtype), s), ax, keepdims, s),
         array(1.0 / ord, dtype),
         s);
   }
