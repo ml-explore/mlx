@@ -149,7 +149,7 @@ def average_gradients(
 
         # We can't group them if they have mixed types
         if not all(dt == dtypes[0] for dt in dtypes):
-            return average_gradients(gradients, group, 0)
+            return average_gradients(gradients, group, 0, communication_stream)
         # Gather the gradients in groups that are just above or equal to all_reduce_size
         grad_groups = _group_by_size(keys, sizes, dtypes[0].size, all_reduce_size)
 

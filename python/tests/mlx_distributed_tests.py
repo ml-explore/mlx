@@ -14,6 +14,7 @@ class MLXDistributedCommonTestCase(mlx_tests.MLXTestCase):
         original_all_sum = mx.distributed.all_sum
         n_calls = 0
         xtype = None
+        expected_stream = None
 
         def new_all_sum(x, **kwargs):
             nonlocal n_calls
@@ -22,6 +23,10 @@ class MLXDistributedCommonTestCase(mlx_tests.MLXTestCase):
             n_calls += 1
             if xtype is not None:
                 self.assertEqual(xtype, x.dtype)
+            if expected_stream is not None:
+                stream = kwargs.pop("stream", None)
+                self.assertIsNotNone(stream)
+                self.assertEqual(expected_stream, stream)
 
             return original_all_sum(x, **kwargs)
 
@@ -48,6 +53,22 @@ class MLXDistributedCommonTestCase(mlx_tests.MLXTestCase):
             self.assertEqual(len(new_grads), 10)
             self.assertTrue(all(mx.all(g == 1) for g in new_grads))
             self.assertEqual(n_calls, 10)
+
+            n_calls = 0
+            expected_stream = mx.new_stream(mx.default_device())
+            mixed_grads = [
+                mx.ones(10, dtype=mx.float32),
+                mx.ones(10, dtype=mx.float16),
+            ]
+            new_grads = average_gradients(
+                mixed_grads, communication_stream=expected_stream
+            )
+            mx.eval(new_grads)
+            self.assertEqual(len(new_grads), 2)
+            self.assertEqual(new_grads[0].dtype, mx.float32)
+            self.assertEqual(new_grads[1].dtype, mx.float16)
+            self.assertTrue(all(mx.all(g == 1) for g in new_grads))
+            self.assertEqual(n_calls, 2)
 
         finally:
             mx.distributed.all_sum = original_all_sum
