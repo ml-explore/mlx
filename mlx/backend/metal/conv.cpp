@@ -145,7 +145,8 @@ void explicit_gemm_conv_ND_gpu(
   int max_rows = max_unfold_rows(d, row_bytes, implicit_M);
 
   array in_unfolded({max_rows, implicit_K}, in.dtype(), nullptr, {});
-  in_unfolded.set_data(allocator::malloc(in_unfolded.nbytes()));
+  in_unfolded.set_data(
+      metal::get_command_encoder(s).malloc(in_unfolded.nbytes()));
 
   for (int row_offset = 0; row_offset < implicit_M; row_offset += max_rows) {
     int tile_rows = std::min(max_rows, implicit_M - row_offset);
@@ -251,7 +252,8 @@ void explicit_gemm_conv_group_ND_gpu(
   int max_rows = max_unfold_rows(d, row_bytes, implicit_M);
 
   array in_unfolded({max_rows, implicit_K * groups}, in.dtype(), nullptr, {});
-  in_unfolded.set_data(allocator::malloc(in_unfolded.nbytes()));
+  in_unfolded.set_data(
+      metal::get_command_encoder(s).malloc(in_unfolded.nbytes()));
 
   for (int row_offset = 0; row_offset < implicit_M; row_offset += max_rows) {
     int tile_rows = std::min(max_rows, implicit_M - row_offset);
@@ -797,7 +799,8 @@ void pad_and_slice_conv_3D_gpu(
   auto oshape = out.shape();
   oshape.back() += extra_o;
   array intermediate(oshape, out.dtype(), nullptr, {});
-  intermediate.set_data(allocator::malloc(intermediate.nbytes()));
+  intermediate.set_data(
+      metal::get_command_encoder(s).malloc(intermediate.nbytes()));
 
   // Actually pad and conv
   array in = pad_array(in_pre, 0, extra_c);
@@ -974,7 +977,8 @@ void stride_two_conv_transpose_3D_gpu(
     in_matrix.copy_shared_buffer(in, {C, 1}, in.flags(), in.data_size());
 
     array phase_out({M, O}, out.dtype(), nullptr, {});
-    phase_out.set_data(allocator::malloc(phase_out.nbytes()));
+    phase_out.set_data(
+        metal::get_command_encoder(s).malloc(phase_out.nbytes()));
 
     std::vector<array> gemm_copies;
     steel_matmul(
@@ -1049,7 +1053,7 @@ void dispatch_conv_3D_gpu(
   }
 
   // Allocate the output and ensure contiguous inputs
-  out.set_data(allocator::malloc(out.nbytes()));
+  out.set_data(metal::get_command_encoder(s).malloc(out.nbytes()));
   auto in = ensure_row_contiguous(in_pre, d, s);
   auto wt = ensure_row_contiguous(wt_pre, d, s);
 
@@ -1101,7 +1105,7 @@ void winograd_conv_2D_gpu(
   // Do filter transform.
   Shape filt_wg_shape = {8 * 8, conv_params.C, conv_params.O};
   array filt_wg(std::move(filt_wg_shape), wt.dtype(), nullptr, {});
-  filt_wg.set_data(allocator::malloc(filt_wg.nbytes()));
+  filt_wg.set_data(metal::get_command_encoder(s).malloc(filt_wg.nbytes()));
   copies_w.push_back(filt_wg);
   {
     int bc = 32;
@@ -1132,11 +1136,11 @@ void winograd_conv_2D_gpu(
 
   // Scratch space reused by every batch tile.
   array inp_wg({8 * 8, n_step * tiles_per_n, C_c}, in.dtype(), nullptr, {});
-  inp_wg.set_data(allocator::malloc(inp_wg.nbytes()));
+  inp_wg.set_data(metal::get_command_encoder(s).malloc(inp_wg.nbytes()));
   copies_w.push_back(inp_wg);
 
   array out_wg({8 * 8, n_step * tiles_per_n, O_c}, in.dtype(), nullptr, {});
-  out_wg.set_data(allocator::malloc(out_wg.nbytes()));
+  out_wg.set_data(metal::get_command_encoder(s).malloc(out_wg.nbytes()));
   copies_w.push_back(out_wg);
 
   array in_padded({n_step, padded_h, padded_w, C_c}, in.dtype(), nullptr, {});
@@ -1559,7 +1563,7 @@ void conv_1D_gpu(
     bool flip,
     std::vector<array>& copies) {
   // Allocate space and ensure weights are contiguous
-  out.set_data(allocator::malloc(out.nbytes()));
+  out.set_data(metal::get_command_encoder(s).malloc(out.nbytes()));
   auto in = ensure_row_contiguous(in_pre, d, s);
   auto wt = ensure_row_contiguous(wt_pre, d, s);
 
@@ -1650,7 +1654,7 @@ void conv_2D_gpu(
     bool flip,
     std::vector<array>& copies) {
   // Allocate space and ensure weights are contiguous
-  out.set_data(allocator::malloc(out.nbytes()));
+  out.set_data(metal::get_command_encoder(s).malloc(out.nbytes()));
   auto in = ensure_row_contiguous(in_pre, d, s);
   auto wt = ensure_row_contiguous(wt_pre, d, s);
 

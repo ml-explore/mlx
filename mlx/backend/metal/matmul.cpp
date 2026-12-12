@@ -566,7 +566,7 @@ void steel_gemm_splitk_axpby(
       issubdtype(out.dtype(), complexfloating) ? complex64 : float32,
       nullptr,
       {});
-  C_split.set_data(allocator::malloc(C_split.nbytes()));
+  C_split.set_data(metal::get_command_encoder(s).malloc(C_split.nbytes()));
   copies.push_back(C_split);
 
   bool mn_aligned = M % bm == 0 && N % bn == 0;
@@ -753,7 +753,7 @@ void steel_gemm_splitk_axpby_nax(
   const int split_k_partition_stride = M * N;
 
   array C_split({split_k_partitions, M, N}, float32, nullptr, {});
-  C_split.set_data(allocator::malloc(C_split.nbytes()));
+  C_split.set_data(metal::get_command_encoder(s).malloc(C_split.nbytes()));
   copies.push_back(C_split);
 
   const bool align_M = (M % bm) == 0;
@@ -1179,7 +1179,7 @@ void dot_product(
   int blocks = (threads + thread_group_size - 1) / thread_group_size;
 
   array partials({blocks}, float32, nullptr, {});
-  partials.set_data(allocator::malloc(partials.nbytes()));
+  partials.set_data(metal::get_command_encoder(s).malloc(partials.nbytes()));
   copies.push_back(partials);
   compute_encoder.set_compute_pipeline_state(kernel);
   compute_encoder.set_input_array(a, 0);
@@ -1191,7 +1191,8 @@ void dot_product(
       MTL::Size(thread_group_size, 1, 1));
 
   array tempResult(out.shape(), float32, nullptr, {});
-  tempResult.set_data(allocator::malloc(tempResult.nbytes()));
+  tempResult.set_data(
+      metal::get_command_encoder(s).malloc(tempResult.nbytes()));
   copies.push_back(tempResult);
   all_reduce_dispatch(partials, tempResult, "sum", compute_encoder, d, s);
   copy_gpu(tempResult, out, CopyType::Scalar, s);
@@ -1595,7 +1596,7 @@ void Matmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     return;
   }
 
-  out.set_data(allocator::malloc(out.nbytes()));
+  out.set_data(metal::get_command_encoder(stream()).malloc(out.nbytes()));
 
   /////////////////////////////////////////////////////////////////////////////
   // Init checks and prep
@@ -1727,7 +1728,7 @@ void AddMM::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   // Return 0s if either input is empty
   if (out.size() == 0) {
-    out.set_data(allocator::malloc(out.nbytes()));
+    out.set_data(metal::get_command_encoder(stream()).malloc(out.nbytes()));
     return;
   }
 
@@ -1752,7 +1753,7 @@ void AddMM::eval_gpu(const std::vector<array>& inputs, array& out) {
     return;
   }
 
-  out.set_data(allocator::malloc(out.nbytes()));
+  out.set_data(metal::get_command_encoder(stream()).malloc(out.nbytes()));
 
   auto& a_pre = inputs[0];
   auto& b_pre = inputs[1];
@@ -1905,7 +1906,7 @@ void BlockMaskedMM::eval_gpu(const std::vector<array>& inputs, array& out) {
     return;
   }
 
-  out.set_data(allocator::malloc(out.nbytes()));
+  out.set_data(metal::get_command_encoder(stream()).malloc(out.nbytes()));
 
   /////////////////////////////////////////////////////////////////////////////
   // Init checks and prep
@@ -2277,7 +2278,7 @@ array gather_mm_offsets(
     metal::Device& d,
     const Stream& s) {
   array offsets({num_groups}, int32, nullptr, {});
-  offsets.set_data(allocator::malloc(offsets.nbytes()));
+  offsets.set_data(metal::get_command_encoder(s).malloc(offsets.nbytes()));
   auto& compute_encoder = metal::get_command_encoder(s);
   auto kernel = d.get_kernel("gather_mm_offsets");
   compute_encoder.set_compute_pipeline_state(kernel);
@@ -2982,7 +2983,7 @@ void GatherMM::eval_gpu(const std::vector<array>& inputs, array& out) {
     return;
   }
 
-  out.set_data(allocator::malloc(out.nbytes()));
+  out.set_data(metal::get_command_encoder(stream()).malloc(out.nbytes()));
 
   // Extract shapes from inputs.
   int M = a.shape(-2);
@@ -3211,7 +3212,7 @@ void SegmentedMM::eval_gpu(const std::vector<array>& inputs, array& out) {
     return;
   }
 
-  out.set_data(allocator::malloc(out.nbytes()));
+  out.set_data(metal::get_command_encoder(stream()).malloc(out.nbytes()));
 
   // Extract shapes from inputs.
   int M = a.shape(-2);

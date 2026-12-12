@@ -423,7 +423,10 @@ void Compiled::eval_gpu(
     compute_encoder.set_vector_bytes(in_strides, cnt++);
   }
 
-  compiled_allocate_outputs(inputs, outputs, is_constant_, contiguous);
+  compiled_allocate_outputs(
+      inputs, outputs, is_constant_, contiguous, [&](size_t size) {
+        return compute_encoder.malloc(size);
+      });
 
   // Put the outputs in
   for (auto& x : outputs) {
