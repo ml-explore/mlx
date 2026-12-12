@@ -556,6 +556,10 @@ void init_array(nb::module_& m) {
           [](const mx::array& a) {
             // See
             // https://github.com/dmlc/dlpack/blob/5c210da409e7f1e51ddf445134a4376fdbd70d7d/include/dlpack/dlpack.h#L74
+            if (a.buffer().host_wrapped()) {
+              // Caller-owned host memory is a CPU buffer.
+              return nb::make_tuple(1, 0);
+            }
             if (mx::metal::is_available()) {
               return nb::make_tuple(8, 0);
             } else {

@@ -209,6 +209,9 @@ std::optional<mx::array> cpu_nd_array_to_mlx_no_copy(
   if (buf.ptr() == nullptr) {
     return std::nullopt;
   }
+  // Mark the buffer as caller-owned host memory. It is wrapped in an MTLBuffer
+  // for kernel access, but DLPack export must still report the CPU device.
+  buf = mx::allocator::Buffer(buf.ptr(), /*host_wrapped=*/true);
 
   auto byte_offset = nd_array.byte_offset();
   mx::array out(shape, dst_dtype, nullptr, {});
@@ -341,6 +344,12 @@ nb::ndarray<NDParams...> mlx_to_nd_array(
       ? std::tuple{nb::device::metal::value, 0}
       : std::tuple{nb::device::cpu::value, 0};
   auto [device_type, device_id] = dl_device.value_or(default_device);
+  if (a.buffer().host_wrapped()) {
+    // The array wraps caller-owned host memory, so it is a CPU buffer even
+    // though the Metal allocator wrapped it in an MTLBuffer.
+    device_type = nb::device::cpu::value;
+    device_id = 0;
+  }
 
   if (device_type == nb::device::cuda::value ||
       device_type == nb::device::cuda_managed::value) {

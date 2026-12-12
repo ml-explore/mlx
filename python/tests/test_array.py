@@ -2525,6 +2525,17 @@ class TestArray(mlx_tests.MLXTestCase):
         else:
             self.assertEqual(y.tolist(), [10.0, 11.0, 12.0])
 
+    def test_from_dlpack_cpu_reports_cpu_device(self):
+        # A CPU DLPack buffer is wrapped for kernel access but stays a CPU
+        # buffer for export. Reporting Metal here would hand consumers a
+        # Metal array that aliases caller-owned host memory.
+        x = np.arange(3, dtype=np.float32)
+        y = mx.from_dlpack(x)
+        self.assertEqual(y.__dlpack_device__(), (1, 0))
+
+        z = np.from_dlpack(y)
+        np.testing.assert_array_equal(z, x)
+
     def test_dlpack_cpu_dtype_mapping(self):
         class CpuDLPack:
             def __init__(self, array):
