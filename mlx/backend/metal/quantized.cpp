@@ -1126,7 +1126,10 @@ void qmm_nax(
 
 // qmm_int_nax needs about 1.5 output tiles per GPU core (the K split fills the
 // rest), and groups of 64 or more values. Otherwise the fp routes are as fast
-// or faster.
+// or faster. Restrict to bfloat16 because affine_quantize_rows stores group
+// means in T hi/lo parts; float16 has only 5 exponent bits (dividing small
+// normal inputs by group_size loses precision in subnormals/zero), while
+// bfloat16 covers ~1e-38..3.4e38.
 bool use_qmm_int_nax(
     const array& x,
     int M,
@@ -1136,8 +1139,8 @@ bool use_qmm_int_nax(
     int bits) {
   if (!config::get("MLX_ENABLE_INT8_QMM", 1) || !metal::is_nax_available() ||
       (bits != 4 && bits != 6 && bits != 8) || (group_size < 64) ||
-      (x.dtype() != float16 && x.dtype() != bfloat16) || (K % 64 != 0) ||
-      (N % 64 != 0) || (x.offset() % 16 != 0)) {
+      (x.dtype() != bfloat16) || (K % 64 != 0) || (N % 64 != 0) ||
+      (x.offset() % 16 != 0)) {
     return false;
   }
   int cores = metal::gpu_core_count();
@@ -1146,7 +1149,7 @@ bool use_qmm_int_nax(
 }
 
 // Quantizes the groups of x to signed 8 bits for qmm_int_nax. Returns the
-// values and, for each group, the scale and the sum of the dequantized values.
+// values and, for each group, the scale and the mean of the dequantized values.
 // The rows are padded to a multiple of row_align.
 std::pair<array, array> quantize_rows_int8(
     const array& x,
