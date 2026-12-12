@@ -3521,6 +3521,123 @@ class TestOps(mlx_tests.MLXTestCase):
         with self.assertRaises(ValueError):
             mx.searchsorted(mx.array([1.0, 2.0]), mx.array([1.0]), side="middle")
 
+        # sorter support (keyword and positional)
+        unsorted = mx.array([4, 1, 2, 2], mx.float32)
+        sorter = mx.argsort(unsorted)
+        v = mx.array([0, 1, 2, 3, 5], mx.float32)
+        expect(mx.searchsorted(unsorted, v, sorter=sorter), [0, 0, 1, 3, 4])
+        expect(
+            mx.searchsorted(unsorted, v, side="right", sorter=sorter),
+            [0, 1, 3, 3, 4],
+        )
+        expect(mx.searchsorted(unsorted, v, "right", sorter), [0, 1, 3, 3, 4])
+        # empty with empty sorter
+        expect(
+            mx.searchsorted(
+                mx.array([], mx.float32),
+                mx.array([1.0]),
+                sorter=mx.array([], mx.int32),
+            ),
+            [0],
+        )
+        self.assertEqual(
+            mx.searchsorted(
+                mx.array([], mx.float32),
+                mx.array([], mx.float32),
+                sorter=mx.array([], mx.int32),
+            ).size,
+            0,
+        )
+        # vmap over values with sorter
+        out = mx.vmap(lambda x: mx.searchsorted(unsorted, x, sorter=sorter))(
+            mx.array([[0.0, 2.0], [3.0, 5.0]])
+        )
+        self.assertTrue(
+            mx.array_equal(
+                out,
+                mx.searchsorted(
+                    unsorted, mx.array([[0.0, 2.0], [3.0, 5.0]]), sorter=sorter
+                ),
+            )
+        )
+        # scalar values (with and without sorter)
+        out = mx.searchsorted(mx.array([1, 2, 2, 4], mx.int32), 2)
+        self.assertEqual(out.shape, ())
+        self.assertEqual(out.dtype, mx.uint32)
+        self.assertEqual(out.item(), 1)
+        out = mx.searchsorted(unsorted, 2.0, side="right", sorter=sorter)
+        self.assertEqual(out.shape, ())
+        self.assertEqual(out.item(), 3)
+        # int sequence with float scalar promotes rather than truncating
+        out = mx.searchsorted(mx.array([1, 3, 4, 7], mx.int32), 4.5)
+        self.assertEqual(out.item(), 3)
+        # narrow/unsigned integer sequences with out-of-range and large Python scalars
+        self.assertEqual(mx.searchsorted(mx.array([1, 2, 3], mx.uint8), -1).item(), 0)
+        self.assertEqual(mx.searchsorted(mx.array([1, 2, 3], mx.uint8), 256).item(), 3)
+        self.assertEqual(mx.searchsorted(mx.array([1, 2, 3], mx.uint64), -1).item(), 0)
+        self.assertEqual(
+            mx.searchsorted(mx.array([2**24, 2**24 + 1], mx.uint64), 2**24 + 1).item(),
+            1,
+        )
+        self.assertEqual(
+            mx.searchsorted(mx.array([2**60, 2**60 + 1], mx.uint64), 2**60 + 1).item(),
+            1,
+        )
+        self.assertEqual(
+            mx.searchsorted(mx.array([2**60, 2**60 + 1], mx.int64), 2**60 + 1).item(),
+            1,
+        )
+        self.assertEqual(
+            mx.searchsorted(mx.array([1, 2, 3], mx.uint64), 2**64).item(), 3
+        )
+        self.assertEqual(
+            mx.searchsorted(mx.array([1, 2, 3], mx.int64), -(2**64)).item(), 0
+        )
+        # non-int32 sorter dtypes
+        expect(
+            mx.searchsorted(unsorted, v, sorter=sorter.astype(mx.uint64)),
+            [0, 0, 1, 3, 4],
+        )
+        expect(
+            mx.searchsorted(unsorted, v, sorter=sorter.astype(mx.int8)),
+            [0, 0, 1, 3, 4],
+        )
+        # float16 sequence with Python float preserves precision/range
+        self.assertEqual(
+            mx.searchsorted(
+                mx.array([1.0, 2.0, float("inf")], mx.float16), 1.0001
+            ).item(),
+            1,
+        )
+        self.assertEqual(
+            mx.searchsorted(
+                mx.array([1.0, 2.0, float("inf")], mx.float16),
+                100000.0,
+                side="right",
+            ).item(),
+            2,
+        )
+        # NumPy ndarray values keep their own dtype before promotion
+        expect(
+            mx.searchsorted(mx.array([1, 3, 4, 7], mx.int32), np.array([4.5])),
+            [3],
+        )
+        expect(
+            mx.searchsorted(mx.array([1, 2, 3], mx.uint8), np.array([-1])),
+            [0],
+        )
+        # invalid sorter
+        with self.assertRaises(ValueError):
+            mx.searchsorted(unsorted, v, sorter=mx.zeros((2, 2), mx.int32))
+        with self.assertRaises(ValueError):
+            mx.searchsorted(unsorted, v, sorter=mx.array(0, mx.int32))
+        with self.assertRaises(ValueError):
+            mx.searchsorted(unsorted, v, sorter=mx.array([0.0, 1.0, 2.0, 3.0]))
+        with self.assertRaises(ValueError):
+            mx.searchsorted(unsorted, v, sorter=mx.array([True, False, True, False]))
+        with self.assertRaises(ValueError):
+            mx.searchsorted(unsorted, v, sorter=mx.array([0, 1, 2], mx.int32))
+
     def test_unique(self):
         def expect(out, want):
             self.assertTrue(mx.array_equal(out, mx.array(want)), f"got {out}")

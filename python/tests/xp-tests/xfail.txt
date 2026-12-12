@@ -110,8 +110,6 @@ array_api_tests/test_signatures.py::test_func_signature[std]
 array_api_tests/test_signatures.py::test_func_signature[sum]
 ### Missing argument `correction`
 array_api_tests/test_signatures.py::test_func_signature[var]
-### Missing argument `sorter`
-array_api_tests/test_signatures.py::test_func_signature[searchsorted]
 ### Missing argument `device`
 array_api_tests/test_signatures.py::test_func_signature[asarray]
 ### Missing argument `device`
@@ -202,13 +200,11 @@ array_api_tests/test_data_type_functions.py::test_can_cast
 
 
 # test_searching_functions.py
-## Missing arguments
-### Missing argument `sorter`
+## Other failures
+### Returns uint32 instead of default indexing dtype int32
 array_api_tests/test_searching_functions.py::test_searchsorted
-### Missing argument `sorter`
 array_api_tests/test_searching_functions.py::test_searchsorted_with_scalars
 
-## Other failures
 ### returns uint32 indices instead of the required default signed integer dtype
 array_api_tests/test_searching_functions.py::test_argmax
 ### returns uint32 indices instead of the required default signed integer dtype
