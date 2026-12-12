@@ -997,27 +997,7 @@ void Reduce::eval_gpu(const std::vector<array>& inputs, array& out) {
   // and metal will complain o/w
   size_t min_bytes = std::max(out.nbytes(), 4ul);
   out.set_data(allocator::malloc(min_bytes));
-  std::string op_name;
-  switch (reduce_type_) {
-    case Reduce::And:
-      op_name = "and";
-      break;
-    case Reduce::Or:
-      op_name = "or";
-      break;
-    case Reduce::Sum:
-      op_name = "sum";
-      break;
-    case Reduce::Prod:
-      op_name = "prod";
-      break;
-    case Reduce::Min:
-      op_name = out.dtype() == bool_ ? "and" : "min";
-      break;
-    case Reduce::Max:
-      op_name = out.dtype() == bool_ ? "or" : "max";
-      break;
-  }
+  auto op_name = reduce_op_name(reduce_type_, out.dtype());
 
   // Initialize output
   auto& s = stream();

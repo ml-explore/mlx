@@ -145,6 +145,11 @@ std::vector<Shape> Compiled::output_shapes(const std::vector<array>& inputs) {
   for (auto& in : inputs) {
     out_shape = broadcast_shapes(out_shape, in.shape());
   }
+  if (auto r = dynamic_cast<const Reduce*>(&tape_.back().primitive())) {
+    for (auto ax : r->state().second) {
+      out_shape[ax] = 1;
+    }
+  }
   // All outputs have the same shape
   return std::vector<Shape>(outputs_.size(), out_shape);
 }
