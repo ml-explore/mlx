@@ -42,8 +42,15 @@ struct is_container<
     std::void_t<typename T::value_type, typename T::iterator>>
     : std::true_type {};
 
-inline std::pair<int, int64_t> buffer_size_from_message(int64_t msg) {
+inline bool supports_large_rdma_buffers() {
   if (__builtin_available(macOS 26.3, iOS 26.3, tvOS 26.3, visionOS 26.3, *)) {
+    return true;
+  }
+  return false;
+}
+
+inline std::pair<int, int64_t> buffer_size_from_message(int64_t msg) {
+  if (supports_large_rdma_buffers()) {
     for (int k = BUFFER_SIZES - 1; k > 0; k--) {
       if (msg >= FRAME_SIZE * (1 << k)) {
         return {k, FRAME_SIZE * (1 << k)};
@@ -128,9 +135,17 @@ class SharedBuffer {
   }
 
   ibv_sge to_scatter_gather_entry(ibv_pd* protection_domain) const {
+    return to_scatter_gather_entry(protection_domain, num_bytes_);
+  }
+
+  ibv_sge to_scatter_gather_entry(ibv_pd* protection_domain, size_t n_bytes)
+      const {
+    if (n_bytes > num_bytes_) {
+      throw std::runtime_error("[jaccl] Transfer length exceeds buffer size");
+    }
     ibv_sge entry;
     entry.addr = reinterpret_cast<uintptr_t>(data_);
-    entry.length = size();
+    entry.length = static_cast<uint32_t>(n_bytes);
     entry.lkey = local_key(protection_domain);
     return entry;
   }
@@ -199,11 +214,18 @@ struct Connection {
   }
 
   void post_send(const SharedBuffer& buff, uint64_t work_request_id) {
+    post_send(buff, buff.size(), work_request_id);
+  }
+
+  void post_send(
+      const SharedBuffer& buff,
+      size_t n_bytes,
+      uint64_t work_request_id) {
     throw_if_failed();
 
     ibv_send_wr work_request, *bad_work_request;
 
-    auto entry = buff.to_scatter_gather_entry(protection_domain);
+    auto entry = buff.to_scatter_gather_entry(protection_domain, n_bytes);
     work_request.wr_id = work_request_id;
     work_request.sg_list = &entry;
     work_request.num_sge = 1;
@@ -219,11 +241,18 @@ struct Connection {
   }
 
   void post_recv(const SharedBuffer& buff, uint64_t work_request_id) {
+    post_recv(buff, buff.size(), work_request_id);
+  }
+
+  void post_recv(
+      const SharedBuffer& buff,
+      size_t n_bytes,
+      uint64_t work_request_id) {
     throw_if_failed();
 
     ibv_recv_wr work_request, *bad_work_request;
 
-    auto entry = buff.to_scatter_gather_entry(protection_domain);
+    auto entry = buff.to_scatter_gather_entry(protection_domain, n_bytes);
     work_request.wr_id = work_request_id;
     work_request.sg_list = &entry;
     work_request.num_sge = 1;
