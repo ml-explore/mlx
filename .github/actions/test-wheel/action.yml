@@ -47,7 +47,7 @@ runs:
           exit 1
         fi
         if ${{ inputs.toolkit == 'cpu' }} ; then
-          uv run pytest -n 4 || uv run pytest --last-failed
+          uv run pytest --durations=10 -n 4 || uv run pytest --last-failed
         else
-          uv run pytest
+          uv run pytest --durations=10 --maxfail=2
         fi
