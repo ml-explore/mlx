@@ -9,6 +9,133 @@ import numpy as np
 
 
 class TestLinalg(mlx_tests.MLXTestCase):
+    def test_vector_norm(self):
+        ords = [0, 1, 2, 3, 0.5, -1, -2, float("inf"), -float("inf")]
+
+        # Shapes, axes, keepdims, ords across float32 and float16
+        cases = [
+            ((), [None, ()]),
+            ((4,), [None, 0, -1, ()]),
+            ((2, 3), [None, 0, 1, -1, (0, 1), ()]),
+            ((2, 3, 4), [None, 1, -1, (0, 2), (0, 1, 2)]),
+        ]
+        for dtype_mx, dtype_np, tol in [
+            (mx.float32, np.float32, 1e-5),
+            (mx.float16, np.float16, 1e-2),
+        ]:
+            for shape, axes_list in cases:
+                n = math.prod(shape)
+                x_np = (
+                    np.arange(1, n + 1, dtype=dtype_np).reshape(shape) / max(n, 1)
+                    if n > 0
+                    else np.array(2.5, dtype=dtype_np)
+                )
+                if shape == ():
+                    x_np = np.array(-2.5, dtype=dtype_np)
+                x_mx = mx.array(x_np)
+                for axis in axes_list:
+                    for keepdims in [False, True]:
+                        for o in ords:
+                            with self.subTest(
+                                dtype=dtype_mx,
+                                shape=shape,
+                                axis=axis,
+                                keepdims=keepdims,
+                                ord=o,
+                            ):
+                                out_mx = mx.linalg.vector_norm(
+                                    x_mx, axis=axis, keepdims=keepdims, ord=o
+                                )
+                                out_np = np.linalg.vector_norm(
+                                    x_np, axis=axis, keepdims=keepdims, ord=o
+                                )
+                                self.assertEqual(out_mx.dtype, dtype_mx)
+                                self.assertEqual(out_mx.shape, out_np.shape)
+                                self.assertTrue(
+                                    np.allclose(out_np, out_mx, atol=tol, rtol=tol)
+                                )
+
+        # bfloat16 check
+        x_np = np.arange(1, 7, dtype=np.float32).reshape(2, 3) / 2.0
+        x_bf16 = mx.array(x_np, dtype=mx.bfloat16)
+        for o in ords:
+            for axis in [None, -1, (0, 1)]:
+                out_mx = mx.linalg.vector_norm(x_bf16, axis=axis, ord=o)
+                out_np = np.linalg.vector_norm(
+                    np.array(x_bf16.astype(mx.float32)), axis=axis, ord=o
+                )
+                self.assertEqual(out_mx.dtype, mx.bfloat16)
+                self.assertEqual(out_mx.shape, out_np.shape)
+                self.assertTrue(
+                    np.allclose(out_np, out_mx.astype(mx.float32), atol=2e-2, rtol=2e-2)
+                )
+
+        # complex64 -> float32
+        x_c = np.array([[1 + 2j, -3 + 4j], [0 - 1j, 2 - 2j]], dtype=np.complex64)
+        x_mx_c = mx.array(x_c)
+        for axis in [None, 0, -1, (0, 1)]:
+            for keepdims in [False, True]:
+                for o in ords:
+                    out_mx = mx.linalg.vector_norm(
+                        x_mx_c, axis=axis, keepdims=keepdims, ord=o
+                    )
+                    out_np = np.linalg.vector_norm(
+                        x_c, axis=axis, keepdims=keepdims, ord=o
+                    )
+                    self.assertEqual(out_mx.dtype, mx.float32)
+                    self.assertEqual(out_mx.shape, out_np.shape)
+                    self.assertTrue(np.allclose(out_np, out_mx, atol=1e-5, rtol=1e-5))
+
+        # Empty shapes
+        for shape, axis, keepdims, expected_shape in [
+            ((0,), None, False, ()),
+            ((0,), None, True, (1,)),
+            ((2, 0), -1, False, (2,)),
+            ((2, 0), -1, True, (2, 1)),
+            ((2, 0), None, False, ()),
+        ]:
+            x_empty = mx.zeros(shape, dtype=mx.float32)
+            for o in ords:
+                out_mx = mx.linalg.vector_norm(
+                    x_empty, axis=axis, keepdims=keepdims, ord=o
+                )
+                self.assertEqual(out_mx.shape, expected_shape)
+                self.assertEqual(out_mx.dtype, mx.float32)
+                expected_val = 0.0 if o >= 0 else float("inf")
+                self.assertTrue(
+                    np.array_equal(
+                        np.array(out_mx),
+                        np.full(expected_shape, expected_val, dtype=np.float32),
+                    )
+                )
+
+        # NaN and inf handling
+        x_nan = mx.array([0.0, float("nan"), 2.0], dtype=mx.float32)
+        for o in [1, 2, -1, -2, float("inf"), -float("inf")]:
+            with self.subTest(nan_ord=o):
+                self.assertTrue(mx.isnan(mx.linalg.vector_norm(x_nan, ord=o)).item())
+
+        x_inf_np = np.array([1.0, float("inf"), 2.0], dtype=np.float32)
+        x_inf_mx = mx.array(x_inf_np)
+        for o in [0, 1, 2, -1, -2, float("inf"), -float("inf")]:
+            with self.subTest(inf_ord=o):
+                out_mx = mx.linalg.vector_norm(x_inf_mx, ord=o)
+                out_np = np.linalg.vector_norm(x_inf_np, ord=o)
+                self.assertTrue(
+                    np.allclose(out_np, out_mx, atol=1e-5, rtol=1e-5, equal_nan=True)
+                )
+
+        # Invalid and duplicate axes
+        x = mx.ones((2, 3))
+        with self.assertRaises(IndexError):
+            mx.linalg.vector_norm(x, axis=2)
+        with self.assertRaises(IndexError):
+            mx.linalg.vector_norm(x, axis=-3)
+        with self.assertRaises(ValueError):
+            mx.linalg.vector_norm(x, axis=(0, 0))
+        with self.assertRaises(ValueError):
+            mx.linalg.vector_norm(x, axis=(1, -1))
+
     def test_norm(self):
         vector_ords = [None, 0.5, 0, 1, 2, 3, -1, float("inf"), -float("inf")]
         matrix_ords = [None, "fro", "nuc", -1, 1, -2, 2, float("inf"), -float("inf")]

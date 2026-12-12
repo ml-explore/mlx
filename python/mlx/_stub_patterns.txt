@@ -38,6 +38,7 @@ mlx.core.fast.__prefix__:
 
 mlx.core.linalg.__prefix__:
   from mlx.core import array, StreamOrDevice
+  from collections.abc import Sequence
 
 mlx.core.random.__prefix__:
   from mlx.core import array, Dtype, StreamOrDevice, scalar, float32, int32
