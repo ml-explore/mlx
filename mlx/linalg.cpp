@@ -91,7 +91,11 @@ array vector_norm(
       Shape out_shape;
       std::vector<bool> reduced(a.ndim(), false);
       for (int r : ax) {
-        reduced[normalize_axis_index(r, a.ndim(), "[linalg::vector_norm] ")] = true;
+        int idx = normalize_axis_index(r, a.ndim(), "[linalg::vector_norm] ");
+        if (reduced[idx]) {
+          throw std::invalid_argument("[linalg::vector_norm] Duplicate axis.");
+        }
+        reduced[idx] = true;
       }
       for (int d = 0; d < a.ndim(); ++d) {
         if (!reduced[d]) {
