@@ -1179,3 +1179,47 @@ TEST_CASE("test compile recompute") {
 
   check_close(outs, mlp_train_step({w1, w2, x, step}));
 }
+
+TEST_CASE("test simplify merge swap") {
+  auto x = array({1.0f, 2.0f});
+
+  // No-op removal orders parents_map[y] as [b, a, c] with tape_order a < b < c.
+  auto small_fun = [](const std::vector<array>& inputs) -> std::vector<array> {
+    auto y = sin(inputs[0]);
+    auto a = sin(stop_gradient(y));
+    auto b = sin(y);
+    auto c = sin(stop_gradient(y));
+    return {(a + b) + c};
+  };
+
+  // Same pattern with >100 parents of y to exercise the dst_map hash branch.
+  auto large_fun = [](const std::vector<array>& inputs) -> std::vector<array> {
+    auto y = sin(inputs[0]);
+    auto a = sin(stop_gradient(y));
+    auto b = sin(y);
+    auto c = sin(stop_gradient(y));
+    auto extra = y + array(1.0f);
+    for (int i = 2; i <= 105; ++i) {
+      extra = extra + (y + array(static_cast<float>(i)));
+    }
+    return {(a + b) + c, extra};
+  };
+
+  set_compile_mode(CompileMode::no_fuse);
+  {
+    auto out = compile(small_fun)({x})[0];
+    auto ab = out.inputs()[0];
+    CHECK_EQ(ab.inputs()[0].id(), ab.inputs()[1].id());
+    CHECK_EQ(ab.inputs()[0].id(), out.inputs()[1].id());
+  }
+  {
+    auto outs = compile(large_fun)({x});
+    auto ab = outs[0].inputs()[0];
+    CHECK_EQ(ab.inputs()[0].id(), ab.inputs()[1].id());
+    CHECK_EQ(ab.inputs()[0].id(), outs[0].inputs()[1].id());
+  }
+  set_compile_mode(CompileMode::enabled);
+
+  check_close(compile(small_fun)({x}), small_fun({x}));
+  check_close(compile(large_fun)({x}), large_fun({x}));
+}
