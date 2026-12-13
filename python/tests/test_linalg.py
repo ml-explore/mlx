@@ -1032,6 +1032,35 @@ class TestLinalg(mlx_tests.MLXTestCase):
         with self.assertRaises(ValueError):
             mx.linalg.slogdet(mx.eye(4).astype(mx.complex64), stream=mx.cpu)
 
+    def test_diagonal(self):
+        a = mx.arange(24).reshape(2, 3, 4)
+        for offset in (0, 1, -1, 5, -5):
+            result = mx.linalg.diagonal(a, offset=offset)
+            expected = np.linalg.diagonal(np.asarray(a), offset=offset)
+            self.assertEqual(result.shape, expected.shape)
+            self.assertTrue(np.allclose(result, expected))
+
+        with self.assertRaises(TypeError):
+            mx.linalg.diagonal(a, 1)
+
+    def test_trace(self):
+        a = mx.arange(24).reshape(2, 3, 4)
+        for offset in (0, 1, -1, 5, -5):
+            result = mx.linalg.trace(a, offset=offset)
+            expected = np.linalg.trace(np.asarray(a), offset=offset)
+            self.assertEqual(result.shape, expected.shape)
+            self.assertTrue(np.allclose(result, expected))
+
+        result = mx.linalg.trace(a, dtype=mx.float32)
+        expected = np.linalg.trace(np.asarray(a), dtype=np.float32)
+        self.assertEqual(result.dtype, mx.float32)
+        self.assertTrue(np.allclose(result, expected))
+
+        with self.assertRaises(TypeError):
+            mx.linalg.trace(a, 1)
+
+        self.assertTrue(np.allclose(mx.trace(a), np.trace(np.asarray(a))))
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()

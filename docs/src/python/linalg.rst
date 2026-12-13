@@ -15,6 +15,7 @@ Linear Algebra
     cholesky_inv
     cross
     det
+    diagonal
     qr
     svd
     eigvals
@@ -27,3 +28,4 @@ Linear Algebra
     slogdet
     solve
     solve_triangular
+    trace
