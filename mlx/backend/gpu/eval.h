@@ -18,4 +18,13 @@ void finalize(Stream s);
 void synchronize(Stream s);
 void clear_streams();
 
+// GPU time budget of a stream. Times are in seconds.
+void set_stream_budget(Stream s, double budget, double period);
+void clear_stream_budget(Stream s);
+void reset_stream_budget(Stream s);
+double get_stream_usage(Stream s);
+// Return false if the stream must wait for its budget before the next op.
+bool check_budget(Stream s);
+void wait_for_budget(Stream s);
+
 } // namespace mlx::core::gpu

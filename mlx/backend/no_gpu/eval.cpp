@@ -33,4 +33,33 @@ void synchronize(Stream) {
 
 void clear_streams() {}
 
+void set_stream_budget(Stream, double, double) {
+  throw std::runtime_error(
+      "[gpu::set_stream_budget] GPU backend is not available");
+}
+
+void clear_stream_budget(Stream) {
+  throw std::runtime_error(
+      "[gpu::clear_stream_budget] GPU backend is not available");
+}
+
+void reset_stream_budget(Stream) {
+  throw std::runtime_error(
+      "[gpu::reset_stream_budget] GPU backend is not available");
+}
+
+double get_stream_usage(Stream) {
+  throw std::runtime_error(
+      "[gpu::get_stream_usage] GPU backend is not available");
+}
+
+bool check_budget(Stream) {
+  throw std::runtime_error("[gpu::check_budget] GPU backend is not available");
+}
+
+void wait_for_budget(Stream) {
+  throw std::runtime_error(
+      "[gpu::wait_for_budget] GPU backend is not available");
+}
+
 } // namespace mlx::core::gpu

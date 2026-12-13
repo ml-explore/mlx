@@ -7,6 +7,7 @@
 #include "mlx/backend/gpu/eval.h"
 
 #include <array>
+#include <cmath>
 #include <map>
 #include <optional>
 #include <shared_mutex>
@@ -108,6 +109,46 @@ Stream stream_from_thread_local_stream(ThreadLocalStream tls) {
     it = streams.emplace(tls, new_stream(tls.device)).first;
   }
   return it->second;
+}
+
+void set_stream_budget(Stream s, double budget_ms, double period_ms) {
+  if (s.device != Device::gpu) {
+    throw std::invalid_argument("[set_stream_budget] Expected a GPU stream.");
+  }
+  if (!std::isfinite(budget_ms) || budget_ms < 0) {
+    throw std::invalid_argument(
+        "[set_stream_budget] The budget must be finite and at least 0.");
+  }
+  if (!std::isfinite(period_ms) || period_ms <= 0) {
+    throw std::invalid_argument(
+        "[set_stream_budget] The period must be finite and above 0.");
+  }
+  if (budget_ms > period_ms) {
+    throw std::invalid_argument(
+        "[set_stream_budget] The budget must not exceed the period.");
+  }
+  gpu::set_stream_budget(s, budget_ms * 1e-3, period_ms * 1e-3);
+}
+
+void clear_stream_budget(Stream s) {
+  if (s.device != Device::gpu) {
+    throw std::invalid_argument("[clear_stream_budget] Expected a GPU stream.");
+  }
+  gpu::clear_stream_budget(s);
+}
+
+void reset_stream_budget(Stream s) {
+  if (s.device != Device::gpu) {
+    throw std::invalid_argument("[reset_stream_budget] Expected a GPU stream.");
+  }
+  gpu::reset_stream_budget(s);
+}
+
+double get_stream_usage(Stream s) {
+  if (s.device != Device::gpu) {
+    throw std::invalid_argument("[get_stream_usage] Expected a GPU stream.");
+  }
+  return gpu::get_stream_usage(s) * 1e3;
 }
 
 } // namespace mlx::core

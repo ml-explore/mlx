@@ -21,6 +21,7 @@ using MTLFCList =
     std::vector<std::tuple<const void*, MTL::DataType, NS::UInteger>>;
 
 class Device;
+class StreamBudget;
 
 class MLX_API CommandEncoder {
  public:
@@ -108,6 +109,14 @@ class MLX_API CommandEncoder {
       const std::vector<array>& outputs);
 #endif
 
+  // Return false if the stream must wait for its budget before the next op.
+  bool check_budget();
+  void wait_for_budget();
+  // The open command buffer has a fence wait in fast sync mode.
+  void mark_fence_wait() {
+    fence_wait_ = true;
+  }
+
   MTL::CommandBuffer* get_command_buffer() const {
     return buffer_.get();
   }
@@ -123,6 +132,13 @@ class MLX_API CommandEncoder {
   NS::SharedPtr<MTL::CommandBuffer> buffer_;
   int buffer_ops_{0};
   size_t buffer_sizes_{0};
+
+  std::shared_ptr<StreamBudget> budget_;
+  // Max ops in the open command buffer.
+  int budget_ops_{0};
+  // Number of ops before the wait event.
+  int wait_ops_{0};
+  bool fence_wait_{false};
 
   // The residency set and how many of its sets this queue has attached.
   ResidencySets& residency_sets_;

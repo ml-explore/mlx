@@ -3,6 +3,7 @@
 
 #include "mlx/backend/gpu/eval.h"
 #include "mlx/backend/metal/device.h"
+#include "mlx/backend/metal/stream_budget.h"
 #include "mlx/backend/metal/utils.h"
 #include "mlx/primitives.h"
 #include "mlx/scheduler.h"
@@ -93,6 +94,34 @@ void clear_streams() {
   if (is_main_thread()) {
     metal::get_global_command_encoders().clear();
   }
+}
+
+void set_stream_budget(Stream s, double budget, double period) {
+  metal::get_stream_budget(s.index)->set(budget, period);
+}
+
+void clear_stream_budget(Stream s) {
+  metal::get_stream_budget(s.index)->clear();
+}
+
+void reset_stream_budget(Stream s) {
+  metal::get_stream_budget(s.index)->reset();
+}
+
+double get_stream_usage(Stream s) {
+  return metal::get_stream_budget(s.index)->usage();
+}
+
+bool check_budget(Stream s) {
+  // Skip the encoder lookup when no stream has a budget.
+  if (!metal::any_stream_budget()) {
+    return true;
+  }
+  return metal::get_command_encoder(s).check_budget();
+}
+
+void wait_for_budget(Stream s) {
+  metal::get_command_encoder(s).wait_for_budget();
 }
 
 } // namespace mlx::core::gpu
