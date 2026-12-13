@@ -77,6 +77,15 @@ class TestRandom(mlx_tests.MLXTestCase):
         with self.assertRaises(ValueError):
             mx.random.uniform(shape=(2, -3))
 
+        # float64 is supported on the CPU
+        a = mx.random.uniform(shape=(1000,), dtype=mx.float64, stream=mx.cpu)
+        self.assertEqual(a.dtype, mx.float64)
+        self.assertTrue(mx.all((a >= 0) & (a < 1), stream=mx.cpu).item())
+        a = mx.random.truncated_normal(
+            -1, 1, shape=(10,), dtype=mx.float64, stream=mx.cpu
+        )
+        self.assertEqual(a.dtype, mx.float64)
+
     def test_normal_and_laplace(self):
         # Same tests for normal and laplace.
         for distribution_sampler in [mx.random.normal, mx.random.laplace]:
