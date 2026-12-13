@@ -52,18 +52,33 @@ ResidencySets::ResidencySets(MTL::Device* d) {
             config::get("MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS", 0);
         interval > 0) {
       refresh_thread_ = std::thread([this, interval] {
+        std::vector<MTL::ResidencySet*> to_refresh;
         std::unique_lock<std::mutex> lock(mtx_);
         while (!refresh_cv_.wait_for(
             lock, std::chrono::milliseconds(interval), [this] {
               return stop_refresh_;
             })) {
-          auto pool = new_scoped_memory_pool();
-          // macOS can drop residency after GPU idle despite a standing request.
+          // Collect the sets under the lock, but request residency without
+          // it. Under memory pressure requestResidency() can stay in the
+          // kernel for a long time, and insert(), erase() and resize() must
+          // not wait for it. Sets are append-only and outlive this thread, so
+          // the pointers stay valid.
+          to_refresh.clear();
           for (auto& s : sets_) {
             if (s.size != 0) {
-              s.set->requestResidency();
+              to_refresh.push_back(s.set.get());
             }
           }
+          lock.unlock();
+          {
+            auto pool = new_scoped_memory_pool();
+            // macOS can drop residency after GPU idle despite a standing
+            // request.
+            for (auto* set : to_refresh) {
+              set->requestResidency();
+            }
+          }
+          lock.lock();
         }
       });
     }
