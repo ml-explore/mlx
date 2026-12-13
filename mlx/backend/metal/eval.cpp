@@ -8,6 +8,22 @@
 #include "mlx/scheduler.h"
 #include "mlx/utils.h"
 
+namespace mlx::core::metal {
+
+void commit_command_buffer(Stream s, std::function<void()> completion) {
+  auto& encoder = get_command_encoder(s);
+  encoder.end_encoding();
+  scheduler::notify_new_task(s);
+  encoder.commit([s, completion = std::move(completion)]() {
+    if (completion) {
+      completion();
+    }
+    scheduler::notify_task_completion(s);
+  });
+}
+
+} // namespace mlx::core::metal
+
 namespace mlx::core::gpu {
 
 void init() {}
@@ -70,10 +86,7 @@ void eval(array& arr) {
 #endif
 
   if (encoder.needs_commit()) {
-    encoder.end_encoding();
-    auto active = std::make_shared<scheduler::ActiveTask>(s);
-    encoder.commit(
-        [active, buffers = std::move(buffers)]() { active->done(); });
+    metal::commit_command_buffer(s, [buffers = std::move(buffers)]() {});
   } else {
     command_buffer->addCompletedHandler(
         [buffers = std::move(buffers)](MTL::CommandBuffer* cbuf) {});
