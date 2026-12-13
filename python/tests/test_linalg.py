@@ -86,16 +86,24 @@ class TestLinalg(mlx_tests.MLXTestCase):
                     self.assertEqual(out_mx.shape, out_np.shape)
                     self.assertTrue(np.allclose(out_np, out_mx, atol=1e-5, rtol=1e-5))
 
-        # Empty shapes
+        # Empty shapes: reduction over a zero-sized axis
         for shape, axis, keepdims, expected_shape in [
             ((0,), None, False, ()),
             ((0,), None, True, (1,)),
             ((2, 0), -1, False, (2,)),
             ((2, 0), -1, True, (2, 1)),
             ((2, 0), None, False, ()),
+            ((3, 0, 3), 1, False, (3, 3)),
+            ((3, 0, 3), 1, True, (3, 1, 3)),
         ]:
             x_empty = mx.zeros(shape, dtype=mx.float32)
             for o in ords:
+                if o == -float("inf"):
+                    with self.assertRaises(ValueError):
+                        mx.linalg.vector_norm(
+                            x_empty, axis=axis, keepdims=keepdims, ord=o
+                        )
+                    continue
                 out_mx = mx.linalg.vector_norm(
                     x_empty, axis=axis, keepdims=keepdims, ord=o
                 )
@@ -108,6 +116,20 @@ class TestLinalg(mlx_tests.MLXTestCase):
                         np.full(expected_shape, expected_val, dtype=np.float32),
                     )
                 )
+
+        # Empty shapes: reduction over a non-zero axis
+        x_empty_np = np.zeros((3, 0, 3), dtype=np.float32)
+        x_empty_mx = mx.array(x_empty_np)
+        for keepdims in [False, True]:
+            for o in ords:
+                out_mx = mx.linalg.vector_norm(
+                    x_empty_mx, axis=0, keepdims=keepdims, ord=o
+                )
+                out_np = np.linalg.vector_norm(
+                    x_empty_np, axis=0, keepdims=keepdims, ord=o
+                )
+                self.assertEqual(out_mx.shape, out_np.shape)
+                self.assertEqual(out_mx.dtype, mx.float32)
 
         # NaN and inf handling
         x_nan = mx.array([0.0, float("nan"), 2.0], dtype=mx.float32)

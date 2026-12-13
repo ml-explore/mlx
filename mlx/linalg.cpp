@@ -94,9 +94,6 @@ array vector_norm(
     }
     return max(abs(x, s), ax, keepdims, s);
   } else if (ord == -std::numeric_limits<double>::infinity()) {
-    if (a.size() == 0) {
-      return reciprocal(sum(abs(x, s), ax, keepdims, s), s);
-    }
     return min(abs(x, s), ax, keepdims, s);
   } else {
     return power(
