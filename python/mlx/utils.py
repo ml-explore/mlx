@@ -225,19 +225,23 @@ def tree_unflatten(tree: Union[List[Tuple[str, Any]], Dict[str, Any]]) -> Any:
     # collect children
     children = defaultdict(list)
     for key, value in items:
+        if key == "":
+            raise ValueError("Duplicate or conflicting empty key in flattened tree.")
         current_idx, *next_idx = key.split(".", maxsplit=1)
         next_idx = "" if not next_idx else next_idx[0]
         children[current_idx].append((next_idx, value))
 
-    # Assume list when all keys are integers.
-    try:
-        keys = {}
-        for idx in children:
+    # Assume list when all keys are non-negative integers.
+    keys = {}
+    is_list = bool(children)
+    for idx in children:
+        if idx.isascii() and idx.isdigit() and (idx == "0" or not idx.startswith("0")):
             keys[int(idx)] = idx
-        # Guard against "01" and "1" treated as one key.
+        else:
+            is_list = False
+            break
+    if is_list:
         is_list = len(keys) == len(children)
-    except ValueError:
-        is_list = False
 
     if is_list:
         items = []
