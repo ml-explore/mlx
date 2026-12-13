@@ -771,6 +771,28 @@ void init_linalg(nb::module_& parent_module) {
             >>> logabsdet
             array(0.693147, dtype=float32)
       )pbdoc");
+  m.def(
+      "outer",
+      &mx::linalg::outer,
+      nb::arg(),
+      nb::arg(),
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      nb::sig(
+          "def outer(x1: array, x2: array, /, *, stream: StreamOrDevice = None) -> array"),
+      R"pbdoc(
+        Compute the outer product of two vectors.
+
+        Both inputs must be one-dimensional.
+
+        Args:
+            x1 (array): First input vector.
+            x2 (array): Second input vector.
+            stream (Stream, optional): Stream or device. Defaults to None.
+
+        Returns:
+            array: The outer product with shape (x1.size, x2.size).
+      )pbdoc");
   // Array API standard aliases (https://data-apis.org/array-api/latest/).
   parent_module.attr("matrix_norm") = m.attr("norm");
   m.attr("matrix_transpose") = parent_module.attr("matrix_transpose");

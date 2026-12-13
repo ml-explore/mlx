@@ -24,6 +24,7 @@ Linear Algebra
     eigh
     lu
     lu_factor
+    outer
     pinv
     slogdet
     solve

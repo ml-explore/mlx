@@ -158,6 +158,32 @@ class TestLinalg(mlx_tests.MLXTestCase):
         with self.assertRaises(ValueError):
             mx.linalg.vector_norm(x, axis=(1, -1))
 
+    def test_outer(self):
+        x = mx.array([1, 2])
+        y = mx.array([3, 5, 7])
+        result = mx.linalg.outer(x, y)
+        self.assertEqual(result.shape, (2, 3))
+        self.assertEqual(result.tolist(), [[3, 5, 7], [6, 10, 14]])
+        self.assertEqual(result.dtype, mx.int32)
+
+        for dtype in (mx.float32, mx.complex64):
+            a = x.astype(dtype)
+            b = y.astype(dtype)
+            self.assertTrue(mx.array_equal(mx.linalg.outer(a, b), mx.outer(a, b)))
+
+        empty = mx.array([], dtype=mx.int32)
+        self.assertEqual(mx.linalg.outer(empty, y).shape, (0, 3))
+        self.assertEqual(mx.linalg.outer(x, empty).shape, (2, 0))
+        self.assertEqual(mx.linalg.outer(empty, empty).shape, (0, 0))
+
+        for invalid in (mx.array(1), x.reshape(1, 2)):
+            with self.assertRaises(ValueError):
+                mx.linalg.outer(invalid, y)
+            with self.assertRaises(ValueError):
+                mx.linalg.outer(x, invalid)
+
+        self.assertTrue(mx.array_equal(mx.outer(x.reshape(1, 2), y), result))
+
     def test_norm(self):
         vector_ords = [None, 0.5, 0, 1, 2, 3, -1, float("inf"), -float("inf")]
         matrix_ords = [None, "fro", "nuc", -1, 1, -2, 2, float("inf"), -float("inf")]
