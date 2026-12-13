@@ -81,35 +81,6 @@ array vector_norm(
   auto dtype = a.dtype() == complex64 ? float32 : at_least_float(a.dtype());
   auto x = issubdtype(a.dtype(), inexact) ? a : astype(a, dtype, s);
 
-  if (ax.empty()) {
-    return ord == 0.0
-        ? astype(not_equal(x, array(0, x.dtype()), s), dtype, s)
-        : astype(abs(x, s), dtype, s);
-  }
-  for (int i : ax) {
-    if (a.shape(normalize_axis_index(i, a.ndim(), "[linalg::vector_norm] ")) == 0) {
-      Shape out_shape;
-      std::vector<bool> reduced(a.ndim(), false);
-      for (int r : ax) {
-        int idx = normalize_axis_index(r, a.ndim(), "[linalg::vector_norm] ");
-        if (reduced[idx]) {
-          throw std::invalid_argument("[linalg::vector_norm] Duplicate axis.");
-        }
-        reduced[idx] = true;
-      }
-      for (int d = 0; d < a.ndim(); ++d) {
-        if (!reduced[d]) {
-          out_shape.push_back(a.shape(d));
-        } else if (keepdims) {
-          out_shape.push_back(1);
-        }
-      }
-      return ord >= 0.0
-          ? zeros(out_shape, dtype, s)
-          : full(out_shape, std::numeric_limits<float>::infinity(), dtype, s);
-    }
-  }
-
   if (ord == 0.0) {
     return astype(
         sum(not_equal(x, array(0, x.dtype()), s), ax, keepdims, s), dtype, s);
@@ -118,8 +89,14 @@ array vector_norm(
   } else if (ord == 2.0) {
     return l2_norm(x, ax, keepdims, s);
   } else if (ord == std::numeric_limits<double>::infinity()) {
+    if (a.size() == 0) {
+      return sum(abs(x, s), ax, keepdims, s);
+    }
     return max(abs(x, s), ax, keepdims, s);
   } else if (ord == -std::numeric_limits<double>::infinity()) {
+    if (a.size() == 0) {
+      return reciprocal(sum(abs(x, s), ax, keepdims, s), s);
+    }
     return min(abs(x, s), ax, keepdims, s);
   } else {
     return power(
