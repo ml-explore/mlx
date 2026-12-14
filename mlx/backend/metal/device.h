@@ -163,6 +163,7 @@ class MLX_API CommandEncoder {
   std::queue<DeferredCommit> commit_queue_;
   std::atomic<bool> commit_worker_stop_{false};
   std::atomic<bool> has_pending_commits_{false};
+  std::atomic<bool> deferred_failed_{false};
   std::thread commit_worker_;
 
   std::shared_ptr<EncoderState> state_{std::make_shared<EncoderState>()};

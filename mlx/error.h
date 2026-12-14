@@ -22,6 +22,10 @@ class Error {
     return msg.get();
   }
 
+  Message message() const {
+    return std::atomic_load(&message_);
+  }
+
   // If |ptr| is a valid event, copy and return true.
   bool store_if_valid(const Error* ptr) {
     if (ptr && this != ptr) {

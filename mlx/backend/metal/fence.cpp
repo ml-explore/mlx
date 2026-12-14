@@ -93,11 +93,11 @@ uint32_t Fence::update(Stream stream, const array& x, bool cross_device) {
   auto& f = *static_cast<FenceImpl*>(fence_.get());
   f.count++;
 
-  if (f.use_fast &&
-      metal::get_command_encoder(stream).has_deferred_commits()) {
-    f.use_fast = false;
-    f.event = std::make_unique<Event>(stream);
+  if (f.use_fast && metal::get_command_encoder(stream).has_deferred_commits()) {
+    auto event = std::make_unique<Event>(stream);
+    f.event = std::move(event);
     f.event_from_value = f.count;
+    f.use_fast = false;
   }
 
   if (!f.use_fast) {

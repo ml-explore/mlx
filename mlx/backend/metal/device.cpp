@@ -371,15 +371,17 @@ CommandEncoder::CommandEncoder(
 CommandEncoder::~CommandEncoder() {
   exiting_ = true;
   bool committed_in_dtor = false;
-  try {
-    synchronize();
-    committed_in_dtor = true;
-  } catch (...) {
-    // No next buffer is needed here when nothing is deferred.
-    if (!encoder_ && buffer_ && !has_deferred_commits()) {
-      buffer_->commit();
-      buffer_->waitUntilCompleted();
+  if (!has_deferred_commits()) {
+    try {
+      synchronize();
       committed_in_dtor = true;
+    } catch (...) {
+      // No next buffer is needed here when nothing is deferred.
+      if (!encoder_ && buffer_ && !has_deferred_commits()) {
+        buffer_->commit();
+        buffer_->waitUntilCompleted();
+        committed_in_dtor = true;
+      }
     }
   }
   if (commit_worker_.joinable()) {
@@ -391,16 +393,29 @@ CommandEncoder::~CommandEncoder() {
     commit_worker_.join();
   }
   auto pool = new_scoped_memory_pool();
-  if (!committed_in_dtor && !signal_events_.empty()) {
-    if (!state_->error.valid()) {
-      state_->error.set_message(
-          std::make_shared<std::string>(
-              "[METAL] Command encoder destroyed before committing."));
+  if (!committed_in_dtor) {
+    {
+      std::lock_guard lk(state_->outputs_mtx);
+      for (auto& done : pending_dones_) {
+        for (auto& o : done->all_outputs) {
+          if (auto it = state_->prev_ce_outputs.find(o);
+              it != state_->prev_ce_outputs.end() &&
+              it->second == done->fence) {
+            state_->prev_ce_outputs.erase(it);
+          }
+        }
+      }
     }
-    for (auto& [event, value] : signal_events_) {
-      event.cast<EventImpl>().set_error_owner(state_);
-      event.set_error(state_->error);
-      event.cast<EventImpl>().signal(value);
+    pending_dones_.clear();
+    if (!signal_events_.empty()) {
+      if (!state_->error.valid()) {
+        state_->error.set_message(std::make_shared<std::string>(
+            "[METAL] Command encoder destroyed before committing."));
+      }
+      for (auto& [event, value] : signal_events_) {
+        event.cast<EventImpl>().latch_error(state_->error);
+        event.cast<EventImpl>().signal(value);
+      }
     }
   }
   cpu_wait_events_.clear();
@@ -690,17 +705,15 @@ void CommandEncoder::commit(std::function<void()> completion) {
     // earliest error.
     bool has_error = error.valid();
     if (!has_error && cbuf->status() == MTL::CommandBufferStatusError) {
-      error.set_message(
-          std::make_shared<std::string>(fmt::format(
-              "[METAL] Command buffer execution failed: {}.",
-              cbuf->error()->localizedDescription()->utf8String())));
+      error.set_message(std::make_shared<std::string>(fmt::format(
+          "[METAL] Command buffer execution failed: {}.",
+          cbuf->error()->localizedDescription()->utf8String())));
       has_error = true;
     }
     // Poison all the signaled events when error happened.
     if (has_error) {
       for (auto& [event, value] : signal_events) {
-        event.cast<EventImpl>().set_error_owner(state);
-        event.set_error(error);
+        event.cast<EventImpl>().latch_error(error);
       }
     }
     // Metal won't signal the events for us on error, manually signal them
@@ -711,7 +724,37 @@ void CommandEncoder::commit(std::function<void()> completion) {
       }
     }
   });
-  if (cpu_wait_events_.empty() &&
+  if (deferred_failed_.exchange(false, std::memory_order_acq_rel) &&
+      (!pending_dones_.empty() || !signal_events_.empty() ||
+       !wait_events_.empty() || buffer_ops_ > 0)) {
+    if (completion) {
+      completion();
+    }
+    {
+      std::lock_guard lk(state_->outputs_mtx);
+      for (auto& d : pending_dones_) {
+        for (auto& o : d->all_outputs) {
+          if (auto it = state_->prev_ce_outputs.find(o);
+              it != state_->prev_ce_outputs.end() && it->second == d->fence) {
+            state_->prev_ce_outputs.erase(it);
+          }
+        }
+      }
+    }
+    pending_dones_.clear();
+    if (!state_->error.valid()) {
+      state_->error.set_message(std::make_shared<std::string>(
+          "[METAL] Dependent command buffer cancelled after deferred failure."));
+    }
+    for (auto& [event, value] : signal_events_) {
+      event.cast<EventImpl>().latch_error(state_->error);
+      event.cast<EventImpl>().signal(value);
+    }
+    cpu_wait_events_.clear();
+    wait_events_.clear();
+    signal_events_.clear();
+  } else if (
+      cpu_wait_events_.empty() &&
       !has_pending_commits_.load(std::memory_order_acquire)) {
     pending_dones_.clear();
     done->wait_events = std::move(wait_events_);
@@ -779,13 +822,11 @@ void CommandEncoder::run_commit_worker() {
       }
     }
     if (!state_->error.valid()) {
-      state_->error.set_message(
-          std::make_shared<std::string>(
-              "[METAL] Deferred command buffer cancelled before commit."));
+      state_->error.set_message(std::make_shared<std::string>(
+          "[METAL] Deferred command buffer cancelled before commit."));
     }
     for (auto& [event, value] : item.signal_events) {
-      event.cast<EventImpl>().set_error_owner(state_);
-      event.set_error(state_->error);
+      event.cast<EventImpl>().latch_error(state_->error);
       event.cast<EventImpl>().signal(value);
     }
     item.cbuf.reset();
@@ -798,6 +839,7 @@ void CommandEncoder::run_commit_worker() {
       leftover.push_back(std::move(commit_queue_.front()));
       commit_queue_.pop();
     }
+    deferred_failed_.store(true, std::memory_order_release);
     has_pending_commits_.store(false, std::memory_order_release);
     queue_poisoned = false;
     commit_cv_.notify_all();
@@ -851,6 +893,7 @@ void CommandEncoder::run_commit_worker() {
       item.cbuf.reset();
     } else {
       queue_poisoned = true;
+      deferred_failed_.store(true, std::memory_order_release);
       cancel_item(item);
     }
     {

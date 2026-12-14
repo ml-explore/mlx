@@ -315,13 +315,15 @@ class TestLinalg(mlx_tests.MLXTestCase):
             self.assertEqual(Q.shape, Q_np.shape)
             self.assertEqual(R.shape, R_np.shape)
 
-        # CPU QR producer directly consumed on default stream (gh#3583)
+        # CPU QR producer directly consumed on GPU stream (gh#3583)
         A = mx.random.normal((64, 64))
         _, R = mx.linalg.qr(A, stream=mx.cpu)
-        diag_r = mx.diag(R)
+        diag_r = mx.diag(R, stream=mx.gpu if mx.metal.is_available() else None)
         mx.eval(diag_r)
-        self.assertEqual(diag_r.shape, (64,))
-        self.assertTrue(mx.all(mx.isfinite(diag_r)))
+        _, R_np = np.linalg.qr(np.array(A))
+        self.assertTrue(
+            mx.allclose(diag_r, mx.array(np.diag(R_np)), rtol=1e-4, atol=1e-5)
+        )
 
     def test_svd_decomposition(self):
         A = mx.array([[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]], dtype=mx.float32)

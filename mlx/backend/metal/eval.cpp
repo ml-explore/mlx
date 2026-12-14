@@ -67,9 +67,14 @@ void eval(array& arr) {
   if (encoder.needs_commit()) {
     encoder.end_encoding();
     scheduler::notify_new_task(s);
-    encoder.commit([s, buffers = std::move(buffers)]() {
+    try {
+      encoder.commit([s, buffers = std::move(buffers)]() {
+        scheduler::notify_task_completion(s);
+      });
+    } catch (...) {
       scheduler::notify_task_completion(s);
-    });
+      throw;
+    }
   } else {
     command_buffer->addCompletedHandler(
         [buffers = std::move(buffers)](MTL::CommandBuffer* cbuf) {});

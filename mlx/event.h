@@ -40,10 +40,12 @@ class Event {
     return error().load();
   }
 
-  // Throw and clear the associated error
+  // Throw the associated error without clearing it so shared readers observe it
   void check_error() {
     if (auto* p = load_error(); p) {
-      p->check();
+      if (auto msg = p->message()) {
+        throw std::runtime_error(*msg);
+      }
     }
   }
 

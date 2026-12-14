@@ -2,7 +2,6 @@
 
 #include <atomic>
 #include <cstdint>
-#include <memory>
 
 #include "mlx/backend/metal/device.h"
 #include "mlx/event.h"
@@ -28,8 +27,11 @@ class EventImpl {
     return deferred_value_.load(std::memory_order_acquire) >= value;
   }
 
-  void set_error_owner(std::shared_ptr<void> owner) {
-    std::atomic_store(&error_owner_, std::move(owner));
+  void latch_error(const Error& err) {
+    if (auto msg = err.message(); msg && !snapshot_error_.valid()) {
+      snapshot_error_.set_message(std::move(msg));
+      error_.store(&snapshot_error_, std::memory_order_release);
+    }
   }
 
   auto& error() {
@@ -43,7 +45,7 @@ class EventImpl {
  private:
   // All streams outlive events so pointers would be always valid.
   std::atomic<Error*> error_;
-  std::shared_ptr<void> error_owner_;
+  Error snapshot_error_;
   std::atomic<uint64_t> deferred_value_{0};
 
   NS::SharedPtr<MTL::SharedEvent> mtl_event_;
