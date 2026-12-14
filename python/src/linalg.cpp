@@ -747,6 +747,10 @@ void init_linalg(nb::module_& parent_module) {
       R"pbdoc(
         Extract the diagonal along the last two axes of ``a``.
 
+        This function differs from :func:`mlx.core.diagonal` in that it always
+        treats the last two axes as the matrix axes. :func:`mlx.core.diagonal`
+        uses the first two axes by default.
+
         Args:
             a (array): Input array with at least two dimensions.
             offset (int, optional): Offset from the main diagonal. Default: ``0``.
@@ -776,6 +780,10 @@ void init_linalg(nb::module_& parent_module) {
           "def trace(a: array, /, *, offset: int = 0, dtype: Dtype | None = None, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Sum the diagonal along the last two axes of ``a``.
+
+        This function differs from :func:`mlx.core.trace` in that it always
+        treats the last two axes as the matrix axes. :func:`mlx.core.trace`
+        uses the first two axes by default.
 
         Args:
             a (array): Input array with at least two dimensions.
