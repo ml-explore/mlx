@@ -347,6 +347,14 @@ MTL::Library* load_library(
 
 } // namespace
 
+struct CommandEncoder::Done {
+  NS::SharedPtr<MTL::Fence> fence;
+  std::vector<array> temporaries;
+  SmallUnorderedSet<const void*> all_outputs;
+  // Fences waited on, kept until completion so they are not released early.
+  SmallUnorderedSet<NS::SharedPtr<MTL::Fence>, 0> waiting_on;
+};
+
 CommandEncoder::CommandEncoder(
     Device& d,
     int index,
@@ -529,14 +537,6 @@ void CommandEncoder::dispatch_threads(
 void CommandEncoder::barrier() {
   get_command_encoder()->memoryBarrier(MTL::BarrierScopeBuffers);
 }
-
-struct CommandEncoder::Done {
-  NS::SharedPtr<MTL::Fence> fence;
-  std::vector<array> temporaries;
-  SmallUnorderedSet<const void*> all_outputs;
-  // Fences waited on, kept until completion so they are not released early.
-  SmallUnorderedSet<NS::SharedPtr<MTL::Fence>, 0> waiting_on;
-};
 
 void CommandEncoder::end_encoding(bool wait_in_flight) {
   // Each command encoder has a unique fence. We also store a map of
