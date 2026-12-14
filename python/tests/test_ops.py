@@ -1729,6 +1729,13 @@ class TestOps(mlx_tests.MLXTestCase):
         with self.assertRaises(ValueError):
             mx.take(a, mx.array([[1]]), axis=1)
 
+    def test_take_along_axis_negative_narrow_index(self):
+        for idx_dt, n in [(np.int8, 200), (np.int16, 40000)]:
+            a_np = np.arange(n)
+            idx_np = np.array([-1, -2, 5], dtype=idx_dt)
+            out = mx.take_along_axis(mx.array(a_np), mx.array(idx_np), axis=0)
+            self.assertTrue(np.array_equal(np.take_along_axis(a_np, idx_np, 0), out))
+
     def test_take_along_axis(self):
         a_np = np.arange(8).reshape(2, 2, 2)
         a_mlx = mx.array(a_np)
@@ -1824,6 +1831,17 @@ class TestOps(mlx_tests.MLXTestCase):
         for ax in [1, 2, -2, -50]:
             with self.assertRaises(IndexError):
                 mx.linalg.cross(a, b, axis=ax)
+
+    def test_put_along_axis_negative_narrow_index(self):
+        for idx_dt, n in [(np.int8, 200), (np.int16, 40000)]:
+            a_np = np.arange(n, dtype=np.int32)
+            idx_np = np.array([-1, -2, 5], dtype=idx_dt)
+            vals_np = np.array([-10, -20, -30], dtype=np.int32)
+            out = mx.put_along_axis(
+                mx.array(a_np), mx.array(idx_np), mx.array(vals_np), axis=0
+            )
+            np.put_along_axis(a_np, idx_np, vals_np, axis=0)
+            self.assertTrue(np.array_equal(a_np, out))
 
     def test_put_along_axis(self):
         for ax in [None, 0, 1, 2]:
