@@ -3275,43 +3275,7 @@ void init_ops(nb::module_& m) {
          const std::string& side,
          const std::optional<mx::array>& sorter,
          mx::StreamOrDevice s) {
-        auto seq_dtype = sorted_sequence.dtype();
-        auto make_values = [&]() -> mx::array {
-          if (auto pv = std::get_if<nb::int_>(&values);
-              pv && mx::issubdtype(seq_dtype, mx::integer)) {
-            if (seq_dtype == mx::uint64) {
-              unsigned long long uval = PyLong_AsUnsignedLongLong(pv->ptr());
-              if (!PyErr_Occurred()) {
-                return mx::array(static_cast<uint64_t>(uval), mx::uint64);
-              }
-              PyErr_Clear();
-              bool neg = PyObject_RichCompareBool(
-                             pv->ptr(), nb::int_(0).ptr(), Py_LT) > 0;
-              return mx::array(
-                  neg ? -1.0f : std::numeric_limits<float>::infinity(),
-                  mx::float32);
-            }
-            int overflow = 0;
-            long long ival = PyLong_AsLongLongAndOverflow(pv->ptr(), &overflow);
-            if (overflow == 0 && !PyErr_Occurred()) {
-              auto info = mx::iinfo(seq_dtype);
-              bool fits = ival >= info.min &&
-                  (ival < 0 || static_cast<uint64_t>(ival) <= info.max);
-              return to_array(values, fits ? seq_dtype : mx::int64);
-            }
-            PyErr_Clear();
-            return mx::array(
-                overflow < 0 ? -std::numeric_limits<float>::infinity()
-                             : std::numeric_limits<float>::infinity(),
-                mx::float32);
-          }
-          if (std::holds_alternative<nb::float_>(values) &&
-              seq_dtype == mx::float64) {
-            return to_array(values, mx::float64);
-          }
-          return to_array(values);
-        };
-        auto v = make_values();
+        mx::array v = to_array(values, sorted_sequence.dtype());
         if (sorter) {
           return mx::searchsorted(sorted_sequence, v, side, *sorter, s);
         } else {

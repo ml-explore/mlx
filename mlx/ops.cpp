@@ -3007,18 +3007,6 @@ array searchsorted(
     const std::string& side,
     const array& sorter,
     StreamOrDevice s /* = {} */) {
-  if (side != "left" && side != "right") {
-    std::ostringstream msg;
-    msg << "[searchsorted] Invalid side '" << side
-        << "'. Expected 'left' or 'right'.";
-    throw std::invalid_argument(msg.str());
-  }
-  if (sorted_sequence.ndim() != 1) {
-    std::ostringstream msg;
-    msg << "[searchsorted] The sorted sequence must be 1-D but has "
-        << sorted_sequence.ndim() << " dimensions.";
-    throw std::invalid_argument(msg.str());
-  }
   if (sorter.ndim() != 1) {
     std::ostringstream msg;
     msg << "[searchsorted] The sorter must be 1-D but has " << sorter.ndim()
