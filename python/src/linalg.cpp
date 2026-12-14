@@ -192,7 +192,7 @@ void init_linalg(nb::module_& parent_module) {
       "ord"_a = 2,
       "stream"_a = nb::none(),
       nb::sig(
-          "def vector_norm(x: array, /, *, axis: None | int | Sequence[int] = None, keepdims: bool = False, ord: int | float = 2, stream: StreamOrDevice = None) -> array"),
+          "def vector_norm(x: array, /, *, axis: None | int | list[int] = None, keepdims: bool = False, ord: int | float = 2, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Computes the vector norm of an array.
 
