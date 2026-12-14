@@ -198,7 +198,7 @@ void init_linalg(nb::module_& parent_module) {
 
         Args:
           x (array): Input array.
-          axis (int or Sequence[int], optional): Axis or axes along which to
+          axis (int or list[int], optional): Axis or axes along which to
             compute vector norms. If ``None``, the vector norm is computed over
             all array values. Default: ``None``.
           keepdims (bool, optional): If ``True``, the normed axes are left in
