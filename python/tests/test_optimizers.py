@@ -646,6 +646,40 @@ class TestSchedulers(mlx_tests.MLXTestCase):
             self.assertEqual(c.dtype, g.dtype)
             self.assertTrue(mx.allclose(c, mx.array(expected), rtol=1e-2, atol=1e-7))
 
+    def test_clip_grad_norm_complex(self):
+        grads = {"w": mx.array([3.0 + 4.0j], dtype=mx.complex64)}
+        for clip in (opt.clip_grad_norm, mx.compile(opt.clip_grad_norm)):
+            clipped, total_norm = clip(grads, max_norm=1000.0)
+            self.assertEqual(total_norm.dtype, mx.float32)
+            self.assertAlmostEqual(total_norm.item(), 5.0, places=5)
+            self.assertEqual(clipped["w"].dtype, mx.complex64)
+            self.assertTrue(mx.allclose(clipped["w"], grads["w"], atol=1e-6))
+
+            clipped, total_norm = clip(grads, max_norm=2.5)
+            self.assertAlmostEqual(total_norm.item(), 5.0, places=5)
+            self.assertEqual(clipped["w"].dtype, mx.complex64)
+            self.assertTrue(
+                mx.allclose(
+                    clipped["w"], mx.array([1.5 + 2.0j], dtype=mx.complex64), atol=1e-5
+                )
+            )
+
+    def test_clip_grad_norm_float64(self):
+        grads = {"w": mx.array([1.0 + 1e-12], dtype=mx.float64)}
+        clipped, total_norm = opt.clip_grad_norm(grads, max_norm=1000.0)
+        self.assertEqual(total_norm.dtype, mx.float64)
+        self.assertEqual(clipped["w"].dtype, mx.float64)
+        self.assertTrue(mx.array_equal(clipped["w"], grads["w"]))
+
+        grads = {"w": mx.array([3.0, 4.0], dtype=mx.float64)}
+        clipped, total_norm = opt.clip_grad_norm(grads, max_norm=2.5)
+        self.assertEqual(total_norm.dtype, mx.float64)
+        self.assertAlmostEqual(total_norm.item(), 5.0, places=12)
+        self.assertEqual(clipped["w"].dtype, mx.float64)
+        self.assertTrue(
+            mx.allclose(clipped["w"], mx.array([1.5, 2.0], dtype=mx.float64), atol=1e-6)
+        )
+
     def test_init_from_state(self):
         class Model(nn.Module):
             def __init__(self):

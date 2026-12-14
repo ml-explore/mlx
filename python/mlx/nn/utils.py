@@ -202,13 +202,23 @@ def clip_grad_norm_sharded(
         gradients and the global gradient norm.
     """
 
+    def squared_norm(g):
+        if mx.issubdtype(g.dtype, mx.complexfloating):
+            return (g.real.square() + g.imag.square()).sum()
+        if g.dtype in (mx.float32, mx.float64):
+            return g.square().sum()
+        return g.astype(mx.float32).square().sum()
+
+    def scale(g):
+        if g.dtype in (mx.float64, mx.complex64):
+            return (g * normalizer).astype(g.dtype)
+        return (g.astype(mx.float32) * normalizer).astype(g.dtype)
+
     local_norm_squared = tree_reduce(
-        lambda acc, g: acc + g.astype(mx.float32).square().sum(), gradients, 0.0
+        lambda acc, g: acc + squared_norm(g), gradients, 0.0
     )
     global_norm_squared = mx.distributed.all_sum(local_norm_squared, group=group)
     grad_norm = mx.sqrt(global_norm_squared)
     normalizer = mx.minimum(max_norm / (grad_norm + 1e-6), 1.0)
-    clipped_gradients = tree_map(
-        lambda g: (g.astype(mx.float32) * normalizer).astype(g.dtype), gradients
-    )
+    clipped_gradients = tree_map(scale, gradients)
     return clipped_gradients, grad_norm

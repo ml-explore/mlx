@@ -469,6 +469,31 @@ class MLXDistributedCommonTestCase(mlx_tests.MLXTestCase):
                 mx.allclose(clipped["a"], mx.array(expected), rtol=1e-3, atol=1e-7)
             )
 
+    def test_clip_grad_norm_sharded_complex(self):
+        world = mx.distributed.init()
+        N = world.size()
+
+        grads_slice = {"a": mx.array([3.0 + 4.0j], dtype=mx.complex64)}
+        expected_norm = math.sqrt(N) * 5.0
+
+        clipped, grad_norm = clip_grad_norm_sharded(
+            grads_slice, max_norm=1e9, group=world
+        )
+        mx.eval(clipped, grad_norm)
+        self.assertEqual(grad_norm.dtype, mx.float32)
+        self.assertAlmostEqual(grad_norm.item(), expected_norm, places=4)
+        self.assertEqual(clipped["a"].dtype, mx.complex64)
+        self.assertTrue(mx.allclose(clipped["a"], grads_slice["a"], atol=1e-6))
+
+        max_norm = 1.0
+        clipped, grad_norm = clip_grad_norm_sharded(
+            grads_slice, max_norm=max_norm, group=world
+        )
+        mx.eval(clipped, grad_norm)
+        scale = max_norm / (expected_norm + 1e-6)
+        self.assertEqual(clipped["a"].dtype, mx.complex64)
+        self.assertTrue(mx.allclose(clipped["a"], grads_slice["a"] * scale, atol=1e-5))
+
     def test_jaccl_all_gather_factory_validation(self):
         # A custom side-channel factory is only valid with the jaccl backend.
         with self.assertRaises(ValueError):

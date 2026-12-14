@@ -990,12 +990,20 @@ def clip_grad_norm(grads, max_norm):
     if max_norm < 0:
         raise ValueError(f"max_norm should be >=0, {max_norm} was provided instead")
 
-    norm_squared = tree_reduce(
-        lambda acc, g: acc + g.astype(mx.float32).square().sum(), grads, 0.0
-    )
+    def squared_norm(g):
+        if mx.issubdtype(g.dtype, mx.complexfloating):
+            return (g.real.square() + g.imag.square()).sum()
+        if g.dtype in (mx.float32, mx.float64):
+            return g.square().sum()
+        return g.astype(mx.float32).square().sum()
+
+    def scale(g):
+        if g.dtype in (mx.float64, mx.complex64):
+            return (g * normalizer).astype(g.dtype)
+        return (g.astype(mx.float32) * normalizer).astype(g.dtype)
+
+    norm_squared = tree_reduce(lambda acc, g: acc + squared_norm(g), grads, 0.0)
     total_norm = mx.sqrt(norm_squared)
     normalizer = mx.minimum(max_norm / (total_norm + 1e-6), 1.0)
-    clipped_grads = tree_map(
-        lambda g: (g.astype(mx.float32) * normalizer).astype(g.dtype), grads
-    )
+    clipped_grads = tree_map(scale, grads)
     return clipped_grads, total_norm
