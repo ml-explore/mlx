@@ -48,10 +48,12 @@ struct StreamThread {
   std::condition_variable cond;
   bool stop;
   std::thread thread;
-  // Worker-side error preserved for already-queued signal_event tasks even
-  // after the caller-facing `error` is consumed by check_error().
-  Error error;
-  Error worker_error;
+  // Shared failure record for the current submission generation. Queued tasks,
+  // waits, and signals capture this generation at enqueue time; check_error()
+  // rotates to a fresh Error without mutating the old one so already-queued
+  // signals preserve the original failure while subsequent submissions start
+  // clean.
+  std::shared_ptr<Error> current_error{std::make_shared<Error>()};
 
   StreamThread() : stop(false), thread(&StreamThread::thread_fn, this) {}
 
@@ -81,17 +83,41 @@ struct StreamThread {
     }
   }
 
-  void enqueue(std::function<void()> f) {
-    if (is_main_thread()) {
-      error.check();
-    }
+  void check_error() {
+    Error::Message msg;
     {
       std::lock_guard<std::mutex> lk(mtx);
-      if (stop) {
-        throw std::runtime_error(
-            "Cannot enqueue work after stream is stopped.");
+      if ((msg = current_error->message())) {
+        current_error = std::make_shared<Error>();
       }
-      q.emplace(std::move(f));
+    }
+    if (msg) {
+      throw std::runtime_error(*msg);
+    }
+  }
+
+  void enqueue(std::function<void(std::shared_ptr<Error>)> f) {
+    Error::Message err_msg;
+    {
+      std::lock_guard<std::mutex> lk(mtx);
+      if (is_main_thread()) {
+        if ((err_msg = current_error->message())) {
+          current_error = std::make_shared<Error>();
+        }
+      }
+      if (!err_msg) {
+        if (stop) {
+          throw std::runtime_error(
+              "Cannot enqueue work after stream is stopped.");
+        }
+        auto gen = current_error;
+        q.emplace([f = std::move(f), gen = std::move(gen)]() mutable {
+          f(std::move(gen));
+        });
+      }
+    }
+    if (err_msg) {
+      throw std::runtime_error(*err_msg);
     }
     cond.notify_one();
   }
@@ -127,21 +153,14 @@ Scheduler::~Scheduler() = default;
 
 void Scheduler::enqueue(Stream s, std::function<void()> task) {
   auto& st = get_thread(s);
-  st.enqueue([&st,
-              clear_worker = !st.error.valid(),
-              task = std::move(task)]() mutable {
-    if (clear_worker) {
-      st.worker_error = Error{};
-    }
+  st.enqueue([task = std::move(task)](std::shared_ptr<Error> err) mutable {
     try {
       task();
     } catch (const std::exception& error) {
-      // Set error to stream only when no error happended before, to
+      // Set error on this generation only when no error happened before, to
       // preserve the earliest error.
-      if (!st.error.valid()) {
-        auto msg = std::make_shared<std::string>(error.what());
-        st.error.set_message(msg);
-        st.worker_error.set_message(std::move(msg));
+      if (!err->valid()) {
+        err->set_message(std::make_shared<std::string>(error.what()));
       }
     }
   });
@@ -153,10 +172,14 @@ void Scheduler::wait_event(
     std::function<void(Event&)> task) {
   assert(s.device == Device::cpu);
   auto& st = get_thread(s);
-  st.enqueue([&st, event = std::move(event), task = std::move(task)]() mutable {
+  st.enqueue([event = std::move(event),
+              task = std::move(task)](std::shared_ptr<Error> err) mutable {
     task(event);
-    // Poison current stream if the waited event has error.
-    st.error.store_if_valid(event.load_error());
+    // Poison current generation if the waited event has an error, preserving
+    // the earliest error in this generation.
+    if (!err->valid()) {
+      err->store_if_valid(event.load_error());
+    }
   });
 }
 
@@ -166,18 +189,19 @@ void Scheduler::signal_event(
     std::function<void(Event&)> task) {
   assert(s.device == Device::cpu);
   auto& st = get_thread(s);
-  st.enqueue([&st, event = std::move(event), task = std::move(task)]() mutable {
-    // Snapshot the worker error if current stream has one so clearing
-    // st.error cannot race with downstream event readers.
-    if (st.worker_error.valid()) {
-      event.latch_error(st.worker_error);
+  st.enqueue([event = std::move(event),
+              task = std::move(task)](std::shared_ptr<Error> err) mutable {
+    // Snapshot the generation error if one occurred so clearing the stream's
+    // error cannot race with downstream event readers.
+    if (err->valid()) {
+      event.latch_error(*err);
     }
     task(event);
   });
 }
 
 void Scheduler::check_error(Stream s) {
-  get_thread(s).error.check();
+  get_thread(s).check_error();
 }
 
 StreamThread& Scheduler::get_thread(Stream s) {

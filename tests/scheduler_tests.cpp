@@ -489,27 +489,6 @@ TEST_CASE("test cpu event wait before transitive gpu consumers") {
   array ok = full({4, 4}, 5.0f, float32, s_gpu1);
   CHECK_EQ(sum(ok, s_gpu1).item<float>(), doctest::Approx(16 * 5.0f));
 
-  // CPU error propagation survives check_error(s_cpu) clearing stream error
-  // before a queued Event::signal executes.
-  std::promise<void> sig_gate;
-  auto sig_future = sig_gate.get_future().share();
-  std::promise<void> fail_done;
-  auto fail_done_future = fail_done.get_future();
-  scheduler::enqueue(
-      s_cpu, []() { throw std::runtime_error("cleared before signal"); });
-  scheduler::enqueue(s_cpu, [&]() {
-    fail_done.set_value();
-    sig_future.wait();
-  });
-  fail_done_future.wait();
-  Event e_cleared(s_cpu);
-  e_cleared.set_value(1);
-  e_cleared.signal(s_cpu);
-  // Consume stream error before e_cleared.signal executes on the worker.
-  CHECK_THROWS_AS(scheduler::check_error(s_cpu), std::runtime_error);
-  sig_gate.set_value();
-  CHECK_THROWS_AS(e_cleared.wait(), std::runtime_error);
-
   // 4. clear_streams() on worker thread terminates within a bounded deadline.
   std::promise<void> teardown_gate;
   auto teardown_future = teardown_gate.get_future().share();
@@ -533,4 +512,120 @@ TEST_CASE("test cpu event wait before transitive gpu consumers") {
   worker.join();
   CHECK_EQ(status, std::future_status::ready);
   synchronize(s_cpu);
+}
+
+TEST_CASE("test cpu scheduler error propagation across generations") {
+  auto check_throws_msg = [](auto&& fn, const char* expected) {
+    try {
+      fn();
+      FAIL("Expected std::runtime_error containing: " << expected);
+    } catch (const std::runtime_error& e) {
+      CHECK(std::string(e.what()).find(expected) != std::string::npos);
+    }
+  };
+
+  auto s_cpu = new_stream(Device::cpu);
+
+  // 1. Direct producer failure: both event consumers observe the error.
+  {
+    std::promise<void> gate;
+    auto gate_f = gate.get_future().share();
+    Event e(s_cpu);
+    e.set_value(1);
+    scheduler::enqueue(s_cpu, [gate_f]() {
+      gate_f.wait();
+      throw std::runtime_error("direct failure");
+    });
+    e.signal(s_cpu);
+    gate.set_value();
+    check_throws_msg([&]() { e.wait(); }, "direct failure");
+    check_throws_msg([&]() { e.wait(); }, "direct failure");
+    check_throws_msg(
+        [&]() { scheduler::check_error(s_cpu); }, "direct failure");
+  }
+
+  // 2. Intervening ordinary task, error cleared after signal.
+  {
+    std::promise<void> gate;
+    auto gate_f = gate.get_future().share();
+    Event e(s_cpu);
+    e.set_value(1);
+    scheduler::enqueue(s_cpu, [gate_f]() {
+      gate_f.wait();
+      throw std::runtime_error("intervening after signal");
+    });
+    scheduler::enqueue(s_cpu, []() {});
+    e.signal(s_cpu);
+    gate.set_value();
+    check_throws_msg([&]() { e.wait(); }, "intervening after signal");
+    check_throws_msg([&]() { e.wait(); }, "intervening after signal");
+    check_throws_msg(
+        [&]() { scheduler::check_error(s_cpu); }, "intervening after signal");
+  }
+
+  // 3. Intervening task, error cleared before queued signal executes.
+  {
+    std::promise<void> fail_gate;
+    auto fail_gate_f = fail_gate.get_future().share();
+    std::promise<void> fail_done;
+    auto fail_done_f = fail_done.get_future();
+    std::promise<void> sig_gate;
+    auto sig_gate_f = sig_gate.get_future().share();
+
+    Event e(s_cpu);
+    e.set_value(1);
+    scheduler::enqueue(s_cpu, [fail_gate_f]() {
+      fail_gate_f.wait();
+      throw std::runtime_error("cleared before signal");
+    });
+    scheduler::enqueue(s_cpu, [&fail_done, sig_gate_f]() {
+      fail_done.set_value();
+      sig_gate_f.wait();
+    });
+    e.signal(s_cpu);
+
+    fail_gate.set_value();
+    fail_done_f.wait();
+    // Consume stream error while e.signal is still queued behind sig_gate.
+    check_throws_msg(
+        [&]() { scheduler::check_error(s_cpu); }, "cleared before signal");
+    sig_gate.set_value();
+    check_throws_msg([&]() { e.wait(); }, "cleared before signal");
+    check_throws_msg([&]() { e.wait(); }, "cleared before signal");
+  }
+
+  // 4. Transitive CPU A -> CPU B error propagation.
+  {
+    auto s_cpu_b = new_stream(Device::cpu);
+    std::promise<void> gate;
+    auto gate_f = gate.get_future().share();
+    Event e_a(s_cpu);
+    e_a.set_value(1);
+    Event e_b(s_cpu_b);
+    e_b.set_value(1);
+    scheduler::enqueue(s_cpu, [gate_f]() {
+      gate_f.wait();
+      throw std::runtime_error("transitive cpu error");
+    });
+    e_a.signal(s_cpu);
+    e_a.wait(s_cpu_b);
+    e_b.signal(s_cpu_b);
+    gate.set_value();
+    check_throws_msg([&]() { e_b.wait(); }, "transitive cpu error");
+    check_throws_msg([&]() { e_b.wait(); }, "transitive cpu error");
+    check_throws_msg(
+        [&]() { scheduler::check_error(s_cpu); }, "transitive cpu error");
+    check_throws_msg(
+        [&]() { scheduler::check_error(s_cpu_b); }, "transitive cpu error");
+  }
+
+  // 5. Fresh signal after error recovery without an intervening ordinary task.
+  {
+    Event e_fresh(s_cpu);
+    e_fresh.set_value(1);
+    e_fresh.signal(s_cpu);
+    e_fresh.wait();
+    e_fresh.wait();
+    synchronize(s_cpu);
+  }
 }
