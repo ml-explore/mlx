@@ -1981,6 +1981,24 @@ class TestAutograd(mlx_tests.MLXTestCase):
                     self.assertEqual(dx.dtype, dtype)
                     self.assertEqual(dx.item(), expected)
 
+    def test_where_grad_nan_cotangent(self):
+        x = mx.array([4.0, -1.0])
+        grad = mx.grad(lambda x: mx.sqrt(mx.where(x > 0, x, 0.0)).sum())(x)
+        self.assertTrue(mx.array_equal(grad, mx.array([0.25, 0.0])))
+
+        cond = mx.array([True, False])
+        x = mx.array([1.0, 2.0])
+        y = mx.array([3.0, 4.0])
+        nan = mx.array([mx.nan, mx.nan])
+
+        _, (dx, dy) = mx.vjp(lambda x, y: mx.where(cond, x, y), [x, y], [nan])
+        expected = mx.array([mx.nan, 0.0])
+        self.assertTrue(mx.array_equal(dx, expected, equal_nan=True))
+        self.assertTrue(mx.array_equal(dy, expected[::-1], equal_nan=True))
+
+        _, (jvp,) = mx.jvp(lambda y: mx.where(cond, x, y), [y], [nan])
+        self.assertTrue(mx.array_equal(jvp, expected[::-1], equal_nan=True))
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()
