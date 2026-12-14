@@ -13,6 +13,7 @@ struct EventCounter {
   std::mutex mtx;
   std::condition_variable cv;
   std::atomic<Error*> error;
+  Error snapshot_error;
 
   void wait(uint64_t val) {
     std::unique_lock<std::mutex> lk(mtx);
@@ -58,6 +59,14 @@ bool Event::is_signaled() const {
 
 std::atomic<Error*>& Event::error() {
   return cast<EventCounter>().error;
+}
+
+void Event::latch_error(const Error& err) {
+  auto& ec = cast<EventCounter>();
+  if (auto msg = err.message(); msg && !ec.snapshot_error.valid()) {
+    ec.snapshot_error.set_message(std::move(msg));
+    ec.error.store(&ec.snapshot_error, std::memory_order_release);
+  }
 }
 
 } // namespace mlx::core

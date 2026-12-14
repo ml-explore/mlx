@@ -77,6 +77,7 @@ class AtomicEvent {
 
 struct EventImpl {
   std::atomic<Error*> error;
+  Error snapshot_error;
 
   // CudaEvent is preferred when possible because it is fast, however we have
   // to fallback to AtomicEvent in following cases:

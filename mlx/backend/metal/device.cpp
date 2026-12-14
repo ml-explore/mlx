@@ -643,11 +643,14 @@ void CommandEncoder::wait_event(Event event, uint64_t value) {
   end_encoding();
   auto& impl = event.cast<EventImpl>();
   auto* mtl_event = impl.mtl_event();
+  // Read signaledValue() before load_error() so any error latched prior to
+  // signal(value) is guaranteed to be observed on the already-signaled path.
+  bool signaled = mtl_event->signaledValue() >= value;
   bool has_err = event.load_error() != nullptr;
   if (has_err ||
-      ((event.stream().device == mlx::core::Device::cpu ||
-        impl.is_deferred(value)) &&
-       mtl_event->signaledValue() < value)) {
+      (!signaled &&
+       (event.stream().device == mlx::core::Device::cpu ||
+        impl.is_deferred(value)))) {
     // Flush prior GPU work so producers waiting on it cannot deadlock, then
     // wait for the event on the host before committing subsequent GPU work.
     if (buffer_ops_ > 0 || !signal_events_.empty() ||
@@ -767,37 +770,32 @@ void CommandEncoder::commit(std::function<void()> completion) {
     done->completion = std::move(completion);
     buffer_->commit();
   } else {
-    std::unique_lock lk(commit_mtx_);
-    bool failed = deferred_failed_.load(std::memory_order_acquire);
-    if (failed && commit_queue_.empty()) {
-      deferred_failed_.store(false, std::memory_order_release);
+    auto shared_completion = completion
+        ? std::make_shared<std::function<void()>>(std::move(completion))
+        : nullptr;
+    std::function<void()> handler_cb;
+    std::function<void()> cancel_cb;
+    if (shared_completion) {
+      handler_cb = [shared_completion]() { (*shared_completion)(); };
+      cancel_cb = [shared_completion]() { (*shared_completion)(); };
     }
-    if (failed && has_work) {
-      lk.unlock();
-      cancel_current_buffer();
-    } else if (
-        cpu_wait_events_.empty() && commit_queue_.empty() &&
-        !has_pending_commits_.load(std::memory_order_relaxed)) {
-      lk.unlock();
-      pending_dones_.clear();
-      done->wait_events = std::move(wait_events_);
-      done->signal_events = std::move(signal_events_);
-      done->completion = std::move(completion);
-      buffer_->commit();
-    } else {
-      lk.unlock();
-      auto shared_completion = completion
-          ? std::make_shared<std::function<void()>>(std::move(completion))
-          : nullptr;
-      std::function<void()> handler_cb;
-      std::function<void()> cancel_cb;
-      if (shared_completion) {
-        handler_cb = [shared_completion]() { (*shared_completion)(); };
-        cancel_cb = [shared_completion]() { (*shared_completion)(); };
+    auto sig_events = signal_events_;
+    bool notify_worker = false;
+    bool cancel_cur = false;
+    bool commit_direct = false;
+    {
+      std::lock_guard lk(commit_mtx_);
+      bool failed = deferred_failed_.load(std::memory_order_acquire);
+      if (failed && commit_queue_.empty()) {
+        deferred_failed_.store(false, std::memory_order_release);
       }
-      auto sig_events = signal_events_;
-      {
-        lk.lock();
+      if (failed && has_work) {
+        cancel_cur = true;
+      } else if (
+          cpu_wait_events_.empty() && commit_queue_.empty() &&
+          !has_pending_commits_.load(std::memory_order_relaxed)) {
+        commit_direct = true;
+      } else {
         if (!commit_worker_.joinable()) {
           commit_worker_ = std::thread([this]() { run_commit_worker(); });
         }
@@ -818,7 +816,21 @@ void CommandEncoder::commit(std::function<void()> completion) {
         done->wait_events = std::move(wait_events_);
         done->signal_events = std::move(signal_events_);
         has_pending_commits_.store(true, std::memory_order_release);
+        notify_worker = true;
       }
+    }
+    if (cancel_cur) {
+      if (cancel_cb) {
+        completion = std::move(cancel_cb);
+      }
+      cancel_current_buffer();
+    } else if (commit_direct) {
+      pending_dones_.clear();
+      done->wait_events = std::move(wait_events_);
+      done->signal_events = std::move(signal_events_);
+      done->completion = std::move(handler_cb);
+      buffer_->commit();
+    } else if (notify_worker) {
       commit_cv_.notify_one();
     }
   }

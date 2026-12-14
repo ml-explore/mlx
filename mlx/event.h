@@ -32,6 +32,9 @@ class Event {
     error().store(&err);
   }
 
+  // Snapshot an error into the event so it outlives stream error clearing
+  void latch_error(const Error& err);
+
   // Get the error associated with the event
   Error* load_error() const {
     if (!valid()) {

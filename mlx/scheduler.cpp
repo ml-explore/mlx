@@ -157,9 +157,10 @@ void Scheduler::signal_event(
   assert(s.device == Device::cpu);
   auto& st = get_thread(s);
   st.enqueue([&st, event = std::move(event), task = std::move(task)]() mutable {
-    // Poison the signal event if current stream has error.
+    // Snapshot the error if current stream has one so clearing st.error
+    // cannot race with downstream event readers.
     if (st.error.valid()) {
-      event.set_error(st.error);
+      event.latch_error(st.error);
     }
     task(event);
   });

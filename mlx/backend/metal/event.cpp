@@ -67,16 +67,16 @@ void Event::wait(Stream stream) {
 void Event::signal(Stream stream) {
   if (stream.device == Device::cpu) {
     scheduler::signal_event(stream, *this, [value = value()](Event& self) {
-      auto& impl = self.cast<metal::EventImpl>();
-      if (auto* err = self.load_error(); err != nullptr) {
-        impl.latch_error(*err);
-      }
-      impl.signal(value);
+      self.cast<metal::EventImpl>().signal(value);
     });
   } else {
     auto& encoder = metal::get_command_encoder(stream);
     encoder.signal_event(*this, value());
   }
+}
+
+void Event::latch_error(const Error& err) {
+  cast<metal::EventImpl>().latch_error(err);
 }
 
 bool Event::is_signaled() const {

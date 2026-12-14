@@ -408,4 +408,12 @@ std::atomic<Error*>& Event::error() {
   return cast<cu::EventImpl>().error;
 }
 
+void Event::latch_error(const Error& err) {
+  auto& impl = cast<cu::EventImpl>();
+  if (auto msg = err.message(); msg && !impl.snapshot_error.valid()) {
+    impl.snapshot_error.set_message(std::move(msg));
+    impl.error.store(&impl.snapshot_error, std::memory_order_release);
+  }
+}
+
 } // namespace mlx::core
