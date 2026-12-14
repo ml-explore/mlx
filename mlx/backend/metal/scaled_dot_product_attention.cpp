@@ -317,7 +317,7 @@ void sdpa_full_self_attention_nax(
 
   std::string base_name;
   base_name.reserve(128);
-  concatenate_small_int(
+  concatenate(
       base_name,
       split_d ? "steel_attention_dsplit_" : "steel_attention_",
       type_to_name(q),
@@ -584,7 +584,7 @@ void sdpa_full_self_attention_metal(
 
   std::string base_name;
   base_name.reserve(128);
-  concatenate_small_int(
+  concatenate(
       base_name,
       "steel_attention_",
       type_to_name(q),
@@ -730,7 +730,7 @@ bool sdpa_vector(
   // Set the kernel name
   std::string kname;
   kname.reserve(64);
-  concatenate_small_int(
+  concatenate(
       kname,
       "sdpa_vector_",
       get_type_string(q.dtype()),
@@ -845,9 +845,9 @@ void sdpa_vector_2pass(
   if (!mask && !sinks && window_size <= 0 && q.shape(2) == 1 &&
       q.shape(1) == gqa_factor * k.shape(1) && q.shape(-1) == v.shape(-1) &&
       gqa_dims && k.shape(2) >= 8192) {
-    concatenate_small_int(kname, "_gqa_", gqa_factor);
+    concatenate(kname, "_gqa_", gqa_factor);
   }
-  concatenate_small_int(
+  concatenate(
       kname,
       '_',
       get_type_string(q.dtype()),
@@ -1008,7 +1008,7 @@ void sdpa_vector_2pass(
 
   // Final pass
   kname.clear();
-  concatenate_small_int(
+  concatenate(
       kname,
       "sdpa_vector_2pass_2_",
       get_type_string(q.dtype()),
@@ -1108,7 +1108,7 @@ void sdpa_split(
   std::string base_name;
   base_name.reserve(128);
   if (nax) {
-    concatenate_small_int(
+    concatenate(
         base_name,
         "steel_attention_split_",
         type_to_name(q),
@@ -1119,7 +1119,7 @@ void sdpa_split(
         "_wn",
         wn);
   } else {
-    concatenate_small_int(
+    concatenate(
         base_name,
         "steel_attention_split_",
         type_to_name(q),
@@ -1193,8 +1193,7 @@ void sdpa_split(
 
   std::string kname;
   kname.reserve(32);
-  concatenate_small_int(
-      kname, "sdpa_split_reduce_", get_type_string(q.dtype()), "_", bd);
+  concatenate(kname, "sdpa_split_reduce_", get_type_string(q.dtype()), "_", bd);
   kernel = d.get_kernel(kname);
   compute_encoder.set_compute_pipeline_state(kernel);
 
@@ -2127,8 +2126,7 @@ void ScaledDotProductAttentionVJP::eval_gpu(
 
   std::string odo_name;
   odo_name.reserve(32);
-  concatenate_small_int(
-      odo_name, "sdpa_vjp_odo_", get_type_string(q.dtype()), "_", Dv);
+  concatenate(odo_name, "sdpa_vjp_odo_", get_type_string(q.dtype()), "_", Dv);
 
   auto odo_kernel = d.get_kernel(odo_name);
 

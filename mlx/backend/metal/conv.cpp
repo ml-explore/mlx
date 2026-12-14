@@ -121,7 +121,7 @@ void explicit_gemm_conv_ND_gpu(
   // Prepare unfolding kernel
   std::string kname;
   kname.reserve(32);
-  concatenate_small_int(kname, "naive_unfold_nd_", type_to_name(in), "_", N);
+  concatenate(kname, "naive_unfold_nd_", type_to_name(in), "_", N);
   auto& compute_encoder = metal::get_command_encoder(s);
   auto kernel = d.get_kernel(kname);
 
@@ -226,11 +226,7 @@ void explicit_gemm_conv_group_ND_gpu(
   // Prepare unfolding kernel
   std::string kname;
   kname.reserve(32);
-
-  // clang-format off
-  concatenate_small_int(
-      kname, "naive_unfold_transpose_nd_",
-      type_to_name(in), "_", N); // clang-format on
+  concatenate(kname, "naive_unfold_transpose_nd_", type_to_name(in), '_', N);
 
   auto& compute_encoder = metal::get_command_encoder(s);
   auto kernel = d.get_kernel(kname);
@@ -410,7 +406,7 @@ void implicit_gemm_conv_2D_gpu(
   kname.reserve(64);
 
   // clang-format off
-  concatenate_small_int(
+  concatenate(
       kname,
       "implicit_gemm_conv_2d_",
       type_to_name(out),
@@ -587,7 +583,7 @@ void implicit_gemm_conv_2D_general_gpu(
   kname.reserve(64);
 
   // clang-format off
-  concatenate_small_int(
+  concatenate(
       kname,
       "implicit_gemm_conv_2d_general_",
       type_to_name(out),
@@ -596,7 +592,7 @@ void implicit_gemm_conv_2D_general_gpu(
 
   std::string hash_name;
   hash_name.reserve(64);
-  concatenate_small_int(hash_name, kname, "_alC_", align_C);
+  concatenate(hash_name, kname, "_alC_", align_C);
   metal::MTLFCList func_consts = {
       {&align_C, MTL::DataType::DataTypeBool, 200},
   };
@@ -714,7 +710,7 @@ void implicit_gemm_conv_3D_gpu(
   kname.reserve(64);
 
   // clang-format off
-  concatenate_small_int(
+  concatenate(
       kname,
       "implicit_gemm_conv_3d_",
       type_to_name(out),
@@ -1095,7 +1091,7 @@ void winograd_conv_2D_gpu(
     std::string kname;
     kname.reserve(32);
     // clang-format off
-    concatenate_small_int(
+    concatenate(
         kname,
         "winograd_conv_2d_weight_transform_",
         type_to_name(out),
@@ -1218,7 +1214,7 @@ void winograd_conv_2D_gpu(
       kname.reserve(32);
 
       // clang-format off
-      concatenate_small_int(
+      concatenate(
           kname,
           "winograd_conv_2d_input_transform_",
           type_to_name(out),
@@ -1282,7 +1278,7 @@ void winograd_conv_2D_gpu(
       kname.reserve(32);
 
       // clang-format off
-      concatenate_small_int(
+      concatenate(
           kname,
           "winograd_conv_2d_output_transform_",
           type_to_name(out),

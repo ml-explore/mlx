@@ -430,8 +430,7 @@ void row_reduce_small(
   if (large) {
     kname += "_large";
   }
-  concatenate_small_int(
-      kname, "_", n, "_reduce_", op_name, type_to_name(in_type));
+  concatenate(kname, "_", n, "_reduce_", op_name, type_to_name(in_type));
   auto kernel = get_reduce_kernel(
       d,
       kname,
@@ -524,8 +523,7 @@ void row_reduce_looped(
   if (large) {
     kname += "_large";
   }
-  concatenate_small_int(
-      kname, "_", n, "_reduce_", op_name, type_to_name(in_type));
+  concatenate(kname, "_", n, "_reduce_", op_name, type_to_name(in_type));
   auto kernel = get_reduce_kernel(
       d,
       kname,
@@ -606,8 +604,7 @@ void strided_reduce_small(
   if (large) {
     kname += "_large";
   }
-  concatenate_small_int(
-      kname, "_", n, "_reduce_", op_name, type_to_name(in_type));
+  concatenate(kname, "_", n, "_reduce_", op_name, type_to_name(in_type));
   auto kernel = get_reduce_kernel(
       d,
       kname,
@@ -694,8 +691,7 @@ void strided_reduce_longcolumn(
   if (large) {
     kname += "_large";
   }
-  concatenate_small_int(
-      kname, "_", n, "_reduce_", op_name, type_to_name(in_type));
+  concatenate(kname, "_", n, "_reduce_", op_name, type_to_name(in_type));
   auto kernel = get_reduce_kernel(
       d,
       kname,
@@ -784,7 +780,7 @@ void strided_reduce_looped(
   if (large) {
     kname += "_large";
   }
-  concatenate_small_int(
+  concatenate(
       kname,
       "_",
       n,
@@ -865,7 +861,7 @@ void strided_reduce_2pass(
   if (large) {
     kname += "_large";
   }
-  concatenate_small_int(
+  concatenate(
       kname,
       "_",
       n,

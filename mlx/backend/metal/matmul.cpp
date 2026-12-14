@@ -235,7 +235,7 @@ void steel_matmul_regular_axpby_nax(
   base_name.reserve(80);
 
   // clang-format off
-  concatenate_small_int(
+  concatenate(
       base_name,
       "steel_gemm_fused_nax_",
       (transpose_a ? 't' : 'n'),
@@ -409,7 +409,7 @@ void steel_matmul_regular_axpby(
   base_name.reserve(80);
 
   // clang-format off
-  concatenate_small_int(
+  concatenate(
       base_name,
       "steel_gemm_fused_",
       (transpose_a ? 't' : 'n'),
@@ -585,7 +585,7 @@ void steel_gemm_splitk_axpby(
   kname.reserve(128);
 
   // clang-format off
-  concatenate_small_int(
+  concatenate(
       kname,
       "steel_gemm_splitk_",
       (transpose_a ? 't' : 'n'),
@@ -648,12 +648,17 @@ void steel_gemm_splitk_axpby(
   {
     const bool do_axpby = CHECK_AB && (alpha != 1.0f || beta != 0.0f);
 
-    // kernel_name.reserve(64);
-    auto kernel_name = "steel_gemm_splitk_accum_" + type_to_name(out) + "_" +
-        type_to_name(C_split);
+    std::string kernel_name;
+    kernel_name.reserve(64);
+    concatenate(
+        kernel_name,
+        "steel_gemm_splitk_accum_",
+        type_to_name(out),
+        '_',
+        type_to_name(C_split));
 
     if (do_axpby) {
-      kernel_name = kernel_name + "_axbpy";
+      concatenate(kernel_name, "_axbpy");
     }
 
     auto kernel = get_steel_gemm_splitk_accum_kernel(
@@ -783,7 +788,7 @@ void steel_gemm_splitk_axpby_nax(
   base_name.reserve(80);
 
   // clang-format off
-  concatenate_small_int(
+  concatenate(
       base_name,
       "steel_gemm_splitk_nax_",
       (transpose_a ? 't' : 'n'),
@@ -868,12 +873,17 @@ void steel_gemm_splitk_axpby_nax(
   {
     const bool do_axpby = CHECK_AB && (alpha != 1.0f || beta != 0.0f);
 
-    // kernel_name.reserve(64);
-    auto kernel_name = "steel_gemm_splitk_accum_" + type_to_name(out) + "_" +
-        type_to_name(C_split);
+    std::string kernel_name;
+    kernel_name.reserve(64);
+    concatenate(
+        kernel_name,
+        "steel_gemm_splitk_accum_",
+        type_to_name(out),
+        '_',
+        type_to_name(C_split));
 
     if (do_axpby) {
-      kernel_name = kernel_name + "_axbpy";
+      concatenate(kernel_name, "_axbpy");
     }
 
     auto kernel = get_steel_gemm_splitk_accum_kernel(
@@ -1027,7 +1037,7 @@ void steel_matmul_axpby(
     std::string base_name;
     base_name.reserve(64);
     // clang-format off
-    concatenate_small_int(
+    concatenate(
         base_name,
         "steel_gemm_thin_nax_n", (transpose_b ? 't' : 'n'),
         '_', type_to_name(out),
@@ -1202,7 +1212,7 @@ void dot_product(
   kname.reserve(64);
 
   // clang-format off
-  concatenate_small_int(
+  concatenate(
       kname,
       "dot_product_",
       type_to_name(a),
@@ -1345,7 +1355,7 @@ void gemv_axbpy(
   const bool do_axpby = CHECK_AB && (alpha != 1.0f || beta != 0.0f);
 
   // clang-format off
-  concatenate_small_int(
+  concatenate(
       kname,
       "_bm", bm, "_bn", bn,
       "_sm", sm, "_sn", sn,
@@ -2091,7 +2101,7 @@ void BlockMaskedMM::eval_gpu(const std::vector<array>& inputs, array& out) {
     }
 
     // clang-format off
-    concatenate_small_int(
+    concatenate(
         kname,
         "_outmask_", out_mask_nm,
         "_opmask_", op_mask_nm,
@@ -2216,7 +2226,7 @@ void BlockMaskedMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   kname.reserve(128);
 
   // clang-format off
-  concatenate_small_int(
+  concatenate(
       kname,
       "steel_gemm_block_outmask_", out_mask_nm,
       "_opmask_", op_mask_nm,
@@ -2391,7 +2401,7 @@ void gather_mm_rhs(
   base_name.reserve(64);
 
   // clang-format off
-  concatenate_small_int(
+  concatenate(
       base_name,
       "steel_gather_mm_rhs_n",
       transpose_b ? 't' : 'n',
@@ -2526,7 +2536,7 @@ void gather_mm_rhs_nax(
   base_name.reserve(64);
 
   // clang-format off
-  concatenate_small_int(
+  concatenate(
       base_name,
       "steel_gather_mm_rhs_nax_n",
       transpose_b ? 't' : 'n',
@@ -2687,7 +2697,7 @@ void gather_mv(
   }
 
   // clang-format off
-  concatenate_small_int(
+  concatenate(
       kname,
       "_bm", bm, "_bn", bn,
       "_sm", sm, "_sn", sn,
@@ -2900,7 +2910,7 @@ void gather_mm(
   base_name.reserve(128);
 
   // clang-format off
-  concatenate_small_int(
+  concatenate(
       base_name,
       "steel_gather_mm_",
       transpose_a ? 't' : 'n',
@@ -3130,7 +3140,7 @@ void segmented_mm(
   }
 
   // clang-format off
-  concatenate_small_int(
+  concatenate(
       base_name,
       transpose_a ? 't' : 'n',
       transpose_b ? 't' : 'n',

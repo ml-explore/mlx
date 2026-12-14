@@ -63,7 +63,7 @@ void single_block_sort(
   std::string kname;
   kname.reserve(64);
   // clang-format off
-  concatenate_small_int(
+  concatenate(
       kname,
       contiguous ? "c" : "nc",
       argsort ? "arg" : "",
@@ -167,7 +167,7 @@ void multi_block_sort(
     std::string kname;
     kname.reserve(64);
     // clang-format off
-    concatenate_small_int(
+    concatenate(
         kname,
         "sort_mbsort_", type_to_name(dev_vals_0),
         '_', type_to_name(dev_idxs_0),
@@ -211,7 +211,7 @@ void multi_block_sort(
       std::string kname;
       kname.reserve(64);
       // clang-format off
-      concatenate_small_int(
+      concatenate(
           kname,
           "partition_mbsort_", type_to_name(dev_vals_in),
           '_', type_to_name(dev_idxs_in),
@@ -239,7 +239,7 @@ void multi_block_sort(
       std::string kname;
       kname.reserve(64);
       // clang-format off
-      concatenate_small_int(
+      concatenate(
           kname,
           "merge_mbsort_", type_to_name(dev_vals_in),
           '_', type_to_name(dev_idxs_in),
