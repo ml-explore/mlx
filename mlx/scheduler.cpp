@@ -47,13 +47,14 @@ struct StreamThread {
   std::queue<std::function<void()>> q;
   std::condition_variable cond;
   bool stop;
-  std::thread thread;
   // Shared failure record for the current submission generation. Queued tasks,
   // waits, and signals capture this generation at enqueue time; check_error()
   // rotates to a fresh Error without mutating the old one so already-queued
   // signals preserve the original failure while subsequent submissions start
   // clean.
   std::shared_ptr<Error> current_error{std::make_shared<Error>()};
+  // Start last: unwinding a joinable thread on allocation failure terminates.
+  std::thread thread;
 
   StreamThread() : stop(false), thread(&StreamThread::thread_fn, this) {}
 

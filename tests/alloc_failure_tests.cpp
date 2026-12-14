@@ -17,6 +17,7 @@
 
 #include "mlx/backend/metal/device.h"
 #include "mlx/mlx.h"
+#include "mlx/scheduler.h"
 
 using namespace mlx::core;
 
@@ -257,6 +258,28 @@ TEST_CASE("failing to make a command buffer leaves the stream usable") {
     eval(next);
     CHECK_EQ(sum(next).item<float>(), 2 * 4 * 64 * 64);
   }
+}
+
+TEST_CASE("CPU stream worker creation can retry after allocation failure") {
+  auto s = new_stream(Device::cpu);
+  // The first lookup creates the worker and its error generation lazily.
+  for (long n = 1;; ++n) {
+    CAPTURE(n);
+    bool threw = false;
+    fired = false;
+    countdown = n;
+    try {
+      scheduler::check_error(s);
+    } catch (const std::bad_alloc&) {
+      threw = true;
+    }
+    countdown = 0;
+    REQUIRE(threw == fired);
+    if (!fired) {
+      break;
+    }
+  }
+  CHECK_NOTHROW(synchronize(s));
 }
 
 TEST_CASE("failing to make the first command buffer throws") {
