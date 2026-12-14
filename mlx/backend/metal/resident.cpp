@@ -52,21 +52,21 @@ ResidencySets::ResidencySets(MTL::Device* d) {
             config::get("MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS", 0);
         interval > 0) {
       refresh_thread_ = std::thread([this, interval] {
-        std::vector<MTL::ResidencySet*> to_refresh;
+        std::vector<std::pair<MTL::ResidencySet*, std::mutex*>> to_refresh;
         std::unique_lock<std::mutex> lock(mtx_);
         while (!refresh_cv_.wait_for(
             lock, std::chrono::milliseconds(interval), [this] {
               return stop_refresh_;
             })) {
-          // Collect the sets under the lock, but request residency without
-          // it. Under memory pressure requestResidency() can stay in the
-          // kernel for a long time, and insert(), erase() and resize() must
-          // not wait for it. Sets are append-only and outlive this thread, so
-          // the pointers stay valid.
+          // Collect the sets under mtx_, but request residency with only
+          // the set's own mutex. Under memory pressure requestResidency()
+          // can stay in the kernel for a long time, and only a change to
+          // that one set must wait for it. Sets are append-only and outlive
+          // this thread, so the pointers stay valid.
           to_refresh.clear();
           for (auto& s : sets_) {
             if (s.size != 0) {
-              to_refresh.push_back(s.set.get());
+              to_refresh.emplace_back(s.set.get(), s.mtx.get());
             }
           }
           lock.unlock();
@@ -74,7 +74,8 @@ ResidencySets::ResidencySets(MTL::Device* d) {
             auto pool = new_scoped_memory_pool();
             // macOS can drop residency after GPU idle despite a standing
             // request.
-            for (auto* set : to_refresh) {
+            for (auto [set, set_mtx] : to_refresh) {
+              std::lock_guard<std::mutex> set_lock(*set_mtx);
               set->requestResidency();
             }
           }
@@ -165,7 +166,10 @@ uint32_t ResidencySets::add_to_set_locked(
     Placement& at) {
   uint32_t idx = choose_set_locked(at.bytes);
   auto& s = sets_[idx];
-  s.set->addAllocation(buf);
+  {
+    std::lock_guard<std::mutex> set_lock(*s.mtx);
+    s.set->addAllocation(buf);
+  }
   s.size += at.bytes;
   total_wired_ += at.bytes;
   at.set_id = idx;
@@ -176,11 +180,20 @@ void ResidencySets::remove_from_set_locked(
     const MTL::Allocation* buf,
     Placement& at) {
   auto& s = sets_[at.set_id];
-  s.set->removeAllocation(buf);
+  {
+    std::lock_guard<std::mutex> set_lock(*s.mtx);
+    s.set->removeAllocation(buf);
+  }
   // Subtract the size recorded at insert; allocatedSize() is never read back.
   s.size -= at.bytes;
   total_wired_ -= at.bytes;
   at.set_id = kNoSet;
+}
+
+void ResidencySets::commit_locked(uint32_t idx) {
+  auto& s = sets_[idx];
+  std::lock_guard<std::mutex> set_lock(*s.mtx);
+  s.set->commit();
 }
 
 void ResidencySets::insert(MTL::Allocation* buf) {
@@ -201,7 +214,7 @@ void ResidencySets::insert(MTL::Allocation* buf) {
     return;
   }
   uint32_t idx = add_to_set_locked(buf, it->second);
-  sets_[idx].set->commit();
+  commit_locked(idx);
 }
 
 void ResidencySets::erase(MTL::Allocation* buf) {
@@ -217,7 +230,7 @@ void ResidencySets::erase(MTL::Allocation* buf) {
   if (it->second.set_id != kNoSet) {
     const uint32_t idx = it->second.set_id;
     remove_from_set_locked(buf, it->second);
-    sets_[idx].set->commit();
+    commit_locked(idx);
   }
   buf_to_set_.erase(it);
 }
@@ -263,7 +276,7 @@ void ResidencySets::resize(size_t size) {
   }
   for (size_t i = 0; i < touched.size(); ++i) {
     if (touched[i]) {
-      sets_[i].set->commit();
+      commit_locked(static_cast<uint32_t>(i));
     }
   }
 }
