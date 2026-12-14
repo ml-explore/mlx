@@ -3,6 +3,8 @@
 #include "mlx/config.h"
 
 #include <array>
+#include <atomic>
+#include <cstdint>
 #include <mutex>
 #include <shared_mutex>
 
@@ -45,9 +47,14 @@ auto& scoped_configs() {
   return configs;
 }
 
+struct CachedConfigs {
+  std::array<std::pair<bool, int>, NUM_CACHED_CONFIGS> values{};
+  uint64_t generation{0};
+};
+constinit thread_local CachedConfigs thread_cached;
+
 auto& cached_configs() {
-  thread_local std::array<std::pair<bool, int>, NUM_CACHED_CONFIGS> configs;
-  return configs;
+  return thread_cached.values;
 }
 
 auto& config_handler() {
@@ -55,16 +62,24 @@ auto& config_handler() {
   return handler;
 }
 
+constinit std::atomic<uint64_t> generation{0};
+
+void refresh_thread_copies() {
+  if (auto g = generation.load(std::memory_order_relaxed);
+      g != thread_cached.generation) {
+    thread_cached.generation = g;
+    thread_cached.values.fill({});
+    scoped_configs().back().clear();
+  }
+}
+
 } // namespace
 
 void update(const char* name, int val) {
-  clear_cached_configs();
-  // Update the thread local configs.
-  config_update(scoped_configs().back(), name, val);
-  // Update the process-wide configs.
   auto& [configs, mtx] = global_configs();
   std::unique_lock lock(mtx);
   config_update(configs, name, val);
+  generation.fetch_add(1, std::memory_order_relaxed);
 }
 
 int get(const char* name, int default_val) {
@@ -72,6 +87,7 @@ int get(const char* name, int default_val) {
   if (auto& handler = config_handler()) {
     return handler(name, default_val);
   }
+  refresh_thread_copies();
   // Then try scoped configs.
   auto& list = scoped_configs();
   for (auto& configs : list) {
@@ -120,6 +136,7 @@ void register_config_handler(ConfigHandler handler) {
 }
 
 int get_cached(CachedConfig key, const char* name, int default_val) {
+  refresh_thread_copies();
   auto& configs = cached_configs();
   if (configs[key].first) {
     return configs[key].second;
