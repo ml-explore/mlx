@@ -553,12 +553,13 @@ struct PyCompiledFun {
     // Compilation constants which includes the tree structure of the arguments
     std::vector<uint64_t> constants;
 
-    // Reserve some large primes to signify the presence of an array, a list or
-    // a dict in order to encode the structure of the pytree. We choose primes
-    // to reduce slightly the chances of these numbers occurring by a
+    // Reserve some large primes to signify the presence of an array, a list, a
+    // tuple or a dict in order to encode the structure of the pytree. We choose
+    // primes to reduce slightly the chances of these numbers occurring by a
     // multiplication as values in the constants list.
     constexpr uint64_t array_identifier = 18446744073709551557UL;
     constexpr uint64_t list_identifier = 18446744073709551533UL;
+    constexpr uint64_t tuple_identifier = 18446744073709551437UL;
     constexpr uint64_t dict_identifier = 18446744073709551521UL;
     constexpr uint64_t none_identifier = 10239356951478402889UL;
 
@@ -568,18 +569,21 @@ struct PyCompiledFun {
       if (nb::isinstance<nb::list>(obj)) {
         auto l = nb::cast<nb::list>(obj);
         constants.push_back(list_identifier);
+        constants.push_back(l.size());
         for (int i = 0; i < l.size(); ++i) {
           recurse(l[i]);
         }
       } else if (nb::isinstance<nb::tuple>(obj)) {
         auto l = nb::cast<nb::tuple>(obj);
-        constants.push_back(list_identifier);
+        constants.push_back(tuple_identifier);
+        constants.push_back(l.size());
         for (auto item : obj) {
           recurse(item);
         }
       } else if (nb::isinstance<nb::dict>(obj)) {
         auto d = nb::cast<nb::dict>(obj);
         constants.push_back(dict_identifier);
+        constants.push_back(d.size());
         for (auto item : d) {
           auto r = item.first.attr("__hash__")();
           constants.push_back(nb::cast<int64_t>(r));

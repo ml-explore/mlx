@@ -86,9 +86,6 @@ bool GatedDeltaUpdate::use_fallback(
   if (s.device == Device::cpu) {
     return true;
   }
-  if (has_mask) {
-    return true;
-  }
   return !supported_gated_delta_shape(Hk, Dk, Hv, Dv);
 }
 
@@ -104,7 +101,11 @@ void GatedDeltaUpdate::eval_gpu(
   // With no steps the final state is the initial state
   if (out.size() == 0) {
     out.set_data(allocator::malloc(0));
-    copy_gpu(inputs[5], hf, CopyType::General, s);
+    if (hf.size() == 0) {
+      hf.set_data(allocator::malloc(0));
+    } else {
+      copy_gpu(inputs[5], hf, CopyType::General, s);
+    }
     return;
   }
 
@@ -114,6 +115,10 @@ void GatedDeltaUpdate::eval_gpu(
   auto g = ensure_row_contiguous(inputs[3], d, s);
   auto beta = ensure_row_contiguous(inputs[4], d, s);
   auto h0 = ensure_row_contiguous(inputs[5], d, s);
+  bool has_mask = inputs.size() > 6;
+  std::optional<array> mask = has_mask
+      ? std::optional<array>(ensure_row_contiguous(inputs[6], d, s))
+      : std::nullopt;
 
   int B = q.shape(0);
   int T = q.shape(1);
@@ -123,7 +128,11 @@ void GatedDeltaUpdate::eval_gpu(
   int Dv = v.shape(3);
 
   bool vectorized_g = (g.ndim() == 4);
-  int C = gated_delta_chunk_size(q.dtype(), vectorized_g, T);
+  // Only the sequential kernel supports masks and intermediate states.
+  bool store_steps = state_step_ > 0;
+  int C = (store_steps || has_mask)
+      ? 1
+      : gated_delta_chunk_size(q.dtype(), vectorized_g, T);
   const int ckpt = gated_delta_ckpt(C);
 
   std::string suffix =
@@ -134,10 +143,6 @@ void GatedDeltaUpdate::eval_gpu(
   out.set_data(allocator::malloc(out.nbytes()));
   hf.set_data(allocator::malloc(hf.nbytes()));
 
-  array zero(0, out.dtype());
-  compute_encoder.add_temporary(zero);
-  fill_gpu(zero, out, s);
-
   // The forward is inference-only here: the vjp runs its own save pass. The
   // kernel declares buffers 9, 10 and 11 unconditionally, so bind a placeholder
   // and turn the stores off with the function constant.
@@ -145,6 +150,8 @@ void GatedDeltaUpdate::eval_gpu(
   metal::MTLFCList func_consts = {
       {&save_state, MTL::DataType::DataTypeBool, 200},
       {&vectorized_g, MTL::DataType::DataTypeBool, 201},
+      {&store_steps, MTL::DataType::DataTypeBool, 202},
+      {&has_mask, MTL::DataType::DataTypeBool, 203},
   };
 
   array dummy = scratch_alloc({1}, float32, s);
@@ -205,12 +212,19 @@ void GatedDeltaUpdate::eval_gpu(
       // name one; it just never stores.
       std::string base_name =
           fmt::format("seq_gated_delta_{}_{}", suffix, ckpt);
+      std::string hash_name = base_name;
+      if (vectorized_g) {
+        hash_name += "_vecg";
+      }
+      if (store_steps) {
+        hash_name += "_steps";
+      }
+      if (has_mask) {
+        hash_name += "_mask";
+      }
 
-      auto delta_kernel = get_gated_delta_kernel(
-          d,
-          base_name,
-          vectorized_g ? base_name + "_vecg" : base_name,
-          func_consts);
+      auto delta_kernel =
+          get_gated_delta_kernel(d, base_name, hash_name, func_consts);
 
       compute_encoder.set_compute_pipeline_state(delta_kernel);
 
@@ -225,6 +239,14 @@ void GatedDeltaUpdate::eval_gpu(
       compute_encoder.set_output_array(hf, 7);
       compute_encoder.set_bytes(T, 8);
       // Slot 9 is gated off by the function constant, so it stays unbound.
+      if (store_steps) {
+        size_t state_stride = size_t(B) * Hv * Dv * Dk;
+        compute_encoder.set_bytes(state_step_, 10);
+        compute_encoder.set_bytes(state_stride, 11);
+      }
+      if (has_mask) {
+        compute_encoder.set_input_array(*mask, 12);
+      }
 
       auto grid = MTL::Size(32, Dv, B * Hv);
       auto threads = MTL::Size(32, 4, 1);
@@ -352,9 +374,13 @@ void GatedDeltaUpdateVJP::eval_gpu(
       fmt::format("{}_{}_{}_{}_{}", get_type_string(q.dtype()), Dk, Dv, Hk, Hv);
 
   bool save_state = true;
+  bool store_steps = false;
+  bool has_mask = false;
   metal::MTLFCList save_consts = {
       {&save_state, MTL::DataType::DataTypeBool, 200},
       {&vectorized_g, MTL::DataType::DataTypeBool, 201},
+      {&store_steps, MTL::DataType::DataTypeBool, 202},
+      {&has_mask, MTL::DataType::DataTypeBool, 203},
   };
   metal::MTLFCList vjp_consts = {
       {&vectorized_g, MTL::DataType::DataTypeBool, 201},

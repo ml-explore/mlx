@@ -544,12 +544,87 @@ void init_fft(nb::module_& parent_module) {
             array: The real array containing the inverse of :func:`rfftn`.
       )pbdoc");
   m.def(
+      "hfft",
+      [](const mx::array& a,
+         const std::optional<int>& n,
+         int axis,
+         const std::string& norm,
+         mx::StreamOrDevice s) {
+        auto fft_norm = parse_norm(norm, "hfft");
+        if (n.has_value()) {
+          return mx::fft::hfft(a, n.value(), axis, fft_norm, s);
+        } else {
+          return mx::fft::hfft(a, axis, fft_norm, s);
+        }
+      },
+      "a"_a,
+      "n"_a = nb::none(),
+      "axis"_a = -1,
+      "norm"_a = "backward",
+      "stream"_a = nb::none(),
+      R"pbdoc(
+        One dimensional discrete Hermitian Fourier Transform on a complex input.
+
+        Args:
+            a (array): The complex input array.
+            n (int, optional): Size of the transformed axis. ``n`` is the output
+               length, the input spectrum is adjusted to ``n // 2 + 1`` and when
+               omitted defaults to ``2 * (a.shape[axis] - 1)``.
+            axis (int, optional): Axis along which to perform the FFT. The
+               default is ``-1``.
+            norm (str, optional): One of ``"backward"``, ``"ortho"``, or
+               ``"forward"``. Default is ``"backward"``.
+
+        Returns:
+            array: The Hermitian DFT of the input along the given axis. The output
+            data type will be real.
+      )pbdoc");
+  m.def(
+      "ihfft",
+      [](const mx::array& a,
+         const std::optional<int>& n,
+         int axis,
+         const std::string& norm,
+         mx::StreamOrDevice s) {
+        auto fft_norm = parse_norm(norm, "ihfft");
+        if (n.has_value()) {
+          return mx::fft::ihfft(a, n.value(), axis, fft_norm, s);
+        } else {
+          return mx::fft::ihfft(a, axis, fft_norm, s);
+        }
+      },
+      "a"_a,
+      "n"_a = nb::none(),
+      "axis"_a = -1,
+      "norm"_a = "backward",
+      "stream"_a = nb::none(),
+      R"pbdoc(
+        The inverse of :func:`hfft`.
+
+        Args:
+            a (array): The real input array.
+            n (int, optional): Size of the transformed axis. The
+               corresponding axis in the input is truncated or padded with
+               zeros to match ``n``. The default value is ``a.shape[axis]``.
+            axis (int, optional): Axis along which to perform the FFT. The
+               default is ``-1``.
+            norm (str, optional): One of ``"backward"``, ``"ortho"``, or
+               ``"forward"``. Default is ``"backward"``.
+
+        Returns:
+            array: The complex array containing the inverse of :func:`hfft`.
+      )pbdoc");
+  m.def(
       "fftfreq",
-      [](int n, double d, mx::StreamOrDevice s) {
-        return mx::fft::fftfreq(n, d, s);
+      [](int n,
+         double d,
+         const std::optional<mx::Dtype>& dtype,
+         mx::StreamOrDevice s) {
+        return mx::fft::fftfreq(n, d, dtype.value_or(mx::float32), s);
       },
       "n"_a,
       "d"_a = 1.0,
+      "dtype"_a = nb::none(),
       "stream"_a = nb::none(),
       R"pbdoc(
         Return the discrete Fourier Transform sample frequencies.
@@ -557,17 +632,23 @@ void init_fft(nb::module_& parent_module) {
         Args:
             n (int): Window length.
             d (float, optional): Sample spacing. The default is ``1.0``.
+            dtype (dtype, optional): The desired data type of the output array.
+            The default is ``float32``.
 
         Returns:
-            array: The sample frequencies as a one-dimensional array of type ``float32``.
+            array: The sample frequencies as a one-dimensional array of type ``dtype``.
       )pbdoc");
   m.def(
       "rfftfreq",
-      [](int n, double d, mx::StreamOrDevice s) {
-        return mx::fft::rfftfreq(n, d, s);
+      [](int n,
+         double d,
+         const std::optional<mx::Dtype>& dtype,
+         mx::StreamOrDevice s) {
+        return mx::fft::rfftfreq(n, d, dtype.value_or(mx::float32), s);
       },
       "n"_a,
       "d"_a = 1.0,
+      "dtype"_a = nb::none(),
       "stream"_a = nb::none(),
       R"pbdoc(
         Return the discrete Fourier Transform sample frequencies
@@ -579,9 +660,11 @@ void init_fft(nb::module_& parent_module) {
         Args:
             n (int): Window length.
             d (float, optional): Sample spacing. The default is ``1.0``.
+            dtype (dtype, optional): The desired data type of the output array.
+            The default is ``float32``.
 
         Returns:
-            array: The sample frequencies as a one-dimensional array of type ``float32``.
+            array: The sample frequencies as a one-dimensional array of type ``dtype``.
       )pbdoc");
   m.def(
       "fftshift",

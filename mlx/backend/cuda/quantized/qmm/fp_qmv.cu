@@ -38,13 +38,14 @@ __device__ void adjust_matrix_offsets(
   if (x_batch_ndims == 1) {
     x += idx * x_strides[0];
   } else {
-    x += elem_to_loc(idx, x_shape.data(), x_strides.data(), x_batch_ndims);
+    x += elem_to_loc<int64_t>(
+        idx, x_shape.data(), x_strides.data(), x_batch_ndims);
   }
   if (w_batch_ndims == 1) {
     w += idx * w_strides[0];
     scales += idx * s_strides[0];
   } else {
-    auto [w_idx, s_idx] = elem_to_loc(
+    auto [w_idx, s_idx] = elem_to_loc<int64_t>(
         idx, w_shape.data(), w_strides.data(), s_strides.data(), w_batch_ndims);
     w += w_idx;
     scales += s_idx;

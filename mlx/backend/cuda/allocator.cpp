@@ -268,11 +268,11 @@ void CudaAllocator::free(Buffer buffer) {
 
   std::unique_lock lock(mutex_);
   active_memory_ -= buf->size;
-  if (buffer_cache_.cache_size() < max_pool_size_) {
-    buffer_cache_.recycle_to_cache(buf);
-  } else {
-    free_cuda_buffer(buf);
+  if (buffer_cache_.cache_size() < max_pool_size_ &&
+      buffer_cache_.recycle_to_cache(buf)) {
+    return;
   }
+  free_cuda_buffer(buf);
 }
 
 size_t CudaAllocator::size(Buffer buffer) const {

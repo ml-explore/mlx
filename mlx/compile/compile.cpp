@@ -73,7 +73,9 @@ Compiled::Compiled(
   for (const auto& x : inputs_) {
     if (constant_ids_.find(x.id()) != constant_ids_.end()) {
       os << "C";
+      constant_hasher << kindof(x.dtype()) << x.itemsize() << ':';
       print_constant(constant_hasher, x);
+      constant_hasher << ';';
     } else {
       os << (is_scalar(x) ? "S" : "V");
     }

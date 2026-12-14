@@ -39,6 +39,8 @@ inline void dispatch_element_types(Dtype dtype, const char* tag, F&& f) {
 void gather_mm(
     bool a_transposed,
     bool b_transposed,
+    int64_t a_batch_stride,
+    int64_t b_batch_stride,
     const array& a,
     const array& b,
     const array& lhs_indices,
@@ -50,7 +52,17 @@ void gather_mm(
   int k = a.shape(-1);
   int l = out.size() / (m * n);
 
-  bool aligned = (k % 8 == 0);
+  // The aligned kernel loads 8 elements at once along the contiguous axis of
+  // each operand, so every row of every batch must start at a multiple of 8.
+  constexpr int n_read = 8;
+  auto is_ptr_aligned = [&](const array& x) {
+    return reinterpret_cast<uintptr_t>(gpu_ptr<void>(x)) %
+        (n_read * x.itemsize()) ==
+        0;
+  };
+  bool aligned = (k % n_read == 0) && (!a_transposed || m % n_read == 0) &&
+      (b_transposed || n % n_read == 0) && (a_batch_stride % n_read == 0) &&
+      (b_batch_stride % n_read == 0) && is_ptr_aligned(a) && is_ptr_aligned(b);
   bool sm80 = encoder.device().compute_capability_major() >= 8;
   auto cta_tiler = make_cta_tiler(m);
 
@@ -108,7 +120,9 @@ void gather_mm(
       m,
       n,
       k,
-      l);
+      l,
+      a_batch_stride,
+      b_batch_stride);
 }
 
 } // namespace mlx::core

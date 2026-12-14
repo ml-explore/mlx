@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include <cstdint>
+
 namespace mlx::core {
 
 namespace cu {
@@ -13,6 +15,8 @@ class array;
 void gather_mm(
     bool a_transposed,
     bool b_transposed,
+    int64_t a_batch_stride,
+    int64_t b_batch_stride,
     const array& a,
     const array& b,
     const array& lhs_indices,

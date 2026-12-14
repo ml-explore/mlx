@@ -26,15 +26,7 @@ array_api_tests/test_linalg.py::test_trace
 array_api_tests/test_linalg.py::test_linalg_vecdot
 array_api_tests/test_linalg.py::test_vecdot
 array_api_tests/test_linalg.py::test_vecdot_conj
-array_api_tests/test_linalg.py::test_vector_norm
 array_api_tests/test_linalg.py::test_eigvals
-
-# test_fft.py
-## Missing Extensions (linalg, fft)
-array_api_tests/test_fft.py::test_hfft
-array_api_tests/test_fft.py::test_ihfft
-array_api_tests/test_fft.py::test_fftfreq
-array_api_tests/test_fft.py::test_rfftfreq
 
 # test_has_names.py
 ## Missing Functions
@@ -48,9 +40,6 @@ array_api_tests/test_has_names.py::test_has_names[linalg-svdvals]
 array_api_tests/test_has_names.py::test_has_names[linalg-tensordot]
 array_api_tests/test_has_names.py::test_has_names[linalg-trace]
 array_api_tests/test_has_names.py::test_has_names[linalg-vecdot]
-array_api_tests/test_has_names.py::test_has_names[linalg-vector_norm]
-array_api_tests/test_has_names.py::test_has_names[fft-hfft]
-array_api_tests/test_has_names.py::test_has_names[fft-ihfft]
 array_api_tests/test_has_names.py::test_has_names[elementwise-copysign]
 array_api_tests/test_has_names.py::test_has_names[elementwise-hypot]
 array_api_tests/test_has_names.py::test_has_names[elementwise-nextafter]
@@ -85,9 +74,6 @@ array_api_tests/test_signatures.py::test_extension_func_signature[linalg.svdvals
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.tensordot]
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.trace]
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.vecdot]
-array_api_tests/test_signatures.py::test_extension_func_signature[linalg.vector_norm]
-array_api_tests/test_signatures.py::test_extension_func_signature[fft.hfft]
-array_api_tests/test_signatures.py::test_extension_func_signature[fft.ihfft]
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.cholesky]
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.det]
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.eigh]
@@ -121,8 +107,6 @@ array_api_tests/test_signatures.py::test_func_signature[std]
 array_api_tests/test_signatures.py::test_func_signature[sum]
 ### Missing argument `correction`
 array_api_tests/test_signatures.py::test_func_signature[var]
-### Missing argument `sorter`
-array_api_tests/test_signatures.py::test_func_signature[searchsorted]
 ### Missing argument `device`
 array_api_tests/test_signatures.py::test_func_signature[asarray]
 ### Missing argument `device`
@@ -172,26 +156,8 @@ array_api_tests/test_operators_and_elementwise_functions.py::test_asin
 array_api_tests/test_operators_and_elementwise_functions.py::test_atan
 
 ## Other failures
-### wraps shift counts instead of returning zero for shifts >= the integer width
-array_api_tests/test_operators_and_elementwise_functions.py::test_bitwise_left_shift[bitwise_left_shift(x1, x2)]
-### wraps shift counts instead of returning zero for shifts >= the integer width
-array_api_tests/test_operators_and_elementwise_functions.py::test_bitwise_left_shift[__lshift__(x1, x2)]
-### wraps shift counts instead of returning zero for shifts >= the integer width
-array_api_tests/test_operators_and_elementwise_functions.py::test_bitwise_left_shift[__ilshift__(x1, x2)]
-### wraps shift counts instead of returning zero for shifts >= the integer width
-array_api_tests/test_operators_and_elementwise_functions.py::test_bitwise_right_shift[__rshift__(x1, x2)]
-### wraps shift counts instead of returning zero for shifts >= the integer width
-array_api_tests/test_operators_and_elementwise_functions.py::test_bitwise_right_shift[__irshift__(x1, x2)]
-### wraps shift counts instead of returning zero for shifts >= the integer width
-array_api_tests/test_operators_and_elementwise_functions.py::test_divide[divide(x1, x2)]
-### wraps shift counts instead of returning zero for shifts >= the integer width
-array_api_tests/test_operators_and_elementwise_functions.py::test_divide[__truediv__(x1, x2)]
-### wraps shift counts instead of returning zero for shifts >= the integer width
-array_api_tests/test_operators_and_elementwise_functions.py::test_divide[__itruediv__(x1, x2)]
 ### truncates toward zero instead of flooring negative results
 array_api_tests/test_operators_and_elementwise_functions.py::test_log1p
-### does not accept a scalar argument
-array_api_tests/test_operators_and_elementwise_functions.py::test_binary_with_scalars_real[atan2]
 
 # test_inspection_functions.py
 ## Missing arguments
@@ -221,8 +187,6 @@ array_api_tests/test_manipulation_functions.py::test_reshape
 ## Other failures
 ### `repeats` only accepts int
 array_api_tests/test_manipulation_functions.py::test_repeat
-### `source` `destination` only accepts ints
-array_api_tests/test_manipulation_functions.py::test_moveaxis
 
 # test_data_type_functions.py
 ## Missing arguments
@@ -231,19 +195,13 @@ array_api_tests/test_data_type_functions.py::test_astype
 ### 
 array_api_tests/test_data_type_functions.py::test_can_cast
 
-## Other failures
-### MLX result_type() does not accept Python scalar values alongside dtypes
-array_api_tests/test_data_type_functions.py::TestResultType::test_with_scalars
-
 
 # test_searching_functions.py
-## Missing arguments
-### Missing argument `sorter`
+## Other failures
+### Returns uint32 instead of default indexing dtype int32
 array_api_tests/test_searching_functions.py::test_searchsorted
-### Missing argument `sorter`
 array_api_tests/test_searching_functions.py::test_searchsorted_with_scalars
 
-## Other failures
 ### returns uint32 indices instead of the required default signed integer dtype
 array_api_tests/test_searching_functions.py::test_argmax
 ### returns uint32 indices instead of the required default signed integer dtype

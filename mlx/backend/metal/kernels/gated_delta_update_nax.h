@@ -75,16 +75,17 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int C, int Ckpt>
   S_tile.load(i_state, Dk);
 
   mlx::steel::NAXTile<float, 1, 2> K_tile, Q_tile;
-  mlx::steel::NAXTile<float, 1, Dk / 16> W_tile; // panel
 
   mlx::steel::NAXTile<float, 1, 1> V_tile;
   mlx::steel::NAXTile<float, 1, 1> U_tile;
+  mlx::steel::NAXTile<float, 1, 1> KS_tile;
   mlx::steel::NAXTile<float, 1, 1> WS_tile;
   mlx::steel::NAXTile<float, 1, 1> delta_tile;
   mlx::steel::NAXTile<float, 1, 1> tmp_tile;
   mlx::steel::NAXTile<float, 1, 1> QKt_tile;
   mlx::steel::NAXTile<float, 1, 1> out_tile;
   mlx::steel::NAXTile<float, 1, 1> Tinv_tile, P;
+  mlx::steel::NAXTile<float, 1, 1> E_tile, E2_tile;
 
   mlx::steel::NAXTile<float, 1, 1> KKtK_tile, KKt_tile;
 
@@ -137,9 +138,16 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int C, int Ckpt>
     beta_fm[1] = (fm1 < valid_rows) ? beta_[fm1 * Hv + hv_idx] : 0.0f;
 
     KKt_tile.clear();
+    KS_tile.clear();
+    QKt_tile.clear();
+    tmp_tile.clear();
     for (int kk = 0; kk < Dk; kk += 32) {
       load_seq(K_tile, k_ + kk, Dk * Hk);
       MMA16x16x32(KKt_tile, 0, K_tile, false, 0, K_tile, true, 0);
+      MMA16x16x32(KS_tile, 0, K_tile, false, 0, S_tile, true, kk / 16);
+      load_seq(Q_tile, q_ + kk, Hk * Dk);
+      MMA16x16x32(QKt_tile, 0, Q_tile, false, 0, K_tile, true, 0);
+      MMA16x16x32(tmp_tile, 0, Q_tile, false, 0, S_tile, true, kk / 16);
     }
 
     // KKt_raw is identical for every Dv tile of this chunk; only the first
@@ -151,12 +159,35 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int C, int Ckpt>
     KKtK_tile = KKt_tile;
 
     SCALE_TRIEQ_NAX1(KKtK_tile, beta_fm);
+
+    // Tinv = (I + A)^-1 with A = KKtK_tile, by masked Neumann series and
+    // residual correction (arXiv 2606.06034).
+    // T0 = I - A + A^2 - A^3, entries are zero where row - col > 3.
     SUB_NAX(Tinv_tile, I_tile, KKtK_tile);
     STEEL_PRAGMA_UNROLL
-    for (int step = 0; step < 15; step++) {
+    for (int step = 0; step < 2; step++) {
       MM16x16x16(TMP_tile, 0, KKtK_tile, false, 0, Tinv_tile, false, 0);
       SUB_NAX(Tinv_tile, I_tile, TMP_tile);
     }
+    STEEL_PRAGMA_UNROLL
+    for (short _i = 0; _i < decltype(Tinv_tile)::kElemsPerFrag; _i++) {
+      const short2 _c = mlx::steel::BaseNAXFrag::get_coord(_i); // {fn, fm}
+      const short _fn = _c.x;
+      const short _fm = _c.y;
+      if (_fm - _fn > 3) {
+        AT_NAX(Tinv_tile, _i) = 0.0f;
+      }
+    }
+
+    // Residual E = I - (I + A) T0
+    TMP_tile = Tinv_tile;
+    MMA16x16x16(TMP_tile, 0, KKtK_tile, false, 0, Tinv_tile, false, 0);
+    SUB_NAX(E_tile, I_tile, TMP_tile);
+    MM16x16x16(E2_tile, 0, E_tile, false, 0, E_tile, false, 0);
+    TMP_tile = Tinv_tile;
+    MMA16x16x16(TMP_tile, 0, Tinv_tile, false, 0, E_tile, false, 0);
+    Tinv_tile = TMP_tile;
+    MMA16x16x16(Tinv_tile, 0, TMP_tile, false, 0, E2_tile, false, 0);
 
     // Same as KKt_raw: cache the pre-decay inverse before it is overwritten
     // below by the gamma-scaled (TUinv) version.
@@ -164,36 +195,20 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int C, int Ckpt>
       Tinv_tile.store(o_chunk_mats + 256, 16);
     }
 
-    STEEL_PRAGMA_UNROLL
-    for (short nn = 0; nn < Dk / 16; nn += 2) {
-      load_seq(K_tile, k_ + nn * 16, Dk * Hk);
-      SCALE_BETA_NAX(K_tile, beta_fm);
-      MM16x32x16(W_tile, nn, Tinv_tile, false, 0, K_tile, false, 0);
-    }
-    SCALE_ROW_NAX(W_tile, gamma)
+    // W = diag(e^gamma) Tinv diag(beta) K, so
+    // WS = diag(e^gamma) Tinv (diag(beta) KS).
+    SCALE_BETA_NAX(KS_tile, beta_fm)
+    MM16x16x16(WS_tile, 0, Tinv_tile, false, 0, KS_tile, false, 0)
+        SCALE_ROW_NAX(WS_tile, gamma)
 
-    SCALE_TRI_NAX(Tinv_tile, gamma)
-    load_seq(V_tile, v_ + dv_idx, Dv * Hv);
+            SCALE_TRI_NAX(Tinv_tile, gamma)
+                load_seq(V_tile, v_ + dv_idx, Dv * Hv);
     SCALE_BETA_NAX(V_tile, beta_fm);
     MM16x16x16(U_tile, 0, Tinv_tile, false, 0, V_tile, false, 0)
 
-        WS_tile.clear();
-    STEEL_PRAGMA_UNROLL
-    for (short kk = 0; kk < Dk / 16; kk += 2) {
-      MMA16x16x32(WS_tile, 0, W_tile, false, kk, S_tile, true, kk)
-    }
+        SUB_NAX(delta_tile, U_tile, WS_tile)
 
-    SUB_NAX(delta_tile, U_tile, WS_tile)
-
-    QKt_tile.clear();
-    tmp_tile.clear();
-    for (int kk = 0; kk < Dk; kk += 32) {
-      load_seq(Q_tile, q_ + kk, Hk * Dk);
-      load_seq(K_tile, k_ + kk, Hk * Dk);
-      MMA16x16x32(QKt_tile, 0, Q_tile, false, 0, K_tile, true, 0);
-      SCALE_ROW_NAX(Q_tile, gamma);
-      MMA16x16x32(tmp_tile, 0, Q_tile, false, 0, S_tile, true, kk / 16);
-    }
+            SCALE_ROW_NAX(tmp_tile, gamma);
 
     if (save_state_cache) {
       if (dv_idx == 0) {
@@ -224,9 +239,9 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int C, int Ckpt>
 
     SCALE_NAX(S_tile, metal::fast::exp(gamma[C - 1]));
 
+    SCALE2_NAX(delta_tile, gamma);
     for (int kk = 0; kk < Dk; kk += 32) {
       load_seq(K_tile, k_ + kk, Hk * Dk);
-      SCALE2_NAX(K_tile, gamma);
       MMA16x32x16(S_tile, kk / 16, delta_tile, true, 0, K_tile, false, 0);
     }
 

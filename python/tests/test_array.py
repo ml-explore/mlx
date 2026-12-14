@@ -228,6 +228,71 @@ class TestDtypes(mlx_tests.MLXTestCase):
         )
         with self.assertRaises(ValueError):
             mx.result_type()
+        with self.assertRaises(TypeError):
+            mx.result_type(mx.int32, "invalid")
+
+        # Python scalar promotion in arbitrary positions.
+        self.assertEqual(mx.result_type(mx.bool_, True), mx.bool_)
+        self.assertEqual(mx.result_type(True, mx.bool_), mx.bool_)
+        self.assertEqual(mx.result_type(mx.bool_, 1), mx.int32)
+        self.assertEqual(mx.result_type(1, mx.bool_), mx.int32)
+        self.assertEqual(mx.result_type(mx.bool_, 1.0), mx.float32)
+        self.assertEqual(mx.result_type(1.0, mx.bool_), mx.float32)
+        self.assertEqual(mx.result_type(mx.bool_, 1j), mx.complex64)
+        self.assertEqual(mx.result_type(1j, mx.bool_), mx.complex64)
+
+        self.assertEqual(mx.result_type(mx.int32, True), mx.int32)
+        self.assertEqual(mx.result_type(mx.int32, 1), mx.int32)
+        self.assertEqual(mx.result_type(1, mx.int32), mx.int32)
+        self.assertEqual(mx.result_type(mx.int32, 1.0), mx.float32)
+        self.assertEqual(mx.result_type(1.0, mx.int32), mx.float32)
+        self.assertEqual(mx.result_type(mx.int32, 1j), mx.complex64)
+
+        for dt in (
+            mx.uint8,
+            mx.uint16,
+            mx.uint32,
+            mx.uint64,
+            mx.int8,
+            mx.int16,
+            mx.int32,
+            mx.int64,
+        ):
+            self.assertEqual(mx.result_type(dt, True), dt)
+            self.assertEqual(mx.result_type(dt, 1), dt)
+            self.assertEqual(mx.result_type(1, dt), dt)
+            self.assertEqual(mx.result_type(dt, dt, 1), dt)
+            self.assertEqual(mx.result_type(dt, 1.0), mx.float32)
+            self.assertEqual(mx.result_type(dt, 1j), mx.complex64)
+
+        # Scalar-only inputs.
+        self.assertEqual(mx.result_type(True), mx.bool_)
+        self.assertEqual(mx.result_type(1), mx.int32)
+        self.assertEqual(mx.result_type(1.0), mx.float32)
+        self.assertEqual(mx.result_type(1j), mx.complex64)
+        self.assertEqual(mx.result_type(True, 1), mx.int32)
+        self.assertEqual(mx.result_type(1, 2.0), mx.float32)
+        self.assertEqual(mx.result_type(2.0, 1), mx.float32)
+
+        self.assertEqual(mx.result_type(mx.float16, 1), mx.float16)
+        self.assertEqual(mx.result_type(mx.float16, 1.0), mx.float16)
+        self.assertEqual(mx.result_type(1.0, mx.float16), mx.float16)
+        self.assertEqual(mx.result_type(mx.float16, 1j), mx.complex64)
+
+        self.assertEqual(mx.result_type(mx.float32, 1.0), mx.float32)
+        self.assertEqual(mx.result_type(mx.float32, 1j), mx.complex64)
+
+        self.assertEqual(mx.result_type(mx.complex64, True), mx.complex64)
+        self.assertEqual(mx.result_type(mx.complex64, 1), mx.complex64)
+        self.assertEqual(mx.result_type(mx.complex64, 1.0), mx.complex64)
+        self.assertEqual(mx.result_type(mx.complex64, 1j), mx.complex64)
+
+        # Multiple scalars and arrays/dtypes combined.
+        self.assertEqual(mx.result_type(True, mx.int8, 1.0), mx.float32)
+        self.assertEqual(
+            mx.result_type(1, mx.array([1.0], dtype=mx.float16), 1j), mx.complex64
+        )
+        self.assertEqual(mx.result_type(mx.array([True]), True, 1), mx.int32)
 
     def test_can_cast(self):
         self.assertTrue(mx.can_cast(mx.int8, mx.int16))

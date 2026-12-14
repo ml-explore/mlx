@@ -83,7 +83,8 @@ template <
 
     if (use_out_source) {
       const constant auto* C_bstrides = B_bstrides + params->batch_ndim;
-      C += elem_to_loc(tid.z, batch_shape, C_bstrides, params->batch_ndim);
+      C += elem_to_loc<int64_t>(
+          tid.z, batch_shape, C_bstrides, params->batch_ndim);
     }
   } else {
     A += params->batch_stride_a * tid.z;

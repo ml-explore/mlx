@@ -1013,14 +1013,14 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def expm1(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def expm1(a: array | bool | int | float, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise exponential minus 1.
 
         Computes ``exp(x) - 1`` with greater precision for small ``x``.
 
         Args:
-            a (array): Input array.
+            a (array or bool or int or float): Input array or scalar with a non-complex dtype.
 
         Returns:
             array: The expm1 of ``a``.
@@ -1034,7 +1034,7 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def erf(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def erf(a: array | bool | int | float, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise error function.
 
@@ -1042,7 +1042,7 @@ void init_ops(nb::module_& m) {
           \mathrm{erf}(x) = \frac{2}{\sqrt{\pi}} \int_0^x e^{-t^2} \, dt
 
         Args:
-            a (array): Input array.
+            a (array or bool or int or float): Input array or scalar with a non-complex dtype.
 
         Returns:
             array: The error function of ``a``.
@@ -1056,12 +1056,12 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def erfinv(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def erfinv(a: array | bool | int | float, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise inverse of :func:`erf`.
 
         Args:
-            a (array): Input array.
+            a (array or bool or int or float): Input array or scalar with a non-complex dtype.
 
         Returns:
             array: The inverse error function of ``a``.
@@ -1463,7 +1463,7 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def sigmoid(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def sigmoid(a: array | bool | int | float, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise logistic sigmoid.
 
@@ -1473,7 +1473,7 @@ void init_ops(nb::module_& m) {
           \mathrm{sigmoid}(x) = \frac{1}{1 + e^{-x}}
 
         Args:
-            a (array): Input array.
+            a (array or bool or int or float): Input array or scalar with a non-complex dtype.
 
         Returns:
             array: The logistic sigmoid of ``a``.
@@ -2390,12 +2390,12 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def floor(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def floor(a: array | bool | int | float, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise floor.
 
         Args:
-            a (array): Input array.
+            a (array or bool or int or float): Input array or scalar with a non-complex dtype.
 
         Returns:
             array: The floor of ``a``.
@@ -2409,12 +2409,12 @@ void init_ops(nb::module_& m) {
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def ceil(a: array, /, *, stream: StreamOrDevice = None) -> array"),
+          "def ceil(a: array | bool | int | float, /, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Element-wise ceil.
 
         Args:
-            a (array): Input array.
+            a (array or bool or int or float): Input array or scalar with a non-complex dtype.
 
         Returns:
             array: The ceil of ``a``.
@@ -2520,24 +2520,40 @@ void init_ops(nb::module_& m) {
       )pbdoc");
   m.def(
       "moveaxis",
-      &mx::moveaxis,
+      [](const mx::array& a,
+         const std::variant<int, std::vector<int>>& source,
+         const std::variant<int, std::vector<int>>& destination,
+         mx::StreamOrDevice s) {
+        if (std::holds_alternative<int>(source) &&
+            std::holds_alternative<int>(destination)) {
+          return mx::moveaxis(
+              a, std::get<int>(source), std::get<int>(destination), s);
+        }
+        auto to_vec = [](const std::variant<int, std::vector<int>>& v) {
+          if (auto pv = std::get_if<int>(&v); pv) {
+            return std::vector<int>{*pv};
+          }
+          return std::get<std::vector<int>>(v);
+        };
+        return mx::moveaxis(a, to_vec(source), to_vec(destination), s);
+      },
       nb::arg(),
       "source"_a,
       "destination"_a,
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def moveaxis(a: array, /, source: int, destination: int, *, stream: StreamOrDevice = None) -> array"),
+          "def moveaxis(a: array, /, source: int | Sequence[int], destination: int | Sequence[int], *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
-        Move an axis to a new position.
+        Move axes of an array to new positions.
 
         Args:
             a (array): Input array.
-            source (int): Specifies the source axis.
-            destination (int): Specifies the destination axis.
+            source (int or Sequence[int]): Original positions of the axes to move.
+            destination (int or Sequence[int]): Destination positions for each of the original axes.
 
         Returns:
-            array: The array with the axis moved.
+            array: The array with moved axes.
       )pbdoc");
   m.def(
       "swapaxes",
@@ -3254,26 +3270,43 @@ void init_ops(nb::module_& m) {
       )pbdoc");
   m.def(
       "searchsorted",
-      &mx::searchsorted,
+      [](const mx::array& sorted_sequence,
+         const ScalarOrArray& values,
+         const std::string& side,
+         const std::optional<mx::array>& sorter,
+         mx::StreamOrDevice s) {
+        mx::array v = to_array(values, sorted_sequence.dtype());
+        if (sorter) {
+          return mx::searchsorted(sorted_sequence, v, side, *sorter, s);
+        } else {
+          return mx::searchsorted(sorted_sequence, v, side, s);
+        }
+      },
       nb::arg(),
       nb::arg(),
       "side"_a = "left",
+      "sorter"_a = nb::none(),
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def searchsorted(sorted_sequence: array, values: array, /, side: str = 'left', *, stream: StreamOrDevice = None) -> array"),
+          "def searchsorted(sorted_sequence: array, values: scalar | array, /, side: str = 'left', sorter: array | None = None, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Find the indices that keep ``sorted_sequence`` sorted when inserting ``values``.
 
         Args:
-            sorted_sequence (array): A 1-D array sorted in ascending order.
-            values (array): The values to insert. May have any shape.
+            sorted_sequence (array): A 1-D array sorted in ascending order, or
+              an unsorted 1-D array when ``sorter`` is provided.
+            values (scalar or array): The values to insert. May be a scalar or
+              an array of any shape.
             side (str, optional): Either ``'left'`` or ``'right'``. With
               ``'left'`` the first suitable index is returned, so the result is
               the number of elements strictly less than the value. With
               ``'right'`` the last is returned, so the result is the number of
               elements less than or equal to it. The two differ only where a
               value is already present. Default: ``'left'``.
+            sorter (array, optional): A 1-D integer array of indices that sort
+              ``sorted_sequence`` in ascending order. Out-of-range indices
+              result in undefined behavior. Default: ``None``.
 
         Returns:
             array: A ``uint32`` array with the same shape as ``values``, holding
@@ -4850,10 +4883,11 @@ void init_ops(nb::module_& m) {
       "group_size"_a = nb::none(),
       "bits"_a = nb::none(),
       "mode"_a = "affine",
+      "global_scale"_a = nb::none(),
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def quantized_matmul(x: array, w: array, /, scales: array, biases: array | None = None, transpose: bool = True, group_size: int | None = None, bits: int | None = None, mode: str = 'affine', *, stream: StreamOrDevice = None) -> array"),
+          "def quantized_matmul(x: array, w: array, /, scales: array, biases: array | None = None, transpose: bool = True, group_size: int | None = None, bits: int | None = None, mode: str = 'affine', global_scale: array | None = None, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Perform the matrix multiplication with the quantized matrix ``w``. The
         quantization uses one floating point scale and bias per ``group_size`` of
@@ -4876,6 +4910,8 @@ void init_ops(nb::module_& m) {
             ``w`` in the quantized array. See supported values and defaults in the
             :ref:`table of quantization modes <quantize-modes>`. Default: ``None``.
           mode (str, optional): The quantization mode. Default: ``"affine"``.
+          global_scale (array, optional): The per-input float32 scale used for
+            ``nvfp4`` quantization of ``w``. Default: ``None``.
 
         Returns:
           array: The result of the multiplication of ``x`` with ``w``.
@@ -5661,34 +5697,56 @@ void init_ops(nb::module_& m) {
       )pbdoc");
   m.def(
       "result_type",
-      [](const nb::args& arrays_and_dtypes) {
-        auto to_dtype = [](const nb::handle& v) -> mx::Dtype {
+      [](const nb::args& args) {
+        mx::SmallVector<mx::Dtype> dtypes;
+        for (nb::handle v : args) {
           if (nb::isinstance<mx::array>(v)) {
-            return nb::cast<mx::array>(v).dtype();
+            dtypes.push_back(nb::cast<mx::array>(v).dtype());
           } else if (nb::isinstance<mx::Dtype>(v)) {
-            return nb::cast<mx::Dtype>(v);
-          } else {
-            throw std::invalid_argument(
-                "[result_type] Inputs must be arrays or dtypes.");
+            dtypes.push_back(nb::cast<mx::Dtype>(v));
           }
-        };
-        if (arrays_and_dtypes.size() == 0) {
+        }
+        std::optional<mx::Dtype> dtype;
+        for (mx::Dtype d : dtypes) {
+          dtype = dtype ? mx::promote_types(*dtype, d) : d;
+        }
+        for (nb::handle v : args) {
+          if (nb::isinstance<mx::array>(v) || nb::isinstance<mx::Dtype>(v)) {
+            continue;
+          } else if (nb::isinstance<nb::bool_>(v)) {
+            if (!dtype) {
+              dtype = mx::bool_;
+            }
+          } else if (nb::isinstance<nb::int_>(v)) {
+            if (!dtype || !mx::issubdtype(*dtype, mx::number)) {
+              dtype = mx::int32;
+            }
+          } else if (nb::isinstance<nb::float_>(v)) {
+            if (!dtype || !mx::issubdtype(*dtype, mx::inexact)) {
+              dtype = mx::float32;
+            }
+          } else if (PyComplex_Check(v.ptr())) {
+            if (!dtype || !mx::issubdtype(*dtype, mx::complexfloating)) {
+              dtype = mx::complex64;
+            }
+          } else {
+            throw nb::type_error("[result_type] Data type not understood.");
+          }
+        }
+        if (!dtype) {
           throw std::invalid_argument(
               "[result_type] At least one array or dtype is required.");
         }
-        mx::Dtype t = to_dtype(arrays_and_dtypes[0]);
-        for (size_t i = 1; i < arrays_and_dtypes.size(); ++i) {
-          t = mx::promote_types(t, to_dtype(arrays_and_dtypes[i]));
-        }
-        return t;
+        return *dtype;
       },
-      nb::sig("def result_type(*arrays_and_dtypes: array | Dtype) -> Dtype"),
+      nb::sig(
+          "def result_type(*arrays_and_dtypes: scalar | array | Dtype) -> Dtype"),
       R"pbdoc(
         The type that results from applying type promotion to the inputs.
 
         Args:
-            *arrays_and_dtypes (array or Dtype): A variable number of arrays
-              or dtypes.
+            *arrays_and_dtypes (scalar or array or Dtype): A variable number of
+              scalars or arrays or dtypes.
 
         Returns:
             Dtype: The result type.

@@ -194,6 +194,11 @@ The MLX-prefixed variables in this section are advanced CUDA backend controls.
    Allow the CUDA backend to use cuDNN scaled dot-product attention when the
    inputs and device are supported. The default is ``1``.
 
+.. envvar:: MLX_CUDA_CACHE_CUSTOM_KERNELS
+
+   Cache custom CUDA kernels on disk (default ``0``). Clear the cache when an
+   external header changes.
+
 .. envvar:: MLX_CUDA_CONV_CACHE_SIZE
 
    Set the CUDA convolution cache capacity. The default is ``128``.

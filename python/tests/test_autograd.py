@@ -1400,6 +1400,30 @@ class TestAutograd(mlx_tests.MLXTestCase):
         _, (expected,) = mx.jvp(lambda c: mx.addmm(c, a, b), (c,), (z,))
         self.assertTrue(mx.allclose(tangent, expected))
 
+        # Non-default alpha and beta
+        alpha, beta = 0.7, 1.3
+        tangents = {"a": x, "b": y, "c": z}
+        for names in ["abc", "ab", "ac", "bc", "a", "b", "c"]:
+            idx = [i for i, n in enumerate("abc") if n in names]
+            primals = [(a, b, c)[i] for i in idx]
+            tans = [tangents["abc"[i]] for i in idx]
+
+            def addmm_fn(*args):
+                full = [a, b, c]
+                for i, arg in zip(idx, args):
+                    full[i] = arg
+                return mx.addmm(full[2], full[0], full[1], alpha=alpha, beta=beta)
+
+            def expected_fn(*args):
+                full = [a, b, c]
+                for i, arg in zip(idx, args):
+                    full[i] = arg
+                return beta * full[2] + alpha * (full[0] @ full[1])
+
+            _, (tangent,) = mx.jvp(addmm_fn, primals, tans)
+            _, (expected,) = mx.jvp(expected_fn, primals, tans)
+            self.assertTrue(mx.allclose(tangent, expected, atol=1e-5))
+
     def test_put_along_axis_grads(self):
         a = mx.zeros((5, 1))
         b = mx.ones((2, 1))
@@ -1937,6 +1961,25 @@ class TestAutograd(mlx_tests.MLXTestCase):
                     del result, fn, fun, captured
                     gc.collect()
                     self.assertIsNone(ref())
+
+    def test_vjp_repeated_outputs(self):
+        def square(x, mixed=False):
+            y = x * x
+            return (y, mx.stop_gradient(y), 2 * x, y) if mixed else (y, y)
+
+        for dtype in (mx.float32, mx.float16, mx.bfloat16):
+            x = mx.array(3.0, dtype)
+            a, b = mx.array(2.0), mx.array(5.0, dtype)
+            cases = (
+                (square, [a, b], 42.0),
+                (lambda x: (x, x), [a, b], 7.0),
+                (lambda x: square(x, mixed=True), [a, mx.array(3.0), b], 48.0),
+            )
+            for f, seeds, expected in cases:
+                with self.subTest(dtype=dtype, expected=expected):
+                    _, (dx,) = mx.vjp(f, [x], seeds)
+                    self.assertEqual(dx.dtype, dtype)
+                    self.assertEqual(dx.item(), expected)
 
 
 if __name__ == "__main__":

@@ -498,15 +498,8 @@ struct PrimitiveFactory {
     if (auto it = stream_map.find(stream.index); it != stream_map.end()) {
       return it->second;
     }
-    // Try to find an existing stream on the same device
-    for (auto& s : get_streams()) {
-      if (s.device == stream.device) {
-        stream_map.emplace(stream.index, s);
-        return s;
-      }
-    }
-    // No stream on that device, make a new one
-    Stream s = new_stream(stream.device);
+    // Streams belong to their thread, use the one of the current thread
+    Stream s = default_stream(stream.device);
     stream_map.emplace(stream.index, s);
     return s;
   }

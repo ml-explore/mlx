@@ -218,11 +218,11 @@ CUTE_DEVICE void gemm_sm70_mainloop(
 }
 
 template <bool KMajor>
-inline constexpr auto make_matrix_stride(int m, int k) {
+inline constexpr auto make_matrix_stride(int m, int k, int64_t batch_stride) {
   if constexpr (KMajor) {
-    return cute::make_stride(k, cute::Int<1>{}, int64_t(m) * k);
+    return cute::make_stride(k, cute::Int<1>{}, batch_stride);
   } else {
-    return cute::make_stride(cute::Int<1>{}, m, int64_t(m) * k);
+    return cute::make_stride(cute::Int<1>{}, m, batch_stride);
   }
 }
 
@@ -236,15 +236,16 @@ void gemm_sm70_kernel(
     const uint32_t* lhs_indices,
     const uint32_t* rhs_indices,
     Element* C,
-    int m, int n, int k, int l) {
+    int m, int n, int k, int l,
+    int64_t a_batch_stride, int64_t b_batch_stride) {
   int thread_idx = int(threadIdx.x);
   int m_coord = int(blockIdx.x);
   int n_coord = int(blockIdx.y);
   int l_coord = int(blockIdx.z);
 
   // Define layouts (mixed).
-  auto dA = make_matrix_stride<KMajorA>(m, k); // (dM,dK,dL)
-  auto dB = make_matrix_stride<KMajorB>(n, k); // (dN,dK,dL)
+  auto dA = make_matrix_stride<KMajorA>(m, k, a_batch_stride); // (dM,dK,dL)
+  auto dB = make_matrix_stride<KMajorB>(n, k, b_batch_stride); // (dN,dK,dL)
   auto dC = make_stride(n, Int<1>{}, m * n);   // (dM,dN,dL)
 
   // Represent the full tensors.

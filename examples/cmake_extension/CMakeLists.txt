@@ -17,7 +17,7 @@ include(FetchContent)
 cmake_policy(SET CMP0135 NEW)
 
 find_package(
-  Python 3.10
+  Python 3.11
   COMPONENTS Interpreter Development.Module
   REQUIRED)
 FetchContent_Declare(

@@ -1,8 +1,13 @@
-# Copyright © 2023-2024 Apple Inc.
+# Copyright © 2023-2026 Apple Inc.
 
 import math
 import os
+import subprocess
+import sys
+import tempfile
+import textwrap
 import unittest
+from pathlib import Path
 
 import mlx.core as mx
 import mlx_tests
@@ -1330,7 +1335,7 @@ class TestFast(mlx_tests.MLXTestCase):
         self.assertTrue(mx.array_equal(out_b, a + 100.0))
 
     @unittest.skipIf(not mx.cuda.is_available(), "CUDA is not available")
-    def test_cuda_kernel_same_name_different_source(self):
+    def test_custom_kernel_cuda_same_name_different_source(self):
         # The CUDA module cache was keyed on the kernel name alone, so the
         # second kernel here silently ran the first one's code. Metal had the
         # same bug, fixed in #3833.
@@ -1357,6 +1362,74 @@ class TestFast(mlx_tests.MLXTestCase):
         mx.eval(out_a, out_b)
         self.assertTrue(mx.array_equal(out_a, a * 2.0))
         self.assertTrue(mx.array_equal(out_b, a + 100.0))
+
+    @unittest.skipIf(not mx.cuda.is_available(), "CUDA is not available")
+    def test_custom_kernel_cuda_disk_cache(self):
+        code = textwrap.dedent(
+            r"""
+            import sys
+            import mlx.core as mx
+
+            def check_kernel(name="disk_cache", factor=1):
+                kernel = mx.fast.cuda_kernel(
+                    name=name, input_names=["inp"], output_names=["out"],
+                    header='#include "' + sys.argv[1] + '"\n',
+                    source=("auto i = threadIdx.x; "
+                            f"out[i] = inp[i] * CACHE_VALUE * {factor};"),
+                )
+                a = mx.array(list(range(32)), dtype=mx.float32)
+                out = kernel(
+                    inputs=[a], output_shapes=[a.shape], output_dtypes=[a.dtype],
+                    grid=(32, 1, 1), threadgroup=(32, 1, 1), stream=mx.gpu,
+                )[0]
+                assert out.tolist() == [i * 2.0 * factor for i in range(32)]
+            """
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            header = root / "cache_value.h"
+            header.write_text("#define CACHE_VALUE 2.0f\n")
+            cache = root / "ptx_\U0001f4be"
+            env = dict(
+                os.environ,
+                MLX_PTX_CACHE_DIR=str(cache),
+                MLX_CUDA_CACHE_CUSTOM_KERNELS="1",
+            )
+
+            def command(call="check_kernel()"):
+                return [sys.executable, "-c", code + call, header.as_posix()]
+
+            # Each disk-cache check starts with an empty in-memory JIT cache.
+            def run(call="check_kernel()"):
+                result = subprocess.run(
+                    command(call),
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=90,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+            run(
+                textwrap.dedent(
+                    """
+                    with mx.config.scoped_update(MLX_CUDA_CACHE_CUSTOM_KERNELS=0):
+                        check_kernel("no_cache")
+                    with mx.config.scoped_update(MLX_CUDA_CACHE_CUSTOM_KERNELS=1):
+                        check_kernel()
+                    """
+                )
+            )
+            files = list(cache.rglob("custom_kernel*.ptx"))
+            self.assertEqual(len(files), 1)
+
+            # The same kernel name with a different source gets its own entry.
+            run("check_kernel(factor=2)")
+            self.assertEqual(len(list(cache.rglob("custom_kernel*.ptx"))), 2)
+
+            # A cache hit must work without compiling the external header again.
+            header.write_text("#error Cache entry was not reused\n")
+            run()
 
     @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
     def test_custom_metal_kernel_math_mode(self):

@@ -1708,6 +1708,74 @@ array moveaxis(
   return transpose(a, reorder, s);
 }
 
+array moveaxis(
+    const array& a,
+    const std::vector<int>& source,
+    const std::vector<int>& destination,
+    StreamOrDevice s /* = {} */) {
+  if (source.size() != destination.size()) {
+    throw std::invalid_argument(
+        "[moveaxis] `source` and `destination` arguments must have the same "
+        "number of elements.");
+  }
+  if (source.empty()) {
+    return a;
+  }
+  auto ndim = static_cast<int>(a.ndim());
+  auto normalize = [ndim](const std::vector<int>& axes, const char* name) {
+    std::vector<int> out;
+    out.reserve(axes.size());
+    std::vector<bool> seen(ndim, false);
+    for (int ax : axes) {
+      if (ax < -ndim || ax >= ndim) {
+        std::ostringstream msg;
+        msg << "[moveaxis] Invalid axis " << ax << " for array with " << ndim
+            << " dimensions.";
+        throw std::out_of_range(msg.str());
+      }
+      int norm = ax < 0 ? ax + ndim : ax;
+      if (seen[norm]) {
+        std::ostringstream msg;
+        msg << "[moveaxis] Repeated axis " << ax << " in `" << name
+            << "` argument.";
+        throw std::invalid_argument(msg.str());
+      }
+      seen[norm] = true;
+      out.push_back(norm);
+    }
+    return out;
+  };
+  auto src = normalize(source, "source");
+  auto dst = normalize(destination, "destination");
+
+  std::vector<bool> in_source(ndim, false);
+  std::vector<int> reorder(ndim, -1);
+  for (size_t i = 0; i < src.size(); ++i) {
+    in_source[src[i]] = true;
+    reorder[dst[i]] = src[i];
+  }
+  int pos = 0;
+  for (int ax = 0; ax < ndim; ++ax) {
+    if (!in_source[ax]) {
+      while (reorder[pos] != -1) {
+        ++pos;
+      }
+      reorder[pos++] = ax;
+    }
+  }
+  bool is_identity = true;
+  for (int i = 0; i < ndim; ++i) {
+    if (reorder[i] != i) {
+      is_identity = false;
+      break;
+    }
+  }
+  if (is_identity) {
+    return a;
+  }
+  return transpose(a, reorder, s);
+}
+
 array swapaxes(
     const array& a,
     int axis1,
@@ -2933,6 +3001,34 @@ array searchsorted(
       {astype(sorted_sequence, dtype, s), astype(values, dtype, s)});
 }
 
+array searchsorted(
+    const array& sorted_sequence,
+    const array& values,
+    const std::string& side,
+    const array& sorter,
+    StreamOrDevice s /* = {} */) {
+  if (sorter.ndim() != 1) {
+    std::ostringstream msg;
+    msg << "[searchsorted] The sorter must be 1-D but has " << sorter.ndim()
+        << " dimensions.";
+    throw std::invalid_argument(msg.str());
+  }
+  if (!issubdtype(sorter.dtype(), integer)) {
+    std::ostringstream msg;
+    msg << "[searchsorted] The sorter must have an integer dtype, got "
+        << sorter.dtype() << ".";
+    throw std::invalid_argument(msg.str());
+  }
+  if (sorter.size() != sorted_sequence.size()) {
+    std::ostringstream msg;
+    msg << "[searchsorted] The sorter must have the same length as "
+        << "sorted_sequence (" << sorter.size()
+        << " != " << sorted_sequence.size() << ").";
+    throw std::invalid_argument(msg.str());
+  }
+  return searchsorted(take(sorted_sequence, sorter, 0, s), values, side, s);
+}
+
 /** Returns topk elements of the flattened array. */
 array topk(const array& a, int k, StreamOrDevice s /* = {}*/) {
   int size = a.size();
@@ -3937,6 +4033,12 @@ array take_along_axis(
   auto inputs =
       broadcast_arrays({a, indices}, std::vector<int>{axis - int(a.ndim())}, s);
 
+  // Check after the broadcast because another axis can make the indices empty
+  if (a.shape(axis) == 0 && inputs[1].size() != 0) {
+    throw std::invalid_argument(
+        "[take_along_axis] Cannot do a non-empty take from an empty axis.");
+  }
+
   auto out_shape = inputs[1].shape();
   return array(
       std::move(out_shape),
@@ -3964,10 +4066,6 @@ array scatter_axis(
     throw std::invalid_argument(msg.str());
   }
 
-  if (a.size() == 0) {
-    return a;
-  }
-
   auto upd = astype(values, a.dtype(), s);
 
   // Squeeze leading singletons out of update
@@ -3982,6 +4080,15 @@ array scatter_axis(
 
   // Broadcast src, indices, values while ignoring the take axis
   inputs = broadcast_arrays(inputs, {axis - int(a.ndim())}, s);
+
+  // Check after the broadcast because another axis can make the indices empty
+  if (a.shape(axis) == 0 && inputs[1].size() != 0) {
+    throw std::invalid_argument(
+        prefix + " Cannot do a non-empty scatter into an empty axis.");
+  }
+  if (a.size() == 0) {
+    return a;
+  }
 
   auto out_shape = inputs[0].shape();
   return array(
@@ -4950,9 +5057,11 @@ array quantized_matmul(
     std::optional<int> group_size_ /* = std::nullopt */,
     std::optional<int> bits_ /* = std::nullopt */,
     const std::string& mode /* = "affine" */,
+    const std::optional<array>& global_scale /* = std::nullopt */,
     StreamOrDevice s /* = {} */) {
   auto [dtype, qmode] = validate_mode_with_type(
       "quantized_matmul", scales, biases, std::nullopt, mode);
+  validate_global_scale("quantized_matmul", qmode, global_scale);
 
   auto [group_size, bits] =
       quantization_params_from_mode(qmode, group_size_, bits_);
@@ -4985,6 +5094,9 @@ array quantized_matmul(
 
   if (x.ndim() > 2 && w.ndim() > 2) {
     inputs = broadcast_arrays(inputs, {-2, -1}, s);
+  }
+  if (global_scale.has_value()) {
+    inputs.push_back(*global_scale);
   }
   auto out_shape = inputs[0].shape();
   out_shape.back() = w_outer_dims;
@@ -5753,12 +5865,17 @@ array gather_qmm(
     bool sorted_indices /* = false */,
     StreamOrDevice s /* = {} */) {
   if (!lhs_indices_ && !rhs_indices_) {
-    if (global_scale) {
-      throw std::invalid_argument(
-          "[gather_qmm] Global scale is not supported without indices.");
-    }
     return quantized_matmul(
-        x, w, scales, biases, transpose, group_size_, bits_, mode, s);
+        x,
+        w,
+        scales,
+        biases,
+        transpose,
+        group_size_,
+        bits_,
+        mode,
+        global_scale,
+        s);
   }
 
   auto [out_type, qmode] =

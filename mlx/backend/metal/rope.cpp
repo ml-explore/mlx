@@ -102,6 +102,7 @@ void RoPE::eval_gpu(
 
   bool with_freqs = inputs.size() == 3;
   std::string kname;
+  kname.reserve(32);
   concatenate(
       kname,
       "rope_",
@@ -110,6 +111,7 @@ void RoPE::eval_gpu(
       large ? "large_" : "",
       type_to_name(in));
   std::string hash_name;
+  hash_name.reserve(64);
   concatenate(
       hash_name,
       kname,

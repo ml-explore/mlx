@@ -25,11 +25,18 @@
 namespace std {
 
 // Required for putting the pointer in set.
-template <class T>
+template <typename T>
 struct less<NS::SharedPtr<T>> {
   bool operator()(const NS::SharedPtr<T>& lhs, const NS::SharedPtr<T>& rhs)
       const {
     return std::less<T*>{}(lhs.get(), rhs.get());
+  }
+};
+
+template <typename T>
+struct hash<NS::SharedPtr<T>> {
+  size_t operator()(const NS::SharedPtr<T>& p) const {
+    return std::hash<T*>{}(p.get());
   }
 };
 
@@ -355,11 +362,23 @@ CommandEncoder::CommandEncoder(
   residency_sets_.attach_new_sets(queue_.get(), sets_attached_);
   debug_set_stream_queue_label(queue_.get(), index);
   buffer_ = NS::RetainPtr(queue_->commandBufferWithUnretainedReferences());
+  if (!buffer_) {
+    throw std::runtime_error(
+        "[metal::CommandEncoder] Unable to make a command buffer.");
+  }
 }
 
 CommandEncoder::~CommandEncoder() {
   exiting_ = true;
-  synchronize();
+  try {
+    synchronize();
+  } catch (...) {
+    // No next buffer is needed here, so still run the encoded work.
+    if (!encoder_ && buffer_) {
+      buffer_->commit();
+      buffer_->waitUntilCompleted();
+    }
+  }
   auto pool = new_scoped_memory_pool();
   buffer_.reset();
   queue_.reset();
@@ -493,18 +512,32 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
     all_inputs_.erase(t.buffer().ptr());
   }
 
-  // Keep references to the fences we waited on and put them in the completion
-  // handler so they are not prematurely released.
-  SmallUnorderedSet<NS::SharedPtr<MTL::Fence>, 0> waiting_on;
+  struct Done {
+    NS::SharedPtr<MTL::Fence> fence;
+    std::vector<array> temporaries;
+    SmallUnorderedSet<const void*> all_outputs;
+    // Fences waited on, kept until completion so they are not released early.
+    SmallUnorderedSet<NS::SharedPtr<MTL::Fence>, 0> waiting_on;
+  };
+  // Allocate before encoding, so a retry can redo the work.
+  auto done = std::make_shared<Done>();
+  buffer_->addCompletedHandler([this, done](MTL::CommandBuffer*) {
+    std::lock_guard lk(outputs_mtx_);
+    for (auto& o : done->all_outputs) {
+      if (auto it = prev_ce_outputs_.find(o); it != prev_ce_outputs_.end()) {
+        if (it->second == done->fence) {
+          prev_ce_outputs_.erase(it);
+        }
+      }
+    }
+  });
   {
     std::lock_guard lk(outputs_mtx_);
+    // A failed earlier attempt may have mapped outputs to fence_ already.
     for (auto& in : all_inputs_) {
-      if (auto it = prev_ce_outputs_.find(in); it != prev_ce_outputs_.end()) {
-        // If we've already waited on a fence, don't wait on it again.
-        if (waiting_on.find(it->second) == waiting_on.end()) {
-          encoder_->waitForFence(it->second.get());
-          waiting_on.insert(it->second);
-        }
+      if (auto it = prev_ce_outputs_.find(in);
+          it != prev_ce_outputs_.end() && it->second != fence_) {
+        done->waiting_on.insert(it->second);
       }
     }
     // A spin wait must start after all earlier encoders, as it might block
@@ -512,8 +545,8 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
     // See https://github.com/ml-explore/mlx/pull/4689
     if (wait_in_flight) {
       for (auto& [_, fence] : prev_ce_outputs_) {
-        if (waiting_on.insert(fence).second) {
-          encoder_->waitForFence(fence.get());
+        if (fence != fence_) {
+          done->waiting_on.insert(fence);
         }
       }
     }
@@ -522,22 +555,13 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
     }
   }
 
+  for (auto& fence : done->waiting_on) {
+    encoder_->waitForFence(fence.get());
+  }
   encoder_->updateFence(fence_.get());
-  buffer_->addCompletedHandler([this,
-                                fence = std::move(fence_),
-                                temporaries = std::move(temporaries_),
-                                all_outputs = std::move(all_outputs_),
-                                waiting_on = std::move(waiting_on)](
-                                   MTL::CommandBuffer*) mutable {
-    std::lock_guard lk(outputs_mtx_);
-    for (auto& o : all_outputs) {
-      if (auto it = prev_ce_outputs_.find(o); it != prev_ce_outputs_.end()) {
-        if (it->second == fence) {
-          prev_ce_outputs_.erase(it);
-        }
-      }
-    }
-  });
+  done->fence = std::move(fence_);
+  done->temporaries = std::move(temporaries_);
+  done->all_outputs = std::move(all_outputs_);
 
   encoder_->endEncoding();
   encoder_.reset();
@@ -556,14 +580,17 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
 
 void CommandEncoder::signal_event(Event event, uint64_t value) {
   end_encoding();
-  buffer_->encodeSignalEvent(event.cast<EventImpl>().mtl_event(), value);
+  // The command buffer does not retain the event, so hold it before encoding.
+  auto* mtl_event = event.cast<EventImpl>().mtl_event();
   signal_events_.push_back({std::move(event), value});
+  buffer_->encodeSignalEvent(mtl_event, value);
 }
 
 void CommandEncoder::wait_event(Event event, uint64_t value) {
   end_encoding();
-  buffer_->encodeWait(event.cast<EventImpl>().mtl_event(), value);
+  auto* mtl_event = event.cast<EventImpl>().mtl_event();
   wait_events_.push_back(std::move(event));
+  buffer_->encodeWait(mtl_event, value);
 }
 
 bool CommandEncoder::needs_commit() const {
@@ -577,46 +604,62 @@ void CommandEncoder::commit(std::function<void()> completion) {
   // Metal locks a command buffer's residency at commit time, so attach any
   // sets created since the last commit first.
   residency_sets_.attach_new_sets(queue_.get(), sets_attached_);
-  buffer_->addCompletedHandler(
-      [&error_ = error_,
-       wait_events = std::move(wait_events_),
-       signal_events = std::move(signal_events_),
-       completion = std::move(completion)](MTL::CommandBuffer* cbuf) mutable {
-        if (completion) {
-          completion();
-        }
-        // If any of the waited event has error in it, poison the encoder.
-        for (auto& event : wait_events) {
-          if (error_.store_if_valid(event.load_error())) {
-            break;
-          }
-        }
-        // Set error only when no error happended before, to preserve the
-        // earliest error.
-        bool has_error = error_.valid();
-        if (!has_error && cbuf->status() == MTL::CommandBufferStatusError) {
-          error_.set_message(
-              std::make_shared<std::string>(fmt::format(
-                  "[METAL] Command buffer execution failed: {}.",
-                  cbuf->error()->localizedDescription()->utf8String())));
-          has_error = true;
-        }
-        // Poison all the signaled events when error happened.
-        if (has_error) {
-          for (auto& [event, value] : signal_events) {
-            event.set_error(error_);
-          }
-        }
-        // Metal won't signal the events for us on error, manually signal them
-        // to avoid infinite waiting.
-        if (cbuf->status() == MTL::CommandBufferStatusError) {
-          for (auto& [event, value] : signal_events) {
-            event.cast<EventImpl>().signal(value);
-          }
-        }
-      });
+  // Make the next buffer first, so buffer_ never points at a committed one.
+  auto next = NS::RetainPtr(queue_->commandBufferWithUnretainedReferences());
+  if (!next) {
+    throw std::runtime_error(
+        "[metal::CommandEncoder] Unable to make a command buffer.");
+  }
+  struct Done {
+    Error* error;
+    std::vector<Event> wait_events;
+    std::vector<std::tuple<Event, uint64_t>> signal_events;
+    std::function<void()> completion;
+  };
+  // Allocate before the events move, so a failure keeps them alive. With only
+  // done captured, std::function keeps the handler inline.
+  auto done = std::make_shared<Done>(&error_);
+  buffer_->addCompletedHandler([done](MTL::CommandBuffer* cbuf) {
+    auto& [error, wait_events, signal_events, completion] = *done;
+    auto& error_ = *error;
+    if (completion) {
+      completion();
+    }
+    // If any of the waited event has error in it, poison the encoder.
+    for (auto& event : wait_events) {
+      if (error_.store_if_valid(event.load_error())) {
+        break;
+      }
+    }
+    // Set error only when no error happended before, to preserve the
+    // earliest error.
+    bool has_error = error_.valid();
+    if (!has_error && cbuf->status() == MTL::CommandBufferStatusError) {
+      error_.set_message(
+          std::make_shared<std::string>(fmt::format(
+              "[METAL] Command buffer execution failed: {}.",
+              cbuf->error()->localizedDescription()->utf8String())));
+      has_error = true;
+    }
+    // Poison all the signaled events when error happened.
+    if (has_error) {
+      for (auto& [event, value] : signal_events) {
+        event.set_error(error_);
+      }
+    }
+    // Metal won't signal the events for us on error, manually signal them
+    // to avoid infinite waiting.
+    if (cbuf->status() == MTL::CommandBufferStatusError) {
+      for (auto& [event, value] : signal_events) {
+        event.cast<EventImpl>().signal(value);
+      }
+    }
+  });
+  done->wait_events = std::move(wait_events_);
+  done->signal_events = std::move(signal_events_);
+  done->completion = std::move(completion);
   buffer_->commit();
-  buffer_ = NS::RetainPtr(queue_->commandBufferWithUnretainedReferences());
+  buffer_ = std::move(next);
   buffer_ops_ = 0;
   buffer_sizes_ = 0;
 }
