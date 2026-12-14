@@ -4,8 +4,11 @@
 #include <chrono>
 #include <cmath>
 #include <future>
+#include <limits>
+#include <vector>
 
 #include "doctest/doctest.h"
+#include "mlx/config.h"
 #include "mlx/mlx.h"
 
 using namespace mlx::core;
@@ -782,4 +785,322 @@ TEST_CASE("test layer norm vjp bias grad race") {
     }
   }
   CHECK(worst <= 1e-5);
+}
+
+TEST_CASE("test int8 qmm edge cases") {
+  if (!metal::is_available()) {
+    return;
+  }
+  auto guard = config::scoped_update({{"MLX_ENABLE_INT8_QMM", 1}});
+
+  // Large shapes to ensure Metal NAX int8 qmm dispatch (2 * tiles >= 3 * cores)
+  // for both non-split-K (M=256, N=4096, K=256) and split-K (M=64, N=4096,
+  // K=512).
+  struct ShapeCfg {
+    int M, N, K;
+  };
+  const std::vector<ShapeCfg> shapes = {
+      {256, 4096, 256},
+      {64, 4096, 512},
+  };
+
+  auto key = random::key(0);
+  const float nan_val = std::numeric_limits<float>::quiet_NaN();
+  const float inf_val = std::numeric_limits<float>::infinity();
+
+  SUBCASE("NaN and Inf propagation") {
+    for (int group_size : {64, 128}) {
+      for (int bits : {4, 6, 8}) {
+        for (const auto& s : shapes) {
+          for (Dtype dtype : {bfloat16, float16}) {
+            auto w = astype(
+                random::normal(
+                    {s.N, s.K}, float32, 0.0f, 1.0f, key, Device::gpu),
+                dtype,
+                Device::gpu);
+            auto q = quantize(
+                w, group_size, bits, "affine", std::nullopt, Device::gpu);
+
+            std::vector<float> x_data(static_cast<size_t>(s.M) * s.K, 1.0f);
+            // Row 0: single NaN inside a finite group.
+            x_data[0] = nan_val;
+            // Row 1: entire first group is NaN.
+            for (int k = 0; k < group_size; ++k) {
+              x_data[s.K + k] = nan_val;
+            }
+            // Row 2: +Inf inside a finite group.
+            x_data[2 * s.K] = inf_val;
+            // Row 3: -Inf inside a finite group.
+            x_data[3 * s.K] = -inf_val;
+
+            auto x =
+                astype(array(x_data.data(), {s.M, s.K}), dtype, Device::gpu);
+            auto out = quantized_matmul(
+                x,
+                q[0],
+                q[1],
+                q[2],
+                /*transpose=*/true,
+                group_size,
+                bits,
+                "affine",
+                std::nullopt,
+                Device::gpu);
+            eval(out);
+
+            auto r0 = slice(out, {0, 0}, {1, s.N}, Device::gpu);
+            auto r1 = slice(out, {1, 0}, {2, s.N}, Device::gpu);
+            auto r2 = slice(out, {2, 0}, {3, s.N}, Device::gpu);
+            auto r3 = slice(out, {3, 0}, {4, s.N}, Device::gpu);
+            auto rest = slice(out, {4, 0}, {s.M, s.N}, Device::gpu);
+
+            CHECK(all(isnan(r0, Device::gpu), Device::gpu).item<bool>());
+            CHECK(all(isnan(r1, Device::gpu), Device::gpu).item<bool>());
+            CHECK(all(logical_not(isfinite(r2, Device::gpu), Device::gpu),
+                      Device::gpu)
+                      .item<bool>());
+            CHECK(all(logical_not(isfinite(r3, Device::gpu), Device::gpu),
+                      Device::gpu)
+                      .item<bool>());
+            CHECK(all(isfinite(rest, Device::gpu), Device::gpu).item<bool>());
+          }
+        }
+      }
+    }
+
+    // Zero weights, scales, and biases must still propagate NaN from x.
+    {
+      constexpr int M = 256, N = 4096, K = 256;
+      auto w = zeros({N, K}, bfloat16, Device::gpu);
+      auto q = quantize(w, 64, 4, "affine", std::nullopt, Device::gpu);
+      std::vector<float> x_data(static_cast<size_t>(M) * K, 1.0f);
+      x_data[0] = nan_val;
+      auto x = astype(array(x_data.data(), {M, K}), bfloat16, Device::gpu);
+      auto out = quantized_matmul(
+          x,
+          q[0],
+          q[1],
+          q[2],
+          true,
+          64,
+          4,
+          "affine",
+          std::nullopt,
+          Device::gpu);
+      eval(out);
+      auto r0 = slice(out, {0, 0}, {1, N}, Device::gpu);
+      auto rest = slice(out, {1, 0}, {M, N}, Device::gpu);
+      CHECK(all(isnan(r0, Device::gpu), Device::gpu).item<bool>());
+      CHECK(all(equal(rest, array(0.0f, bfloat16), Device::gpu), Device::gpu)
+                .item<bool>());
+    }
+  }
+
+  SUBCASE("bfloat16 subnormal and tiny normal inputs") {
+    constexpr int M = 256, N = 4096, K = 256;
+    for (int group_size : {64, 128}) {
+      for (int bits : {4, 8}) {
+        auto w = astype(
+            random::normal({N, K}, float32, 0.0f, 1.0f, key, Device::gpu),
+            bfloat16,
+            Device::gpu);
+        auto q =
+            quantize(w, group_size, bits, "affine", std::nullopt, Device::gpu);
+
+        std::vector<float> x_data(static_cast<size_t>(M) * K, 0.0f);
+        // Row 0: bfloat16 subnormal 2^-130 across the whole row.
+        const float subnormal = std::ldexp(1.0f, -130);
+        for (int k = 0; k < K; ++k) {
+          x_data[k] = subnormal;
+        }
+        // Row 1: tiny normal 1e-38 (127 / 1e-38 overflows float32) mixed with
+        // 0.
+        for (int k = 0; k < K; k += 2) {
+          x_data[K + k] = 1e-38f;
+        }
+        // Row 2: alternating +-1e-38.
+        for (int k = 0; k < K; ++k) {
+          x_data[2 * K + k] = (k % 2 == 0) ? 1e-38f : -1e-38f;
+        }
+        // Row 3: smallest positive bfloat16 subnormal 2^-133.
+        const float min_subnormal = std::ldexp(1.0f, -133);
+        for (int k = 0; k < K; ++k) {
+          x_data[3 * K + k] = min_subnormal;
+        }
+
+        auto x = astype(array(x_data.data(), {M, K}), bfloat16, Device::gpu);
+        auto out = quantized_matmul(
+            x,
+            q[0],
+            q[1],
+            q[2],
+            true,
+            group_size,
+            bits,
+            "affine",
+            std::nullopt,
+            Device::gpu);
+        eval(out);
+
+        CHECK(all(isfinite(out, Device::gpu), Device::gpu).item<bool>());
+        float max_abs = max(abs(astype(out, float32, Device::gpu)), Device::gpu)
+                            .item<float>();
+        CHECK(max_abs < 1e-3f);
+      }
+    }
+  }
+
+  SUBCASE("float16 large finite group sum above 65504") {
+    constexpr int M = 256, N = 4096, K = 256;
+    for (int group_size : {64, 128}) {
+      for (int bits : {4, 8}) {
+        // Small weights so true matmul result is well within float16 range,
+        // while sum(x) per group = 2048 * group_size >= 131072 > 65504.
+        auto w = astype(
+            random::normal({N, K}, float32, 0.0f, 1e-3f, key, Device::gpu),
+            float16,
+            Device::gpu);
+        auto q =
+            quantize(w, group_size, bits, "affine", std::nullopt, Device::gpu);
+        auto w_hat = dequantize(
+            q[0],
+            q[1],
+            q[2],
+            group_size,
+            bits,
+            "affine",
+            std::nullopt,
+            float32,
+            Device::gpu);
+
+        auto x = full({M, K}, 2048.0f, float16, Device::gpu);
+        auto out = quantized_matmul(
+            x,
+            q[0],
+            q[1],
+            q[2],
+            true,
+            group_size,
+            bits,
+            "affine",
+            std::nullopt,
+            Device::gpu);
+        auto ref = matmul(
+            astype(x, float32, Device::gpu),
+            transpose(w_hat, Device::gpu),
+            Device::gpu);
+        eval(out, ref);
+
+        CHECK(all(isfinite(out, Device::gpu), Device::gpu).item<bool>());
+        auto delta = abs(astype(out, float32, Device::gpu) - ref, Device::gpu);
+        float rel_err = max(delta, Device::gpu).item<float>() /
+            std::max(max(abs(ref, Device::gpu), Device::gpu).item<float>(),
+                     1.0f);
+        CHECK(rel_err < 1e-2f);
+      }
+    }
+  }
+
+  SUBCASE("bfloat16 tiny normal inputs with large weights stay accurate") {
+    constexpr int M = 256, N = 4096, K = 256;
+    // Normal bfloat16 inputs at 2^-101, 2^-119, and 127 * 2^-126 (exact
+    // threshold where scale = amax / 127 == FLT_MIN) must not be zeroed out.
+    struct TinyCase {
+      float x_val, w_val, expected;
+    };
+    const std::array<TinyCase, 3> cases = {{
+        {std::ldexp(1.0f, -101), std::ldexp(1.0f, 100), 128.0f},
+        {std::ldexp(1.0f, -119), std::ldexp(1.0f, 118), 128.0f},
+        {std::ldexp(127.0f, -126), std::ldexp(1.0f, 119), 254.0f},
+    }};
+    for (const auto& c : cases) {
+      auto w_q = full({N, K / 8}, uint32_t(0x88888888u), uint32, Device::gpu);
+      auto w_s = full({N, K / 128}, 0.0f, bfloat16, Device::gpu);
+      auto w_b = full({N, K / 128}, c.w_val, bfloat16, Device::gpu);
+      auto x = full({M, K}, c.x_val, bfloat16, Device::gpu);
+      auto out = quantized_matmul(
+          x, w_q, w_s, w_b, true, 128, 4, "affine", std::nullopt, Device::gpu);
+      eval(out);
+      auto delta =
+          abs(astype(out, float32, Device::gpu) - c.expected, Device::gpu);
+      CHECK(max(delta, Device::gpu).item<float>() <= 1.0f);
+    }
+  }
+
+  SUBCASE("bfloat16 large finite group sum stays exact when output fits") {
+    // x = 2^122 across group_size = 128 would overflow raw sum (2^129 >
+    // FLT_MAX), but storing group mean keeps it finite. With q = 8 (e = 0),
+    // scale = bias = 2^-10, w_hat = 9 * 2^-10, so dot product = K * 2^122 *
+    // 9 * 2^-10 = 9 * (K / 256) * 2^120 (exact in bfloat16 for both non-split-K
+    // and split-K shapes).
+    for (const auto& s : shapes) {
+      auto w_q =
+          full({s.N, s.K / 8}, uint32_t(0x88888888u), uint32, Device::gpu);
+      auto w_s =
+          full({s.N, s.K / 128}, std::ldexp(1.0f, -10), bfloat16, Device::gpu);
+      auto w_b =
+          full({s.N, s.K / 128}, std::ldexp(1.0f, -10), bfloat16, Device::gpu);
+      auto x = full({s.M, s.K}, std::ldexp(1.0f, 122), bfloat16, Device::gpu);
+      auto out = quantized_matmul(
+          x, w_q, w_s, w_b, true, 128, 4, "affine", std::nullopt, Device::gpu);
+      eval(out);
+      float expected = std::ldexp(9.0f * (s.K / 256), 120);
+      CHECK(all(isfinite(out, Device::gpu), Device::gpu).item<bool>());
+      auto rel =
+          abs(astype(out, float32, Device::gpu) - expected, Device::gpu) /
+          expected;
+      CHECK(max(rel, Device::gpu).item<float>() < 1e-2f);
+    }
+  }
+
+  SUBCASE("bfloat16 overflowing positive product keeps +Inf instead of NaN") {
+    constexpr int M = 256, N = 4096, K = 256;
+    // Positive quantized weights with positive scales and biases (q = 15 ->
+    // signed e = +7 > 0, scales = 0.1, biases = 1.0) so all terms are positive.
+    // x = 3e36 across group_size = 128 overflows the matmul to +Inf; storing
+    // finite group means avoids Inf - Inf (NaN) in the affine bias/scale term.
+    auto w_q = full({N, K / 8}, uint32_t(0xffffffffu), uint32, Device::gpu);
+    auto w_s = full({N, K / 128}, 0.1f, bfloat16, Device::gpu);
+    auto w_b = full({N, K / 128}, 1.0f, bfloat16, Device::gpu);
+    auto x = full({M, K}, 3e36f, bfloat16, Device::gpu);
+    auto out = quantized_matmul(
+        x, w_q, w_s, w_b, true, 128, 4, "affine", std::nullopt, Device::gpu);
+    eval(out);
+    CHECK(all(equal(out, array(inf_val, bfloat16), Device::gpu), Device::gpu)
+              .item<bool>());
+  }
+
+  SUBCASE("exact +-amax boundary values do not wrap int8") {
+    constexpr int M = 65, N = 4096, K = 256;
+    auto w = astype(
+        random::normal({N, K}, float32, 0.0f, 0.1f, key, Device::gpu),
+        bfloat16,
+        Device::gpu);
+    auto q = quantize(w, 64, 8, "affine", std::nullopt, Device::gpu);
+    auto w_hat = dequantize(
+        q[0], q[1], q[2], 64, 8, "affine", std::nullopt, float32, Device::gpu);
+
+    std::vector<float> x_data(static_cast<size_t>(M) * K);
+    const std::array<float, 4> amps = {1.0f, 3.0f, 127.0f, 1024.0f};
+    for (int m = 0; m < M; ++m) {
+      float a = amps[m % amps.size()];
+      for (int k = 0; k < K; ++k) {
+        x_data[static_cast<size_t>(m) * K + k] = (k % 2 == 0) ? a : -a;
+      }
+    }
+    auto x = astype(array(x_data.data(), {M, K}), bfloat16, Device::gpu);
+    auto out = quantized_matmul(
+        x, q[0], q[1], q[2], true, 64, 8, "affine", std::nullopt, Device::gpu);
+    auto ref = matmul(
+        astype(x, float32, Device::gpu),
+        transpose(w_hat, Device::gpu),
+        Device::gpu);
+    eval(out, ref);
+
+    CHECK(all(isfinite(out, Device::gpu), Device::gpu).item<bool>());
+    auto delta = abs(astype(out, float32, Device::gpu) - ref, Device::gpu);
+    float rel_err = max(delta, Device::gpu).item<float>() /
+        std::max(max(abs(ref, Device::gpu), Device::gpu).item<float>(), 1.0f);
+    CHECK(rel_err < 1e-2f);
+  }
 }
