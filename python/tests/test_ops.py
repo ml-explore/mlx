@@ -1250,6 +1250,14 @@ class TestOps(mlx_tests.MLXTestCase):
         self.assertEqual(result.dtype, mx.bool_)
         self.assertTrue(np.array_equal(result, np.signbit(a)))
 
+        # No NaN here, a cast can change the sign of a NaN.
+        a = mx.array([0.0, -0.0, 1.0, -1.0, np.inf, -np.inf])
+        expected = np.signbit(a).tolist()
+        for dtype in [mx.float16, mx.bfloat16, mx.float64]:
+            b = a.astype(dtype, stream=mx.cpu)
+            result = mx.signbit(b, stream=mx.cpu)
+            self.assertEqual(result.tolist(), expected)
+
         with self.assertRaisesRegex(ValueError, "complex"):
             mx.signbit(mx.array(1, dtype=mx.complex64))
 
