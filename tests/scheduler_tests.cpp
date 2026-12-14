@@ -437,12 +437,19 @@ TEST_CASE("test cpu event wait before transitive gpu consumers") {
   CHECK_EQ(g1_out.item<float>(), doctest::Approx(16 * 16 * 1.0f));
   CHECK_EQ(g2_out.item<float>(), doctest::Approx(16 * 16 * 13.0f));
 
-  // GPU1 -> CPU -> GPU1 -> GPU2 with async_eval + clear_streams()
-  array p = full({16, 16}, 3.0f, float32, s_gpu1);
-  array mid = add(p, full({1}, 1.0f, float32, s_cpu), s_cpu);
-  array q = add(mid, full({1}, 2.0f, float32, s_gpu1), s_gpu1);
-  array r = sum(q, s_gpu2);
-  async_eval(r);
-  CHECK_EQ(r.item<float>(), doctest::Approx(16 * 16 * 6.0f));
-  clear_streams();
+  // GPU1 -> CPU -> GPU1 -> GPU2 with async_eval + clear_streams() on a worker
+  // thread so main-thread default_stream encoders stay intact.
+  std::thread worker([]() {
+    auto t_cpu = new_stream(Device::cpu);
+    auto t_gpu1 = new_stream(Device::gpu);
+    auto t_gpu2 = new_stream(Device::gpu);
+    array p = full({16, 16}, 3.0f, float32, t_gpu1);
+    array mid = add(p, full({1}, 1.0f, float32, t_cpu), t_cpu);
+    array q = add(mid, full({1}, 2.0f, float32, t_gpu1), t_gpu1);
+    array r = sum(q, t_gpu2);
+    async_eval(r);
+    CHECK_EQ(r.item<float>(), doctest::Approx(16 * 16 * 6.0f));
+    clear_streams();
+  });
+  worker.join();
 }

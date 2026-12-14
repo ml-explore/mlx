@@ -373,8 +373,11 @@ CommandEncoder::~CommandEncoder() {
   try {
     synchronize();
   } catch (...) {
-    // Do not commit buffer_ directly on unwinding: earlier deferred buffers
-    // may still be queued, and bypassing them would drop cpu_wait_events_.
+    // No next buffer is needed here when nothing is deferred.
+    if (!encoder_ && buffer_ && !has_deferred_commits()) {
+      buffer_->commit();
+      buffer_->waitUntilCompleted();
+    }
   }
   if (commit_worker_.joinable()) {
     commit_worker_stop_.store(true, std::memory_order_release);
@@ -382,6 +385,17 @@ CommandEncoder::~CommandEncoder() {
     commit_worker_.join();
   }
   auto pool = new_scoped_memory_pool();
+  if (!signal_events_.empty()) {
+    if (!state_->error.valid()) {
+      state_->error.set_message(
+          std::make_shared<std::string>(
+              "[METAL] Command encoder destroyed before committing."));
+    }
+    for (auto& [event, value] : signal_events_) {
+      event.set_error(state_->error);
+      event.cast<EventImpl>().signal(value);
+    }
+  }
   cpu_wait_events_.clear();
   wait_events_.clear();
   signal_events_.clear();
@@ -752,15 +766,19 @@ void CommandEncoder::run_commit_worker() {
         }
       }
     }
+    if (!state_->error.valid()) {
+      state_->error.set_message(
+          std::make_shared<std::string>(
+              "[METAL] Deferred command buffer cancelled before commit."));
+    }
     for (auto& [event, value] : item.signal_events) {
-      if (state_->error.valid()) {
-        event.set_error(state_->error);
-      }
+      event.set_error(state_->error);
       event.cast<EventImpl>().signal(value);
     }
     item.cbuf.reset();
   };
   auto abandon_remaining = [&](std::unique_lock<std::mutex>& lk) {
+    auto pool = new_scoped_memory_pool();
     std::vector<DeferredCommit> leftover;
     while (!commit_queue_.empty()) {
       leftover.push_back(std::move(commit_queue_.front()));
@@ -774,6 +792,7 @@ void CommandEncoder::run_commit_worker() {
     }
   };
   while (true) {
+    auto pool = new_scoped_memory_pool();
     DeferredCommit item;
     {
       std::unique_lock lk(commit_mtx_);
@@ -788,7 +807,6 @@ void CommandEncoder::run_commit_worker() {
       item = std::move(commit_queue_.front());
       commit_queue_.pop();
     }
-    auto pool = new_scoped_memory_pool();
     bool cancelled = false;
     for (auto& [event, value] : item.cpu_waits) {
       while (true) {
