@@ -403,26 +403,32 @@ TEST_CASE("test cpu event wait before transitive gpu consumers") {
   auto s_gpu1 = new_stream(Device::gpu);
   auto s_gpu2 = new_stream(Device::gpu);
 
-  // CPU producer -> GPU1 consumer -> GPU2 consumer (two-hop transitive wait).
+  // CPU producer -> GPU1 consumer -> GPU2 consumer (two-hop transitive wait)
+  // gated on a bounded CPU promise so GPU1 cannot commit before CPU releases.
   Event e1(s_cpu);
   e1.set_value(1);
-  scheduler::enqueue(s_cpu, []() {
+  std::atomic<bool> cpu_done{false};
+  scheduler::enqueue(s_cpu, [&]() {
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    cpu_done.store(true, std::memory_order_release);
   });
   e1.signal(s_cpu);
 
   e1.wait(s_gpu1);
   array a = full({16, 16}, 2.0f, float32, s_gpu1);
   array b = add(a, full({1}, 1.0f, float32, s_gpu1), s_gpu1);
+  eval(b);
+  CHECK(cpu_done.load(std::memory_order_acquire));
+
   Event e2(s_gpu1);
   e2.set_value(1);
   e2.signal(s_gpu1);
-
   e2.wait(s_gpu2);
   array c = sum(b, s_gpu2);
   CHECK_EQ(c.item<float>(), doctest::Approx(16 * 16 * 3.0f));
 
-  // Verify MLX_METAL_FAST_SYNCH=1 with a GPU fence created before a CPU wait.
+  // Verify MLX_METAL_FAST_SYNCH=1 with a GPU fence created before a CPU wait,
+  // checking both pre-downgrade and post-downgrade fence values.
   auto fast_guard = config::scoped_update({{"MLX_METAL_FAST_SYNCH", 1}});
   array g1 = full({16, 16}, 1.0f, float32, s_gpu1);
   array g1_out = sum(g1, s_gpu2);
@@ -437,9 +443,25 @@ TEST_CASE("test cpu event wait before transitive gpu consumers") {
   CHECK_EQ(g1_out.item<float>(), doctest::Approx(16 * 16 * 1.0f));
   CHECK_EQ(g2_out.item<float>(), doctest::Approx(16 * 16 * 13.0f));
 
+  // CPU error propagates through deferred GPU producer and queued consumer.
+  Event e_err(s_cpu);
+  e_err.set_value(1);
+  Error err;
+  err.set_message(std::make_shared<std::string>("cpu producer failed"));
+  e_err.set_error(err);
+  e_err.signal(s_cpu);
+  e_err.wait(s_gpu1);
+  array bad_a = full({8, 8}, 1.0f, float32, s_gpu1);
+  array bad_b = add(bad_a, full({1}, 1.0f, float32, s_gpu1), s_gpu1);
+  CHECK_THROWS_AS(eval(bad_b), std::runtime_error);
+  // Stream remains usable after catching the error.
+  array ok = full({4, 4}, 5.0f, float32, s_gpu1);
+  CHECK_EQ(sum(ok, s_gpu1).item<float>(), doctest::Approx(16 * 5.0f));
+
   // GPU1 -> CPU -> GPU1 -> GPU2 with async_eval + clear_streams() on a worker
   // thread so main-thread default_stream encoders stay intact.
   std::thread worker([]() {
+    auto t_fast = config::scoped_update({{"MLX_METAL_FAST_SYNCH", 1}});
     auto t_cpu = new_stream(Device::cpu);
     auto t_gpu1 = new_stream(Device::gpu);
     auto t_gpu2 = new_stream(Device::gpu);

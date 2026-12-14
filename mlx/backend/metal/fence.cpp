@@ -13,13 +13,11 @@ struct FenceImpl {
   FenceImpl(Stream stream) {
     if (stream.device == Device::cpu) {
       use_fast = false;
-    } else {
-      auto d = metal::device(stream.device).mtl_device();
-      if (!d->supportsFamily(MTL::GPUFamilyMetal3) ||
-          metal::get_command_encoder(stream).has_deferred_commits()) {
-        use_fast = false;
-      } else if (__builtin_available(macOS 15, iOS 18, *)) {
-        use_fast = config::get("MLX_METAL_FAST_SYNCH", 0);
+    } else if (__builtin_available(macOS 15, iOS 18, *)) {
+      if (config::get("MLX_METAL_FAST_SYNCH", 0)) {
+        auto d = metal::device(stream.device).mtl_device();
+        use_fast = d->supportsFamily(MTL::GPUFamilyMetal3) &&
+            !metal::get_command_encoder(stream).has_deferred_commits();
       }
     }
 

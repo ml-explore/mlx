@@ -370,28 +370,35 @@ CommandEncoder::CommandEncoder(
 
 CommandEncoder::~CommandEncoder() {
   exiting_ = true;
+  bool committed_in_dtor = false;
   try {
     synchronize();
+    committed_in_dtor = true;
   } catch (...) {
     // No next buffer is needed here when nothing is deferred.
     if (!encoder_ && buffer_ && !has_deferred_commits()) {
       buffer_->commit();
       buffer_->waitUntilCompleted();
+      committed_in_dtor = true;
     }
   }
   if (commit_worker_.joinable()) {
-    commit_worker_stop_.store(true, std::memory_order_release);
+    {
+      std::lock_guard lk(commit_mtx_);
+      commit_worker_stop_.store(true, std::memory_order_release);
+    }
     commit_cv_.notify_all();
     commit_worker_.join();
   }
   auto pool = new_scoped_memory_pool();
-  if (!signal_events_.empty()) {
+  if (!committed_in_dtor && !signal_events_.empty()) {
     if (!state_->error.valid()) {
       state_->error.set_message(
           std::make_shared<std::string>(
               "[METAL] Command encoder destroyed before committing."));
     }
     for (auto& [event, value] : signal_events_) {
+      event.cast<EventImpl>().set_error_owner(state_);
       event.set_error(state_->error);
       event.cast<EventImpl>().signal(value);
     }
@@ -621,13 +628,16 @@ void CommandEncoder::wait_event(Event event, uint64_t value) {
   end_encoding();
   auto& impl = event.cast<EventImpl>();
   auto* mtl_event = impl.mtl_event();
-  if ((event.stream().device == mlx::core::Device::cpu ||
-       impl.is_deferred(value)) &&
-      mtl_event->signaledValue() < value) {
+  bool has_err = event.load_error() != nullptr;
+  if (has_err ||
+      ((event.stream().device == mlx::core::Device::cpu ||
+        impl.is_deferred(value)) &&
+       mtl_event->signaledValue() < value)) {
     // Flush prior GPU work so producers waiting on it cannot deadlock, then
     // wait for the event on the host before committing subsequent GPU work.
     if (buffer_ops_ > 0 || !signal_events_.empty() ||
         wait_events_.size() > cpu_wait_events_.size()) {
+      auto pool = new_scoped_memory_pool();
       commit();
     }
     cpu_wait_events_.emplace_back(event, value);
@@ -689,6 +699,7 @@ void CommandEncoder::commit(std::function<void()> completion) {
     // Poison all the signaled events when error happened.
     if (has_error) {
       for (auto& [event, value] : signal_events) {
+        event.cast<EventImpl>().set_error_owner(state);
         event.set_error(error);
       }
     }
@@ -700,8 +711,7 @@ void CommandEncoder::commit(std::function<void()> completion) {
       }
     }
   });
-  auto cpu_waits = std::move(cpu_wait_events_);
-  if (cpu_waits.empty() &&
+  if (cpu_wait_events_.empty() &&
       !has_pending_commits_.load(std::memory_order_acquire)) {
     pending_dones_.clear();
     done->wait_events = std::move(wait_events_);
@@ -709,36 +719,38 @@ void CommandEncoder::commit(std::function<void()> completion) {
     done->completion = std::move(completion);
     buffer_->commit();
   } else {
-    auto dones = std::move(pending_dones_);
+    auto shared_completion = completion
+        ? std::make_shared<std::function<void()>>(std::move(completion))
+        : nullptr;
+    std::function<void()> handler_cb;
+    std::function<void()> cancel_cb;
+    if (shared_completion) {
+      handler_cb = [shared_completion]() { (*shared_completion)(); };
+      cancel_cb = [shared_completion]() { (*shared_completion)(); };
+    }
     auto sig_events = signal_events_;
     {
       std::unique_lock lk(commit_mtx_);
       if (!commit_worker_.joinable()) {
-        try {
-          commit_worker_ = std::thread([this]() { run_commit_worker(); });
-        } catch (...) {
-          cpu_wait_events_ = std::move(cpu_waits);
-          pending_dones_ = std::move(dones);
-          throw;
-        }
+        commit_worker_ = std::thread([this]() { run_commit_worker(); });
       }
-      auto shared_completion = completion
-          ? std::make_shared<std::function<void()>>(std::move(completion))
-          : nullptr;
-      std::function<void()> cancel_cb;
-      if (shared_completion) {
-        done->completion = [shared_completion]() { (*shared_completion)(); };
-        cancel_cb = [shared_completion]() { (*shared_completion)(); };
+      DeferredCommit item{
+          buffer_,
+          std::move(cpu_wait_events_),
+          std::move(sig_events),
+          std::move(pending_dones_),
+          std::move(cancel_cb)};
+      try {
+        commit_queue_.push(std::move(item));
+      } catch (...) {
+        cpu_wait_events_ = std::move(item.cpu_waits);
+        pending_dones_ = std::move(item.dones);
+        throw;
       }
+      done->completion = std::move(handler_cb);
       done->wait_events = std::move(wait_events_);
       done->signal_events = std::move(signal_events_);
       has_pending_commits_.store(true, std::memory_order_release);
-      commit_queue_.push(
-          {buffer_,
-           std::move(cpu_waits),
-           std::move(sig_events),
-           std::move(dones),
-           std::move(cancel_cb)});
     }
     commit_cv_.notify_one();
   }
@@ -772,11 +784,13 @@ void CommandEncoder::run_commit_worker() {
               "[METAL] Deferred command buffer cancelled before commit."));
     }
     for (auto& [event, value] : item.signal_events) {
+      event.cast<EventImpl>().set_error_owner(state_);
       event.set_error(state_->error);
       event.cast<EventImpl>().signal(value);
     }
     item.cbuf.reset();
   };
+  bool queue_poisoned = false;
   auto abandon_remaining = [&](std::unique_lock<std::mutex>& lk) {
     auto pool = new_scoped_memory_pool();
     std::vector<DeferredCommit> leftover;
@@ -785,6 +799,7 @@ void CommandEncoder::run_commit_worker() {
       commit_queue_.pop();
     }
     has_pending_commits_.store(false, std::memory_order_release);
+    queue_poisoned = false;
     commit_cv_.notify_all();
     lk.unlock();
     for (auto& leftover_item : leftover) {
@@ -807,8 +822,11 @@ void CommandEncoder::run_commit_worker() {
       item = std::move(commit_queue_.front());
       commit_queue_.pop();
     }
-    bool cancelled = false;
+    bool cancelled = queue_poisoned;
     for (auto& [event, value] : item.cpu_waits) {
+      if (cancelled) {
+        break;
+      }
       while (true) {
         if (auto* err = event.load_error(); err != nullptr) {
           state_->error.store_if_valid(err);
@@ -820,17 +838,19 @@ void CommandEncoder::run_commit_worker() {
           break;
         }
         if (event.cast<EventImpl>().wait(value, /*timeout_ms=*/10)) {
+          if (auto* err = event.load_error(); err != nullptr) {
+            state_->error.store_if_valid(err);
+            cancelled = true;
+          }
           break;
         }
-      }
-      if (cancelled) {
-        break;
       }
     }
     if (!cancelled) {
       item.cbuf->commit();
       item.cbuf.reset();
     } else {
+      queue_poisoned = true;
       cancel_item(item);
     }
     {
@@ -840,6 +860,7 @@ void CommandEncoder::run_commit_worker() {
         return;
       }
       if (commit_queue_.empty()) {
+        queue_poisoned = false;
         has_pending_commits_.store(false, std::memory_order_release);
         commit_cv_.notify_all();
       }
