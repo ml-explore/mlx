@@ -897,6 +897,16 @@ MLX_API array searchsorted(
     const std::string& side = "left",
     StreamOrDevice s = {});
 
+/**
+ * Find the indices of `values` in `sorted_sequence` using a `sorter`.
+ */
+MLX_API array searchsorted(
+    const array& sorted_sequence,
+    const array& values,
+    const std::string& side,
+    const array& sorter,
+    StreamOrDevice s = {});
+
 /** Returns topk elements of the flattened array. */
 MLX_API array topk(const array& a, int k, StreamOrDevice s = {});
 
