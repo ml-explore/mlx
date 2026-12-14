@@ -6,6 +6,9 @@
 #include <chrono>
 #include <thread>
 
+#include "mlx/config.h"
+#include "mlx/event.h"
+#include "mlx/fence.h"
 #include "mlx/mlx.h"
 #include "mlx/scheduler.h"
 
@@ -390,4 +393,56 @@ TEST_CASE("test cross stream fence ordering") {
       CHECK_EQ(y.item<float>(), doctest::Approx(64 * 64 * 21.0f));
     }
   }
+}
+
+TEST_CASE("test cpu event wait before transitive gpu consumers") {
+  if (!gpu::is_available()) {
+    return;
+  }
+  auto s_cpu = new_stream(Device::cpu);
+  auto s_gpu1 = new_stream(Device::gpu);
+  auto s_gpu2 = new_stream(Device::gpu);
+
+  // CPU producer -> GPU1 consumer -> GPU2 consumer (two-hop transitive wait).
+  Event e1(s_cpu);
+  e1.set_value(1);
+  scheduler::enqueue(s_cpu, []() {
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+  });
+  e1.signal(s_cpu);
+
+  e1.wait(s_gpu1);
+  array a = full({16, 16}, 2.0f, float32, s_gpu1);
+  array b = add(a, full({1}, 1.0f, float32, s_gpu1), s_gpu1);
+  Event e2(s_gpu1);
+  e2.set_value(1);
+  e2.signal(s_gpu1);
+
+  e2.wait(s_gpu2);
+  array c = sum(b, s_gpu2);
+  CHECK_EQ(c.item<float>(), doctest::Approx(16 * 16 * 3.0f));
+
+  // Verify MLX_METAL_FAST_SYNCH=1 with a GPU fence created before a CPU wait.
+  auto fast_guard = config::scoped_update({{"MLX_METAL_FAST_SYNCH", 1}});
+  array g1 = full({16, 16}, 1.0f, float32, s_gpu1);
+  array g1_out = sum(g1, s_gpu2);
+
+  array c1 = full({16, 16}, 1.0f, float32, s_cpu);
+  for (int i = 0; i < 10; ++i) {
+    c1 = add(c1, full({1}, 1.0f, float32, s_cpu), s_cpu);
+  }
+  array g2 = add(c1, full({1}, 2.0f, float32, s_gpu1), s_gpu1);
+  array g2_out = sum(g2, s_gpu2);
+  eval({g1_out, g2_out});
+  CHECK_EQ(g1_out.item<float>(), doctest::Approx(16 * 16 * 1.0f));
+  CHECK_EQ(g2_out.item<float>(), doctest::Approx(16 * 16 * 13.0f));
+
+  // GPU1 -> CPU -> GPU1 -> GPU2 with async_eval + clear_streams()
+  array p = full({16, 16}, 3.0f, float32, s_gpu1);
+  array mid = add(p, full({1}, 1.0f, float32, s_cpu), s_cpu);
+  array q = add(mid, full({1}, 2.0f, float32, s_gpu1), s_gpu1);
+  array r = sum(q, s_gpu2);
+  async_eval(r);
+  CHECK_EQ(r.item<float>(), doctest::Approx(16 * 16 * 6.0f));
+  clear_streams();
 }

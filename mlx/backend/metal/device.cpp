@@ -373,13 +373,18 @@ CommandEncoder::~CommandEncoder() {
   try {
     synchronize();
   } catch (...) {
-    // No next buffer is needed here, so still run the encoded work.
-    if (!encoder_ && buffer_) {
-      buffer_->commit();
-      buffer_->waitUntilCompleted();
-    }
+    // Do not commit buffer_ directly on unwinding: earlier deferred buffers
+    // may still be queued, and bypassing them would drop cpu_wait_events_.
+  }
+  if (commit_worker_.joinable()) {
+    commit_worker_stop_.store(true, std::memory_order_release);
+    commit_cv_.notify_all();
+    commit_worker_.join();
   }
   auto pool = new_scoped_memory_pool();
+  cpu_wait_events_.clear();
+  wait_events_.clear();
+  signal_events_.clear();
   buffer_.reset();
   queue_.reset();
 }
@@ -489,6 +494,14 @@ void CommandEncoder::barrier() {
   get_command_encoder()->memoryBarrier(MTL::BarrierScopeBuffers);
 }
 
+struct CommandEncoder::Done {
+  NS::SharedPtr<MTL::Fence> fence;
+  std::vector<array> temporaries;
+  SmallUnorderedSet<const void*> all_outputs;
+  // Fences waited on, kept until completion so they are not released early.
+  SmallUnorderedSet<NS::SharedPtr<MTL::Fence>, 0> waiting_on;
+};
+
 void CommandEncoder::end_encoding(bool wait_in_flight) {
   // Each command encoder has a unique fence. We also store a map of
   // all previous outputs of command encoders to their corresponding fence.
@@ -512,31 +525,26 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
     all_inputs_.erase(t.buffer().ptr());
   }
 
-  struct Done {
-    NS::SharedPtr<MTL::Fence> fence;
-    std::vector<array> temporaries;
-    SmallUnorderedSet<const void*> all_outputs;
-    // Fences waited on, kept until completion so they are not released early.
-    SmallUnorderedSet<NS::SharedPtr<MTL::Fence>, 0> waiting_on;
-  };
   // Allocate before encoding, so a retry can redo the work.
   auto done = std::make_shared<Done>();
-  buffer_->addCompletedHandler([this, done](MTL::CommandBuffer*) {
-    std::lock_guard lk(outputs_mtx_);
+  pending_dones_.push_back(done);
+  buffer_->addCompletedHandler([state = state_, done](MTL::CommandBuffer*) {
+    std::lock_guard lk(state->outputs_mtx);
     for (auto& o : done->all_outputs) {
-      if (auto it = prev_ce_outputs_.find(o); it != prev_ce_outputs_.end()) {
+      if (auto it = state->prev_ce_outputs.find(o);
+          it != state->prev_ce_outputs.end()) {
         if (it->second == done->fence) {
-          prev_ce_outputs_.erase(it);
+          state->prev_ce_outputs.erase(it);
         }
       }
     }
   });
   {
-    std::lock_guard lk(outputs_mtx_);
+    std::lock_guard lk(state_->outputs_mtx);
     // A failed earlier attempt may have mapped outputs to fence_ already.
     for (auto& in : all_inputs_) {
-      if (auto it = prev_ce_outputs_.find(in);
-          it != prev_ce_outputs_.end() && it->second != fence_) {
+      if (auto it = state_->prev_ce_outputs.find(in);
+          it != state_->prev_ce_outputs.end() && it->second != fence_) {
         done->waiting_on.insert(it->second);
       }
     }
@@ -544,14 +552,14 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
     // earlier operations to be finished.
     // See https://github.com/ml-explore/mlx/pull/4689
     if (wait_in_flight) {
-      for (auto& [_, fence] : prev_ce_outputs_) {
+      for (auto& [_, fence] : state_->prev_ce_outputs) {
         if (fence != fence_) {
           done->waiting_on.insert(fence);
         }
       }
     }
     for (auto& out : all_outputs_) {
-      prev_ce_outputs_[out] = fence_;
+      state_->prev_ce_outputs[out] = fence_;
     }
   }
 
@@ -578,17 +586,40 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
 #endif
 }
 
+bool CommandEncoder::has_deferred_commits() const {
+  return !cpu_wait_events_.empty() ||
+      has_pending_commits_.load(std::memory_order_acquire);
+}
+
 void CommandEncoder::signal_event(Event event, uint64_t value) {
   end_encoding();
+  auto& impl = event.cast<EventImpl>();
+  if (has_deferred_commits()) {
+    impl.set_deferred(value);
+  }
   // The command buffer does not retain the event, so hold it before encoding.
-  auto* mtl_event = event.cast<EventImpl>().mtl_event();
+  auto* mtl_event = impl.mtl_event();
   signal_events_.push_back({std::move(event), value});
   buffer_->encodeSignalEvent(mtl_event, value);
 }
 
 void CommandEncoder::wait_event(Event event, uint64_t value) {
   end_encoding();
-  auto* mtl_event = event.cast<EventImpl>().mtl_event();
+  auto& impl = event.cast<EventImpl>();
+  auto* mtl_event = impl.mtl_event();
+  if ((event.stream().device == mlx::core::Device::cpu ||
+       impl.is_deferred(value)) &&
+      mtl_event->signaledValue() < value) {
+    // Flush prior GPU work so producers waiting on it cannot deadlock, then
+    // wait for the event on the host before committing subsequent GPU work.
+    if (buffer_ops_ > 0 || !signal_events_.empty() ||
+        wait_events_.size() > cpu_wait_events_.size()) {
+      commit();
+    }
+    cpu_wait_events_.emplace_back(event, value);
+    wait_events_.push_back(std::move(event));
+    return;
+  }
   wait_events_.push_back(std::move(event));
   buffer_->encodeWait(mtl_event, value);
 }
@@ -610,32 +641,32 @@ void CommandEncoder::commit(std::function<void()> completion) {
     throw std::runtime_error(
         "[metal::CommandEncoder] Unable to make a command buffer.");
   }
-  struct Done {
-    Error* error;
+  struct CommitDone {
+    std::shared_ptr<EncoderState> state;
     std::vector<Event> wait_events;
     std::vector<std::tuple<Event, uint64_t>> signal_events;
     std::function<void()> completion;
   };
   // Allocate before the events move, so a failure keeps them alive. With only
   // done captured, std::function keeps the handler inline.
-  auto done = std::make_shared<Done>(&error_);
+  auto done = std::make_shared<CommitDone>(state_);
   buffer_->addCompletedHandler([done](MTL::CommandBuffer* cbuf) {
-    auto& [error, wait_events, signal_events, completion] = *done;
-    auto& error_ = *error;
+    auto& [state, wait_events, signal_events, completion] = *done;
+    auto& error = state->error;
     if (completion) {
       completion();
     }
     // If any of the waited event has error in it, poison the encoder.
     for (auto& event : wait_events) {
-      if (error_.store_if_valid(event.load_error())) {
+      if (error.store_if_valid(event.load_error())) {
         break;
       }
     }
     // Set error only when no error happended before, to preserve the
     // earliest error.
-    bool has_error = error_.valid();
+    bool has_error = error.valid();
     if (!has_error && cbuf->status() == MTL::CommandBufferStatusError) {
-      error_.set_message(
+      error.set_message(
           std::make_shared<std::string>(fmt::format(
               "[METAL] Command buffer execution failed: {}.",
               cbuf->error()->localizedDescription()->utf8String())));
@@ -644,7 +675,7 @@ void CommandEncoder::commit(std::function<void()> completion) {
     // Poison all the signaled events when error happened.
     if (has_error) {
       for (auto& [event, value] : signal_events) {
-        event.set_error(error_);
+        event.set_error(error);
       }
     }
     // Metal won't signal the events for us on error, manually signal them
@@ -655,13 +686,147 @@ void CommandEncoder::commit(std::function<void()> completion) {
       }
     }
   });
-  done->wait_events = std::move(wait_events_);
-  done->signal_events = std::move(signal_events_);
-  done->completion = std::move(completion);
-  buffer_->commit();
+  auto cpu_waits = std::move(cpu_wait_events_);
+  if (cpu_waits.empty() &&
+      !has_pending_commits_.load(std::memory_order_acquire)) {
+    pending_dones_.clear();
+    done->wait_events = std::move(wait_events_);
+    done->signal_events = std::move(signal_events_);
+    done->completion = std::move(completion);
+    buffer_->commit();
+  } else {
+    auto dones = std::move(pending_dones_);
+    auto sig_events = signal_events_;
+    {
+      std::unique_lock lk(commit_mtx_);
+      if (!commit_worker_.joinable()) {
+        try {
+          commit_worker_ = std::thread([this]() { run_commit_worker(); });
+        } catch (...) {
+          cpu_wait_events_ = std::move(cpu_waits);
+          pending_dones_ = std::move(dones);
+          throw;
+        }
+      }
+      auto shared_completion = completion
+          ? std::make_shared<std::function<void()>>(std::move(completion))
+          : nullptr;
+      std::function<void()> cancel_cb;
+      if (shared_completion) {
+        done->completion = [shared_completion]() { (*shared_completion)(); };
+        cancel_cb = [shared_completion]() { (*shared_completion)(); };
+      }
+      done->wait_events = std::move(wait_events_);
+      done->signal_events = std::move(signal_events_);
+      has_pending_commits_.store(true, std::memory_order_release);
+      commit_queue_.push(
+          {buffer_,
+           std::move(cpu_waits),
+           std::move(sig_events),
+           std::move(dones),
+           std::move(cancel_cb)});
+    }
+    commit_cv_.notify_one();
+  }
   buffer_ = std::move(next);
   buffer_ops_ = 0;
   buffer_sizes_ = 0;
+}
+
+void CommandEncoder::run_commit_worker() {
+  auto outer_pool = new_scoped_memory_pool();
+  auto cancel_item = [this](DeferredCommit& item) {
+    if (item.completion) {
+      item.completion();
+    }
+    {
+      std::lock_guard lk(state_->outputs_mtx);
+      for (auto& done : item.dones) {
+        for (auto& o : done->all_outputs) {
+          if (auto it = state_->prev_ce_outputs.find(o);
+              it != state_->prev_ce_outputs.end()) {
+            if (it->second == done->fence) {
+              state_->prev_ce_outputs.erase(it);
+            }
+          }
+        }
+      }
+    }
+    for (auto& [event, value] : item.signal_events) {
+      if (state_->error.valid()) {
+        event.set_error(state_->error);
+      }
+      event.cast<EventImpl>().signal(value);
+    }
+    item.cbuf.reset();
+  };
+  auto abandon_remaining = [&](std::unique_lock<std::mutex>& lk) {
+    std::vector<DeferredCommit> leftover;
+    while (!commit_queue_.empty()) {
+      leftover.push_back(std::move(commit_queue_.front()));
+      commit_queue_.pop();
+    }
+    has_pending_commits_.store(false, std::memory_order_release);
+    commit_cv_.notify_all();
+    lk.unlock();
+    for (auto& leftover_item : leftover) {
+      cancel_item(leftover_item);
+    }
+  };
+  while (true) {
+    DeferredCommit item;
+    {
+      std::unique_lock lk(commit_mtx_);
+      commit_cv_.wait(lk, [this]() {
+        return commit_worker_stop_.load(std::memory_order_acquire) ||
+            !commit_queue_.empty();
+      });
+      if (commit_worker_stop_.load(std::memory_order_acquire)) {
+        abandon_remaining(lk);
+        return;
+      }
+      item = std::move(commit_queue_.front());
+      commit_queue_.pop();
+    }
+    auto pool = new_scoped_memory_pool();
+    bool cancelled = false;
+    for (auto& [event, value] : item.cpu_waits) {
+      while (true) {
+        if (auto* err = event.load_error(); err != nullptr) {
+          state_->error.store_if_valid(err);
+          cancelled = true;
+          break;
+        }
+        if (commit_worker_stop_.load(std::memory_order_acquire)) {
+          cancelled = true;
+          break;
+        }
+        if (event.cast<EventImpl>().wait(value, /*timeout_ms=*/10)) {
+          break;
+        }
+      }
+      if (cancelled) {
+        break;
+      }
+    }
+    if (!cancelled) {
+      item.cbuf->commit();
+      item.cbuf.reset();
+    } else {
+      cancel_item(item);
+    }
+    {
+      std::unique_lock lk(commit_mtx_);
+      if (commit_worker_stop_.load(std::memory_order_acquire)) {
+        abandon_remaining(lk);
+        return;
+      }
+      if (commit_queue_.empty()) {
+        has_pending_commits_.store(false, std::memory_order_release);
+        commit_cv_.notify_all();
+      }
+    }
+  }
 }
 
 void CommandEncoder::synchronize() {
@@ -669,10 +834,19 @@ void CommandEncoder::synchronize() {
   auto cbuf = buffer_; // retained
   end_encoding();
   commit();
-  cbuf->waitUntilCompleted();
+  if (has_pending_commits_.load(std::memory_order_acquire)) {
+    std::unique_lock lk(commit_mtx_);
+    commit_cv_.wait(lk, [this]() {
+      return !has_pending_commits_.load(std::memory_order_acquire) ||
+          commit_worker_stop_.load(std::memory_order_acquire);
+    });
+  }
+  if (cbuf->status() != MTL::CommandBufferStatusNotEnqueued) {
+    cbuf->waitUntilCompleted();
+  }
 
   if (!exiting_) {
-    error_.check();
+    state_->error.check();
   }
 }
 
@@ -716,7 +890,7 @@ void CommandEncoder::verify_graph(
 
 MTL::ComputeCommandEncoder* CommandEncoder::get_command_encoder() {
   if (!encoder_) {
-    error_.check();
+    state_->error.check();
     encoder_ = NS::RetainPtr(
         buffer_->computeCommandEncoder(MTL::DispatchTypeConcurrent));
     fence_ = NS::TransferPtr(device_.mtl_device()->newFence());

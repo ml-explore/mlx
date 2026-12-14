@@ -11,11 +11,16 @@ namespace mlx::core {
 
 struct FenceImpl {
   FenceImpl(Stream stream) {
-    auto d = metal::device(stream.device).mtl_device();
-    if (!d->supportsFamily(MTL::GPUFamilyMetal3)) {
+    if (stream.device == Device::cpu) {
       use_fast = false;
-    } else if (__builtin_available(macOS 15, iOS 18, *)) {
-      use_fast = config::get("MLX_METAL_FAST_SYNCH", 0);
+    } else {
+      auto d = metal::device(stream.device).mtl_device();
+      if (!d->supportsFamily(MTL::GPUFamilyMetal3) ||
+          metal::get_command_encoder(stream).has_deferred_commits()) {
+        use_fast = false;
+      } else if (__builtin_available(macOS 15, iOS 18, *)) {
+        use_fast = config::get("MLX_METAL_FAST_SYNCH", 0);
+      }
     }
 
     if (!use_fast) {
@@ -28,6 +33,7 @@ struct FenceImpl {
 
   bool use_fast{false};
   uint32_t count{0};
+  uint32_t event_from_value{0};
   std::optional<allocator::Data> fence;
   std::unique_ptr<Event> event;
 
@@ -47,7 +53,7 @@ Fence::Fence(Stream stream) {
 void Fence::wait(Stream stream, const array& x, uint32_t value) {
   auto& f = *static_cast<FenceImpl*>(fence_.get());
 
-  if (!f.use_fast) {
+  if (!f.use_fast && value >= f.event_from_value) {
     auto& event = *f.event;
     event.set_value(value);
     event.wait(stream);
@@ -88,6 +94,13 @@ void Fence::wait(Stream stream, const array& x, uint32_t value) {
 uint32_t Fence::update(Stream stream, const array& x, bool cross_device) {
   auto& f = *static_cast<FenceImpl*>(fence_.get());
   f.count++;
+
+  if (f.use_fast &&
+      metal::get_command_encoder(stream).has_deferred_commits()) {
+    f.use_fast = false;
+    f.event = std::make_unique<Event>(stream);
+    f.event_from_value = f.count;
+  }
 
   if (!f.use_fast) {
     f.event->set_value(f.count);

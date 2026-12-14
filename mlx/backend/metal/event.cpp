@@ -29,6 +29,10 @@ void EventImpl::wait(uint64_t value) {
   mtl_event_->waitUntilSignaledValue(value, -1); // never times out
 }
 
+bool EventImpl::wait(uint64_t value, uint64_t timeout_ms) {
+  return mtl_event_->waitUntilSignaledValue(value, timeout_ms);
+}
+
 void EventImpl::signal(uint64_t value) {
   mtl_event_->setSignaledValue(value);
 }

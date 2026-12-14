@@ -3,9 +3,14 @@
 #pragma once
 
 #include <Metal/Metal.hpp>
+#include <atomic>
+#include <condition_variable>
 #include <functional>
+#include <memory>
 #include <mutex>
+#include <queue>
 #include <shared_mutex>
+#include <thread>
 #include <unordered_map>
 
 #include "mlx/array.h"
@@ -98,6 +103,7 @@ class MLX_API CommandEncoder {
   void end_encoding(bool wait_in_flight = false);
   void wait_event(Event event, uint64_t value);
   void signal_event(Event event, uint64_t value);
+  bool has_deferred_commits() const;
   bool needs_commit() const;
   void commit(std::function<void()> completion = nullptr);
   void synchronize();
@@ -114,6 +120,23 @@ class MLX_API CommandEncoder {
 
  private:
   MTL::ComputeCommandEncoder* get_command_encoder();
+  void run_commit_worker();
+
+  struct Done;
+
+  struct DeferredCommit {
+    NS::SharedPtr<MTL::CommandBuffer> cbuf;
+    std::vector<std::pair<Event, uint64_t>> cpu_waits;
+    std::vector<std::tuple<Event, uint64_t>> signal_events;
+    std::vector<std::shared_ptr<Done>> dones;
+    std::function<void()> completion;
+  };
+
+  struct EncoderState {
+    std::mutex outputs_mtx;
+    std::unordered_map<const void*, NS::SharedPtr<MTL::Fence>> prev_ce_outputs;
+    Error error;
+  };
 
   Device& device_;
   bool exiting_{false};
@@ -130,10 +153,20 @@ class MLX_API CommandEncoder {
 
   // The events hooked to current command buffer.
   std::vector<Event> wait_events_;
+  std::vector<std::pair<Event, uint64_t>> cpu_wait_events_;
   std::vector<std::tuple<Event, uint64_t>> signal_events_;
 
-  // Error from previous commited command buffer.
-  Error error_;
+  // Ordered host-side commit queue used when waiting on CPU events.
+  // Deferred buffers accumulate here only while waiting on slow CPU events.
+  std::mutex commit_mtx_;
+  std::condition_variable commit_cv_;
+  std::queue<DeferredCommit> commit_queue_;
+  std::atomic<bool> commit_worker_stop_{false};
+  std::atomic<bool> has_pending_commits_{false};
+  std::thread commit_worker_;
+
+  std::shared_ptr<EncoderState> state_{std::make_shared<EncoderState>()};
+  std::vector<std::shared_ptr<Done>> pending_dones_;
 
   // Encoder for issuing GPU commands.
   // The members are used within a single ComputeCommandEncoder and will be
@@ -153,10 +186,6 @@ class MLX_API CommandEncoder {
 #ifndef NDEBUG
   std::vector<void*> registered_data_ptrs_;
 #endif
-
-  // A map of prior command encoder outputs to their corresponding fence.
-  std::unordered_map<const void*, NS::SharedPtr<MTL::Fence>> prev_ce_outputs_;
-  std::mutex outputs_mtx_;
 };
 
 class MLX_API Device {
