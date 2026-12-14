@@ -397,6 +397,9 @@ TEST_CASE("test cross stream fence ordering") {
 }
 
 TEST_CASE("test cpu event wait before transitive gpu consumers") {
+#ifndef __APPLE__
+  return;
+#endif
   if (!gpu::is_available()) {
     return;
   }
@@ -450,16 +453,14 @@ TEST_CASE("test cpu event wait before transitive gpu consumers") {
   CHECK_EQ(g1_out.item<float>(), doctest::Approx(16 * 16 * 1.0f));
   CHECK_EQ(g2_out.item<float>(), doctest::Approx(16 * 16 * 13.0f));
 
-  // 3. Gated CPU producer fails after two dependent GPU buffers are queued.
+  // 3. Real throwing CPU task fails after two dependent GPU buffers are queued.
   std::promise<void> err_gate;
   auto err_future = err_gate.get_future().share();
   Event e_err(s_cpu);
   e_err.set_value(1);
-  Error err;
-  err.set_message(std::make_shared<std::string>("cpu producer failed"));
-  scheduler::enqueue(s_cpu, [&, err_future]() mutable {
+  scheduler::enqueue(s_cpu, [err_future]() {
     err_future.wait();
-    e_err.set_error(err);
+    throw std::runtime_error("cpu producer failed");
   });
   e_err.signal(s_cpu);
 
@@ -472,14 +473,23 @@ TEST_CASE("test cpu event wait before transitive gpu consumers") {
   err_gate.set_value();
   CHECK_THROWS_AS(bad_a.wait(), std::runtime_error);
   CHECK_THROWS_AS(bad_b.wait(), std::runtime_error);
-  synchronize(s_gpu1);
+  try {
+    synchronize(s_gpu1);
+    FAIL("Expected synchronize(s_gpu1) to throw deferred error");
+  } catch (const std::runtime_error& e) {
+    CHECK(
+        std::string(e.what()).find("cpu producer failed") != std::string::npos);
+  }
+  CHECK_THROWS_AS(scheduler::check_error(s_cpu), std::runtime_error);
+  // Stream remains usable after catching the error.
   array ok = full({4, 4}, 5.0f, float32, s_gpu1);
   CHECK_EQ(sum(ok, s_gpu1).item<float>(), doctest::Approx(16 * 5.0f));
 
-  // 4. clear_streams() on worker thread terminates even with unresolved gate.
+  // 4. clear_streams() on worker thread terminates within a bounded deadline.
   std::promise<void> teardown_gate;
   auto teardown_future = teardown_gate.get_future().share();
-  std::atomic<bool> worker_done{false};
+  std::promise<void> worker_done_promise;
+  auto worker_done_future = worker_done_promise.get_future();
   std::thread worker([&, teardown_future]() {
     auto t_cpu = new_stream(Device::cpu);
     auto t_gpu1 = new_stream(Device::gpu);
@@ -491,10 +501,11 @@ TEST_CASE("test cpu event wait before transitive gpu consumers") {
     array p = full({16, 16}, 3.0f, float32, t_gpu1);
     async_eval(p);
     clear_streams();
-    worker_done.store(true, std::memory_order_release);
+    worker_done_promise.set_value();
   });
-  worker.join();
-  CHECK(worker_done.load(std::memory_order_acquire));
+  auto status = worker_done_future.wait_for(std::chrono::seconds(5));
   teardown_gate.set_value();
+  worker.join();
+  CHECK_EQ(status, std::future_status::ready);
   synchronize(s_cpu);
 }

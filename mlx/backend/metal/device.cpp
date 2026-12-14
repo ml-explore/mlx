@@ -724,9 +724,7 @@ void CommandEncoder::commit(std::function<void()> completion) {
       }
     }
   });
-  if (deferred_failed_.exchange(false, std::memory_order_acq_rel) &&
-      (!pending_dones_.empty() || !signal_events_.empty() ||
-       !wait_events_.empty() || buffer_ops_ > 0)) {
+  auto cancel_current_buffer = [&]() {
     if (completion) {
       completion();
     }
@@ -744,7 +742,8 @@ void CommandEncoder::commit(std::function<void()> completion) {
     pending_dones_.clear();
     if (!state_->error.valid()) {
       state_->error.set_message(std::make_shared<std::string>(
-          "[METAL] Dependent command buffer cancelled after deferred failure."));
+          "[METAL] Dependent command buffer cancelled after "
+          "deferred failure."));
     }
     for (auto& [event, value] : signal_events_) {
       event.cast<EventImpl>().latch_error(state_->error);
@@ -753,49 +752,75 @@ void CommandEncoder::commit(std::function<void()> completion) {
     cpu_wait_events_.clear();
     wait_events_.clear();
     signal_events_.clear();
-  } else if (
-      cpu_wait_events_.empty() &&
-      !has_pending_commits_.load(std::memory_order_acquire)) {
+  };
+  bool has_work = !pending_dones_.empty() || !signal_events_.empty() ||
+      !wait_events_.empty() || buffer_ops_ > 0;
+  // Read has_pending_commits_ before deferred_failed_: worker always sets
+  // deferred_failed_ before clearing has_pending_commits_, so both false
+  // guarantees no deferred failure is in flight (zero RMW on GPU-only path).
+  if (cpu_wait_events_.empty() &&
+      !has_pending_commits_.load(std::memory_order_acquire) &&
+      !deferred_failed_.load(std::memory_order_acquire)) {
     pending_dones_.clear();
     done->wait_events = std::move(wait_events_);
     done->signal_events = std::move(signal_events_);
     done->completion = std::move(completion);
     buffer_->commit();
   } else {
-    auto shared_completion = completion
-        ? std::make_shared<std::function<void()>>(std::move(completion))
-        : nullptr;
-    std::function<void()> handler_cb;
-    std::function<void()> cancel_cb;
-    if (shared_completion) {
-      handler_cb = [shared_completion]() { (*shared_completion)(); };
-      cancel_cb = [shared_completion]() { (*shared_completion)(); };
+    std::unique_lock lk(commit_mtx_);
+    bool failed = deferred_failed_.load(std::memory_order_acquire);
+    if (failed && commit_queue_.empty()) {
+      deferred_failed_.store(false, std::memory_order_release);
     }
-    auto sig_events = signal_events_;
-    {
-      std::unique_lock lk(commit_mtx_);
-      if (!commit_worker_.joinable()) {
-        commit_worker_ = std::thread([this]() { run_commit_worker(); });
-      }
-      DeferredCommit item{
-          buffer_,
-          std::move(cpu_wait_events_),
-          std::move(sig_events),
-          std::move(pending_dones_),
-          std::move(cancel_cb)};
-      try {
-        commit_queue_.push(std::move(item));
-      } catch (...) {
-        cpu_wait_events_ = std::move(item.cpu_waits);
-        pending_dones_ = std::move(item.dones);
-        throw;
-      }
-      done->completion = std::move(handler_cb);
+    if (failed && has_work) {
+      lk.unlock();
+      cancel_current_buffer();
+    } else if (
+        cpu_wait_events_.empty() && commit_queue_.empty() &&
+        !has_pending_commits_.load(std::memory_order_relaxed)) {
+      lk.unlock();
+      pending_dones_.clear();
       done->wait_events = std::move(wait_events_);
       done->signal_events = std::move(signal_events_);
-      has_pending_commits_.store(true, std::memory_order_release);
+      done->completion = std::move(completion);
+      buffer_->commit();
+    } else {
+      lk.unlock();
+      auto shared_completion = completion
+          ? std::make_shared<std::function<void()>>(std::move(completion))
+          : nullptr;
+      std::function<void()> handler_cb;
+      std::function<void()> cancel_cb;
+      if (shared_completion) {
+        handler_cb = [shared_completion]() { (*shared_completion)(); };
+        cancel_cb = [shared_completion]() { (*shared_completion)(); };
+      }
+      auto sig_events = signal_events_;
+      {
+        lk.lock();
+        if (!commit_worker_.joinable()) {
+          commit_worker_ = std::thread([this]() { run_commit_worker(); });
+        }
+        DeferredCommit item{
+            buffer_,
+            std::move(cpu_wait_events_),
+            std::move(sig_events),
+            std::move(pending_dones_),
+            std::move(cancel_cb)};
+        try {
+          commit_queue_.push(std::move(item));
+        } catch (...) {
+          cpu_wait_events_ = std::move(item.cpu_waits);
+          pending_dones_ = std::move(item.dones);
+          throw;
+        }
+        done->completion = std::move(handler_cb);
+        done->wait_events = std::move(wait_events_);
+        done->signal_events = std::move(signal_events_);
+        has_pending_commits_.store(true, std::memory_order_release);
+      }
+      commit_cv_.notify_one();
     }
-    commit_cv_.notify_one();
   }
   buffer_ = std::move(next);
   buffer_ops_ = 0;
