@@ -959,6 +959,14 @@ void CommandEncoder::synchronize() {
       return !has_pending_commits_.load(std::memory_order_acquire) ||
           commit_worker_stop_.load(std::memory_order_acquire);
     });
+    if (commit_queue_.empty()) {
+      deferred_failed_.store(false, std::memory_order_release);
+    }
+  } else if (deferred_failed_.load(std::memory_order_acquire)) {
+    std::lock_guard lk(commit_mtx_);
+    if (commit_queue_.empty()) {
+      deferred_failed_.store(false, std::memory_order_release);
+    }
   }
   if (cbuf->status() != MTL::CommandBufferStatusNotEnqueued) {
     cbuf->waitUntilCompleted();

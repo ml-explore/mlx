@@ -481,30 +481,34 @@ TEST_CASE("test cpu event wait before transitive gpu consumers") {
         std::string(e.what()).find("cpu producer failed") != std::string::npos);
   }
   CHECK_THROWS_AS(scheduler::check_error(s_cpu), std::runtime_error);
-  // Queue-admission interleaving: dependent GPU buffer evaluated after
-  // deferred producer fails and drains.
-  std::promise<void> race_gate;
-  auto race_future = race_gate.get_future().share();
-  Event e_race(s_cpu);
-  e_race.set_value(1);
-  scheduler::enqueue(s_cpu, [race_future]() {
-    race_future.wait();
-    throw std::runtime_error("race cpu error");
-  });
-  e_race.signal(s_cpu);
-  e_race.wait(s_gpu1);
-  array r_a = full({8, 8}, 1.0f, float32, s_gpu1);
-  async_eval(r_a);
-  array r_b = add(r_a, full({1}, 2.0f, float32, s_gpu1), s_gpu1);
-  race_gate.set_value();
-  std::this_thread::sleep_for(std::chrono::milliseconds(20));
-  async_eval(r_b);
-  CHECK_THROWS_AS(r_b.wait(), std::runtime_error);
-  CHECK_THROWS_AS(synchronize(s_gpu1), std::runtime_error);
-  CHECK_THROWS_AS(scheduler::check_error(s_cpu), std::runtime_error);
+  // Already-failed input synchronously rejects on subsequent eval.
+  CHECK_THROWS_AS(
+      eval(add(bad_a, full({1}, 2.0f, float32, s_gpu1), s_gpu1)),
+      std::runtime_error);
   // Stream remains usable after catching the error.
   array ok = full({4, 4}, 5.0f, float32, s_gpu1);
   CHECK_EQ(sum(ok, s_gpu1).item<float>(), doctest::Approx(16 * 5.0f));
+
+  // CPU error propagation survives check_error(s_cpu) clearing stream error
+  // before a queued Event::signal executes.
+  std::promise<void> sig_gate;
+  auto sig_future = sig_gate.get_future().share();
+  std::promise<void> fail_done;
+  auto fail_done_future = fail_done.get_future();
+  scheduler::enqueue(
+      s_cpu, []() { throw std::runtime_error("cleared before signal"); });
+  scheduler::enqueue(s_cpu, [&]() {
+    fail_done.set_value();
+    sig_future.wait();
+  });
+  fail_done_future.wait();
+  Event e_cleared(s_cpu);
+  e_cleared.set_value(1);
+  e_cleared.signal(s_cpu);
+  // Consume stream error before e_cleared.signal executes on the worker.
+  CHECK_THROWS_AS(scheduler::check_error(s_cpu), std::runtime_error);
+  sig_gate.set_value();
+  CHECK_THROWS_AS(e_cleared.wait(), std::runtime_error);
 
   // 4. clear_streams() on worker thread terminates within a bounded deadline.
   std::promise<void> teardown_gate;

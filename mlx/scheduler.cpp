@@ -48,7 +48,10 @@ struct StreamThread {
   std::condition_variable cond;
   bool stop;
   std::thread thread;
+  // Worker-side error preserved for already-queued signal_event tasks even
+  // after the caller-facing `error` is consumed by check_error().
   Error error;
+  Error worker_error;
 
   StreamThread() : stop(false), thread(&StreamThread::thread_fn, this) {}
 
@@ -124,14 +127,21 @@ Scheduler::~Scheduler() = default;
 
 void Scheduler::enqueue(Stream s, std::function<void()> task) {
   auto& st = get_thread(s);
-  st.enqueue([&st, task = std::move(task)]() mutable {
+  st.enqueue([&st,
+              clear_worker = !st.error.valid(),
+              task = std::move(task)]() mutable {
+    if (clear_worker) {
+      st.worker_error = Error{};
+    }
     try {
       task();
     } catch (const std::exception& error) {
-      // Set error to stream only when no error happended before, to preserve
-      // the earliest error.
+      // Set error to stream only when no error happended before, to
+      // preserve the earliest error.
       if (!st.error.valid()) {
-        st.error.set_message(std::make_shared<std::string>(error.what()));
+        auto msg = std::make_shared<std::string>(error.what());
+        st.error.set_message(msg);
+        st.worker_error.set_message(std::move(msg));
       }
     }
   });
@@ -157,10 +167,10 @@ void Scheduler::signal_event(
   assert(s.device == Device::cpu);
   auto& st = get_thread(s);
   st.enqueue([&st, event = std::move(event), task = std::move(task)]() mutable {
-    // Snapshot the error if current stream has one so clearing st.error
-    // cannot race with downstream event readers.
-    if (st.error.valid()) {
-      event.latch_error(st.error);
+    // Snapshot the worker error if current stream has one so clearing
+    // st.error cannot race with downstream event readers.
+    if (st.worker_error.valid()) {
+      event.latch_error(st.worker_error);
     }
     task(event);
   });
