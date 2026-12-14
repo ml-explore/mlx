@@ -11,18 +11,6 @@
 using namespace mlx::core;
 using namespace mlx::core::linalg;
 
-TEST_CASE("[mlx.core.linalg.outer]") {
-  auto a = array({1, 2});
-  auto b = array({3, 5, 7});
-  auto result = linalg::outer(a, b);
-  CHECK_EQ(result.shape(), Shape({2, 3}));
-  CHECK(array_equal(result, array({3, 5, 7, 6, 10, 14}, {2, 3})).item<bool>());
-  CHECK_THROWS(linalg::outer(array(1), b));
-  CHECK_THROWS(linalg::outer(a, reshape(b, {1, 3})));
-  CHECK(array_equal(mlx::core::outer(reshape(a, {1, 2}), b), result)
-            .item<bool>());
-}
-
 TEST_CASE("[mlx.core.linalg.norm] no ord") {
   // Zero dimensions
   array x(2.0);

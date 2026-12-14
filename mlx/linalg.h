@@ -130,9 +130,6 @@ eigvalsh(const array& a, std::string UPLO = "L", StreamOrDevice s = {});
 MLX_API std::pair<array, array>
 eigh(const array& a, std::string UPLO = "L", StreamOrDevice s = {});
 
-/** Compute the outer product of two one-dimensional arrays. */
-MLX_API array outer(const array& a, const array& b, StreamOrDevice s = {});
-
 MLX_API array det(const array& a, StreamOrDevice s = {});
 
 MLX_API std::pair<array, array> slogdet(const array& a, StreamOrDevice s = {});

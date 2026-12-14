@@ -890,13 +890,6 @@ std::pair<array, array> slogdet(const array& a, StreamOrDevice s /* = {} */) {
   return slogdet_impl(input, s);
 }
 
-array outer(const array& a, const array& b, StreamOrDevice s /* = {} */) {
-  if (a.ndim() != 1 || b.ndim() != 1) {
-    throw std::invalid_argument("[linalg::outer] Inputs must be 1-D arrays.");
-  }
-  return mlx::core::outer(a, b, s);
-}
-
 array det(const array& a, StreamOrDevice s /* = {} */) {
   validate_det(a, s, "[linalg::det]");
 
