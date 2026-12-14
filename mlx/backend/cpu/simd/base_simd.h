@@ -7,6 +7,7 @@
 #include <stdint.h>
 #include <algorithm>
 #include <complex>
+#include <cstring>
 #include <functional>
 
 #ifdef _MSC_VER
@@ -79,11 +80,26 @@ Simd<T, 1> recip(Simd<T, 1> in) {
 
 template <typename T>
 Simd<bool, 1> signbit(Simd<T, 1> in) {
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ < 13
+  // GCC 11 and 12 crash when they vectorize std::signbit on x86. Read the
+  // sign from the bits.
+  if constexpr (std::is_same_v<T, double>) {
+    uint64_t bits;
+    std::memcpy(&bits, &in.value, sizeof(bits));
+    return (bits >> 63) != 0;
+  } else {
+    auto x = static_cast<float>(in.value);
+    uint32_t bits;
+    std::memcpy(&bits, &x, sizeof(bits));
+    return (bits >> 31) != 0;
+  }
+#else
   if constexpr (std::is_same_v<T, float16_t> || std::is_same_v<T, bfloat16_t>) {
     return std::signbit(static_cast<float>(in.value));
   } else {
     return std::signbit(in.value);
   }
+#endif
 }
 
 #define DEFAULT_UNARY(name, op)    \

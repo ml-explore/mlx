@@ -281,6 +281,7 @@ void quantize_impl(
                                 : get_type_string(w_pre.dtype());
   auto mode_string = quantization_mode_to_string(mode);
   std::string kname;
+  kname.reserve(64);
   concatenate(
       kname,
       mode_string + (dequantize ? "_dequantize" : "_quantize"),
@@ -1126,7 +1127,10 @@ void qmm_nax(
 
 // qmm_int_nax needs about 1.5 output tiles per GPU core (the K split fills the
 // rest), and groups of 64 or more values. Otherwise the fp routes are as fast
-// or faster.
+// or faster. Restrict to bfloat16 because affine_quantize_rows stores group
+// means in T hi/lo parts; float16 has only 5 exponent bits (dividing small
+// normal inputs by group_size loses precision in subnormals/zero), while
+// bfloat16 covers ~1e-38..3.4e38.
 bool use_qmm_int_nax(
     const array& x,
     int M,
@@ -1136,8 +1140,8 @@ bool use_qmm_int_nax(
     int bits) {
   if (!config::get("MLX_ENABLE_INT8_QMM", 1) || !metal::is_nax_available() ||
       (bits != 4 && bits != 6 && bits != 8) || (group_size < 64) ||
-      (x.dtype() != float16 && x.dtype() != bfloat16) || (K % 64 != 0) ||
-      (N % 64 != 0) || (x.offset() % 16 != 0)) {
+      (x.dtype() != bfloat16) || (K % 64 != 0) || (N % 64 != 0) ||
+      (x.offset() % 16 != 0)) {
     return false;
   }
   int cores = metal::gpu_core_count();
@@ -1146,7 +1150,7 @@ bool use_qmm_int_nax(
 }
 
 // Quantizes the groups of x to signed 8 bits for qmm_int_nax. Returns the
-// values and, for each group, the scale and the sum of the dequantized values.
+// values and, for each group, the scale and the mean of the dequantized values.
 // The rows are padded to a multiple of row_align.
 std::pair<array, array> quantize_rows_int8(
     const array& x,
@@ -1167,6 +1171,7 @@ std::pair<array, array> quantize_rows_int8(
 
   std::string type_string = get_type_string(x.dtype());
   std::string kname;
+  kname.reserve(64);
   concatenate(
       kname,
       "affine_quantize_rows_",
@@ -1226,6 +1231,7 @@ void qmm_int_nax(
   auto& compute_encoder = metal::get_command_encoder(s);
   std::string type_string = get_type_string(x.dtype());
   std::string kname;
+  kname.reserve(64);
   concatenate(
       kname,
       split_k > 1 ? "affine_qmm_t_int_nax_splitk_" : "affine_qmm_t_int_nax_",
@@ -1270,8 +1276,14 @@ void qmm_int_nax(
   compute_encoder.dispatch_threadgroups(
       MTL::Size(N / 64, ceildiv(M, bm), split_k), group_dims);
 
-  auto accum_kname = "steel_gemm_splitk_accum_" + type_to_name(out) + "_" +
-      type_to_name(intermediate);
+  std::string accum_kname;
+  accum_kname.reserve(64);
+  concatenate(
+      accum_kname,
+      "steel_gemm_splitk_accum_",
+      type_to_name(out),
+      '_',
+      type_to_name(intermediate));
   auto accum_kernel = get_steel_gemm_splitk_accum_kernel(
       d, accum_kname, intermediate, out, false);
   compute_encoder.set_compute_pipeline_state(accum_kernel);
@@ -1680,8 +1692,14 @@ void qmm_splitk_nax(
       MTL::Size(N / bn, ceildiv(M, bm), split_k), group_dims);
 
   // Sum the partitions and cast to the output type.
-  auto accum_kname = "steel_gemm_splitk_accum_" + type_to_name(out) + "_" +
-      type_to_name(intermediate);
+  std::string accum_kname;
+  accum_kname.reserve(64);
+  concatenate(
+      accum_kname,
+      "steel_gemm_splitk_accum_",
+      type_to_name(out),
+      '_',
+      type_to_name(intermediate));
   auto accum_kernel = get_steel_gemm_splitk_accum_kernel(
       d, accum_kname, intermediate, out, false);
   compute_encoder.set_compute_pipeline_state(accum_kernel);
@@ -1830,8 +1848,14 @@ void qmm_splitk(
   compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
 
   // Sum the partitions and cast to the output type
-  auto accum_kname = "steel_gemm_splitk_accum_" + type_to_name(out) + "_" +
-      type_to_name(intermediate);
+  std::string accum_kname;
+  accum_kname.reserve(64);
+  concatenate(
+      accum_kname,
+      "steel_gemm_splitk_accum_",
+      type_to_name(out),
+      '_',
+      type_to_name(intermediate));
   auto accum_kernel = get_steel_gemm_splitk_accum_kernel(
       d, accum_kname, intermediate, out, false);
   compute_encoder.set_compute_pipeline_state(accum_kernel);

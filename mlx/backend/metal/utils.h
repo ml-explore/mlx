@@ -3,6 +3,7 @@
 #pragma once
 
 #include <algorithm>
+#include <charconv>
 #include <type_traits>
 
 #include "mlx/array.h"
@@ -76,23 +77,26 @@ constexpr bool is_numeric_except_char = std::is_arithmetic_v<T> &&
     !std::is_same_v<T, char> && !std::is_same_v<T, signed char> &&
     !std::is_same_v<T, unsigned char> && !std::is_same_v<T, wchar_t>;
 
-template <typename T>
-void concatenate(std::string& acc, T first) {
-  if constexpr (is_numeric_except_char<T>) {
-    acc += std::to_string(first);
-  } else {
-    acc += first;
-  }
-}
-
 template <typename T, typename... Args>
-void concatenate(std::string& acc, T first, Args... args) {
+inline void concatenate(std::string& acc, T first, Args&&... args) {
   if constexpr (is_numeric_except_char<T>) {
-    acc += std::to_string(first);
+    if constexpr (std::is_integral_v<T> && !std::is_same_v<T, bool>) {
+      if (first > -10000 && first < 100000) {
+        char buf[8];
+        auto res = std::to_chars(buf, buf + sizeof(buf), first);
+        acc.append(buf, res.ptr - buf);
+      } else {
+        acc += std::to_string(first);
+      }
+    } else {
+      acc += std::to_string(first);
+    }
   } else {
     acc += first;
   }
-  concatenate(acc, args...);
+  if constexpr (sizeof...(Args) > 0) {
+    concatenate(acc, std::forward<Args>(args)...);
+  }
 }
 
 inline int get_work_per_thread(Dtype dtype) {

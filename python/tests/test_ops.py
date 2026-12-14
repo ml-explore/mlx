@@ -1250,6 +1250,14 @@ class TestOps(mlx_tests.MLXTestCase):
         self.assertEqual(result.dtype, mx.bool_)
         self.assertTrue(np.array_equal(result, np.signbit(a)))
 
+        # No NaN here, a cast can change the sign of a NaN.
+        a = mx.array([0.0, -0.0, 1.0, -1.0, np.inf, -np.inf])
+        expected = np.signbit(a).tolist()
+        for dtype in [mx.float16, mx.bfloat16, mx.float64]:
+            b = a.astype(dtype, stream=mx.cpu)
+            result = mx.signbit(b, stream=mx.cpu)
+            self.assertEqual(result.tolist(), expected)
+
         with self.assertRaisesRegex(ValueError, "complex"):
             mx.signbit(mx.array(1, dtype=mx.complex64))
 
@@ -1729,6 +1737,13 @@ class TestOps(mlx_tests.MLXTestCase):
         with self.assertRaises(ValueError):
             mx.take(a, mx.array([[1]]), axis=1)
 
+    def test_take_along_axis_negative_narrow_index(self):
+        for idx_dt, n in [(np.int8, 200), (np.int16, 40000)]:
+            a_np = np.arange(n)
+            idx_np = np.array([-1, -2, 5], dtype=idx_dt)
+            out = mx.take_along_axis(mx.array(a_np), mx.array(idx_np), axis=0)
+            self.assertTrue(np.array_equal(np.take_along_axis(a_np, idx_np, 0), out))
+
     def test_take_along_axis(self):
         a_np = np.arange(8).reshape(2, 2, 2)
         a_mlx = mx.array(a_np)
@@ -1824,6 +1839,17 @@ class TestOps(mlx_tests.MLXTestCase):
         for ax in [1, 2, -2, -50]:
             with self.assertRaises(IndexError):
                 mx.linalg.cross(a, b, axis=ax)
+
+    def test_put_along_axis_negative_narrow_index(self):
+        for idx_dt, n in [(np.int8, 200), (np.int16, 40000)]:
+            a_np = np.arange(n, dtype=np.int32)
+            idx_np = np.array([-1, -2, 5], dtype=idx_dt)
+            vals_np = np.array([-10, -20, -30], dtype=np.int32)
+            out = mx.put_along_axis(
+                mx.array(a_np), mx.array(idx_np), mx.array(vals_np), axis=0
+            )
+            np.put_along_axis(a_np, idx_np, vals_np, axis=0)
+            self.assertTrue(np.array_equal(a_np, out))
 
     def test_put_along_axis(self):
         for ax in [None, 0, 1, 2]:
@@ -3520,6 +3546,90 @@ class TestOps(mlx_tests.MLXTestCase):
             mx.searchsorted(mx.array(1.0), mx.array([1.0]))
         with self.assertRaises(ValueError):
             mx.searchsorted(mx.array([1.0, 2.0]), mx.array([1.0]), side="middle")
+
+        # sorter support (keyword and positional)
+        unsorted = mx.array([4, 1, 2, 2], mx.float32)
+        sorter = mx.argsort(unsorted)
+        v = mx.array([0, 1, 2, 3, 5], mx.float32)
+        expect(mx.searchsorted(unsorted, v, sorter=sorter), [0, 0, 1, 3, 4])
+        expect(
+            mx.searchsorted(unsorted, v, side="right", sorter=sorter),
+            [0, 1, 3, 3, 4],
+        )
+        expect(mx.searchsorted(unsorted, v, "right", sorter), [0, 1, 3, 3, 4])
+        # empty with empty sorter
+        expect(
+            mx.searchsorted(
+                mx.array([], mx.float32),
+                mx.array([1.0]),
+                sorter=mx.array([], mx.int32),
+            ),
+            [0],
+        )
+        self.assertEqual(
+            mx.searchsorted(
+                mx.array([], mx.float32),
+                mx.array([], mx.float32),
+                sorter=mx.array([], mx.int32),
+            ).size,
+            0,
+        )
+        # vmap over values with sorter
+        out = mx.vmap(lambda x: mx.searchsorted(unsorted, x, sorter=sorter))(
+            mx.array([[0.0, 2.0], [3.0, 5.0]])
+        )
+        self.assertTrue(
+            mx.array_equal(
+                out,
+                mx.searchsorted(
+                    unsorted, mx.array([[0.0, 2.0], [3.0, 5.0]]), sorter=sorter
+                ),
+            )
+        )
+        # scalar values (with and without sorter)
+        out = mx.searchsorted(mx.array([1, 2, 2, 4], mx.int32), 2)
+        self.assertEqual(out.shape, ())
+        self.assertEqual(out.dtype, mx.uint32)
+        self.assertEqual(out.item(), 1)
+        out = mx.searchsorted(unsorted, 2.0, side="right", sorter=sorter)
+        self.assertEqual(out.shape, ())
+        self.assertEqual(out.item(), 3)
+        # int sequence with float scalar promotes rather than truncating
+        out = mx.searchsorted(mx.array([1, 3, 4, 7], mx.int32), 4.5)
+        self.assertEqual(out.item(), 3)
+        # integer sequences with large Python scalars
+        self.assertEqual(
+            mx.searchsorted(mx.array([2**24, 2**24 + 1], mx.uint64), 2**24 + 1).item(),
+            1,
+        )
+        self.assertEqual(
+            mx.searchsorted(mx.array([2**60, 2**60 + 1], mx.uint64), 2**60 + 1).item(),
+            1,
+        )
+        self.assertEqual(
+            mx.searchsorted(mx.array([2**60, 2**60 + 1], mx.int64), 2**60 + 1).item(),
+            1,
+        )
+        # non-int32 sorter dtypes
+        expect(
+            mx.searchsorted(unsorted, v, sorter=sorter.astype(mx.uint64)),
+            [0, 0, 1, 3, 4],
+        )
+        expect(
+            mx.searchsorted(unsorted, v, sorter=sorter.astype(mx.int8)),
+            [0, 0, 1, 3, 4],
+        )
+        # invalid sorter
+        with self.assertRaises(ValueError):
+            mx.searchsorted(unsorted, v, sorter=mx.zeros((2, 2), mx.int32))
+        with self.assertRaises(ValueError):
+            mx.searchsorted(unsorted, v, sorter=mx.array(0, mx.int32))
+        with self.assertRaises(ValueError):
+            mx.searchsorted(unsorted, v, sorter=mx.array([0.0, 1.0, 2.0, 3.0]))
+        with self.assertRaises(ValueError):
+            mx.searchsorted(unsorted, v, sorter=mx.array([True, False, True, False]))
+        with self.assertRaises(ValueError):
+            mx.searchsorted(unsorted, v, sorter=mx.array([0, 1, 2], mx.int32))
 
     def test_unique(self):
         def expect(out, want):

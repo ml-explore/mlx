@@ -2,6 +2,8 @@
 
 #pragma once
 
+#include "mlx/backend/metal/kernels/indexing/indexing.h"
+
 template <
     typename T,
     typename IdxT,
@@ -34,10 +36,7 @@ template <
     idx_loc += elem_to_loc<LocT>(elem_idx + index.x, shape, idx_strides, ndim);
   }
 
-  auto idx_val = indices[idx_loc];
-  if (is_signed_v<IdxT>) {
-    idx_val = (idx_val < 0) ? idx_val + out_axis_size : idx_val;
-  }
+  auto idx_val = offset_neg_idx(indices[idx_loc], out_axis_size);
 
   LocT upd_idx = index.y * static_cast<LocT>(upd_ax_stride);
   if (UpdC) {
