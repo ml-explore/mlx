@@ -90,7 +90,7 @@ class ResidencySets {
   struct Set {
     NS::SharedPtr<MTL::ResidencySet> set;
     size_t size{0};
-    std::unique_ptr<std::mutex> mtx{std::make_unique<std::mutex>()};
+    std::mutex mtx;
   };
 
   // The set an allocation lives in and the size it was inserted with. Sizes
@@ -120,8 +120,9 @@ class ResidencySets {
   size_t capacity_{0};
   size_t total_wired_{0};
 
-  // Sets indexed by id. Append-only, so ids stay valid and dense.
-  std::vector<Set> sets_;
+  // Sets indexed by id. Append-only, so ids stay valid and dense. Each set is
+  // shared so the refresh thread can hold it without mtx_.
+  std::vector<std::shared_ptr<Set>> sets_;
   // Every tracked allocation, wired or not.
   std::unordered_map<const MTL::Allocation*, Placement> buf_to_set_;
 

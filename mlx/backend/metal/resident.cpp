@@ -52,7 +52,7 @@ ResidencySets::ResidencySets(MTL::Device* d) {
             config::get("MLX_METAL_RESIDENCY_REFRESH_INTERVAL_MS", 0);
         interval > 0) {
       refresh_thread_ = std::thread([this, interval] {
-        std::vector<std::pair<MTL::ResidencySet*, std::mutex*>> to_refresh;
+        std::vector<std::shared_ptr<Set>> to_refresh;
         std::unique_lock<std::mutex> lock(mtx_);
         while (!refresh_cv_.wait_for(
             lock, std::chrono::milliseconds(interval), [this] {
@@ -61,12 +61,12 @@ ResidencySets::ResidencySets(MTL::Device* d) {
           // Collect the sets under mtx_, but request residency with only
           // the set's own mutex. Under memory pressure requestResidency()
           // can stay in the kernel for a long time, and only a change to
-          // that one set must wait for it. Sets are append-only and outlive
-          // this thread, so the pointers stay valid.
+          // that one set must wait for it. The shared pointers keep each set
+          // alive while it is refreshed.
           to_refresh.clear();
           for (auto& s : sets_) {
-            if (s.size != 0) {
-              to_refresh.emplace_back(s.set.get(), s.mtx.get());
+            if (s->size != 0) {
+              to_refresh.push_back(s);
             }
           }
           lock.unlock();
@@ -74,9 +74,9 @@ ResidencySets::ResidencySets(MTL::Device* d) {
             auto pool = new_scoped_memory_pool();
             // macOS can drop residency after GPU idle despite a standing
             // request.
-            for (auto [set, set_mtx] : to_refresh) {
-              std::lock_guard<std::mutex> set_lock(*set_mtx);
-              set->requestResidency();
+            for (auto& s : to_refresh) {
+              std::lock_guard<std::mutex> set_lock(s->mtx);
+              s->set->requestResidency();
             }
           }
           lock.lock();
@@ -116,7 +116,9 @@ bool ResidencySets::add_set_locked(std::string* error_out) {
   if (!set) {
     return false;
   }
-  sets_.push_back(Set{std::move(set), 0});
+  auto s = std::make_shared<Set>();
+  s->set = std::move(set);
+  sets_.push_back(std::move(s));
   num_sets_.store(sets_.size(), std::memory_order_release);
   if (config::get("MLX_RESIDENCY_DEBUG", 0)) {
     fprintf(
@@ -136,7 +138,7 @@ uint32_t ResidencySets::choose_set_locked(size_t bytes) {
   uint32_t empty = none;
   uint32_t emptiest = 0;
   for (uint32_t i = 0; i < sets_.size(); ++i) {
-    const size_t size = sets_[i].size;
+    const size_t size = sets_[i]->size;
     if (size + bytes <= max_bytes_per_set_) {
       return i; // first fit
     }
@@ -145,7 +147,7 @@ uint32_t ResidencySets::choose_set_locked(size_t bytes) {
     if (i != 0 && size == 0 && empty == none) {
       empty = i;
     }
-    if (size < sets_[emptiest].size) {
+    if (size < sets_[emptiest]->size) {
       emptiest = i;
     }
   }
@@ -165,9 +167,9 @@ uint32_t ResidencySets::add_to_set_locked(
     const MTL::Allocation* buf,
     Placement& at) {
   uint32_t idx = choose_set_locked(at.bytes);
-  auto& s = sets_[idx];
+  auto& s = *sets_[idx];
   {
-    std::lock_guard<std::mutex> set_lock(*s.mtx);
+    std::lock_guard<std::mutex> set_lock(s.mtx);
     s.set->addAllocation(buf);
   }
   s.size += at.bytes;
@@ -179,9 +181,9 @@ uint32_t ResidencySets::add_to_set_locked(
 void ResidencySets::remove_from_set_locked(
     const MTL::Allocation* buf,
     Placement& at) {
-  auto& s = sets_[at.set_id];
+  auto& s = *sets_[at.set_id];
   {
-    std::lock_guard<std::mutex> set_lock(*s.mtx);
+    std::lock_guard<std::mutex> set_lock(s.mtx);
     s.set->removeAllocation(buf);
   }
   // Subtract the size recorded at insert; allocatedSize() is never read back.
@@ -191,8 +193,8 @@ void ResidencySets::remove_from_set_locked(
 }
 
 void ResidencySets::commit_locked(uint32_t idx) {
-  auto& s = sets_[idx];
-  std::lock_guard<std::mutex> set_lock(*s.mtx);
+  auto& s = *sets_[idx];
+  std::lock_guard<std::mutex> set_lock(s.mtx);
   s.set->commit();
 }
 
@@ -293,7 +295,7 @@ void ResidencySets::attach_new_sets(MTL::CommandQueue* q, uint64_t& attached) {
   std::vector<const MTL::ResidencySet*> sets;
   sets.reserve(sets_.size() - attached);
   for (uint64_t id = attached; id < sets_.size(); ++id) {
-    sets.push_back(sets_[id].set.get());
+    sets.push_back(sets_[id]->set.get());
   }
   q->addResidencySets(sets.data(), sets.size());
   attached = sets_.size();
