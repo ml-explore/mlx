@@ -1,4 +1,5 @@
-// Copyright © 2024 Apple Inc.
+// Copyright © 2024-2026 Apple Inc.
+#include <algorithm>
 #include <cassert>
 #include <complex>
 #include <map>
@@ -574,7 +575,7 @@ void fft_op(
         (x.flags().row_contiguous || x.flags().col_contiguous);
   };
 
-  // Find axis ordering by srides
+  // Find axis ordering by strides
   auto stride_order = [](const array& x) {
     Shape order(x.ndim());
     std::iota(order.begin(), order.end(), 0);
@@ -602,7 +603,7 @@ void fft_op(
   // when x is not contiguous in other paths
 
   // Rader and stockham can now take strides
-  bool general = !inplace && plan.bluestein_n < 0 &&
+  const bool do_strided_load = !inplace && plan.bluestein_n < 0 &&
       !four_step_params.required && !is_contiguous_fft(in);
 
   // Make sure that the array is contiguous and has stride 1 in the FFT dim
@@ -636,7 +637,7 @@ void fft_op(
   };
 
   // If we are directly reading strided, we do not need to check
-  const array& in_contiguous = general ? in : check_input(in);
+  const array& in_contiguous = do_strided_load ? in : check_input(in);
 
   // real to complex: n -> (n/2)+1
   // complex to real: (n/2)+1 -> n
@@ -647,7 +648,7 @@ void fft_op(
   auto out_flags = in_contiguous.flags();
 
   // Regular path, we build output strides based on input strides / shapes
-  if (!general) {
+  if (!do_strided_load) {
     if (in.shape(axis) != out.shape(axis)) {
       for (int i = 0; i < out_strides.size(); i++) {
         if (out_strides[i] != 1) {
@@ -676,6 +677,29 @@ void fft_op(
   } else {
     // Reuse the buffer with this step's layout.
     out.copy_shared_buffer(out, out_strides, out_flags, out_data_size);
+  }
+
+  // Collapse input batches
+  Shape in_batch_adjusted;
+  Strides in_strides_adjusted;
+  int batch_ndim = 0;
+
+  if (do_strided_load) {
+    Shape shape;
+    Strides batch_strides;
+    for (int a : order) {
+      if (a != static_cast<int>(axis)) {
+        shape.push_back(in.shape(a));
+        batch_strides.push_back(in.strides()[a]);
+      }
+    }
+    auto [collapsed_shape, collapsed_strides] =
+        collapse_contiguous_dims(shape, batch_strides);
+    in_batch_adjusted = std::move(collapsed_shape);
+    in_strides_adjusted = std::move(collapsed_strides);
+    in_strides_adjusted.push_back(in.strides()[axis]);
+
+    batch_ndim = in_batch_adjusted.size();
   }
 
   auto radices = supported_radices();
@@ -715,7 +739,19 @@ void fft_op(
   if (real && inverse && four_step_params.required) {
     size = out.size();
   }
-  int total_batch_size = size / n;
+
+  size_t n_transforms = size / n;
+
+  // TODO: Fix and support larger indices
+  if (n_transforms > INT32_MAX) {
+    std::ostringstream msg;
+    msg << "[FFT] GPU FFT supports at most " << INT32_MAX
+        << " transforms per call, but got " << n_transforms << ".";
+    throw std::runtime_error(msg.str());
+  }
+
+  int total_batch_size = n_transforms;
+
   static const std::vector<int> bluestein_twiddle_table_plan = {
       0, 0, 4, 0, 0, 0, 0, 0, 0};
   bool use_bluestein_twiddle_table = !real &&
