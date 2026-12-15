@@ -540,6 +540,7 @@ void fft_op(
   auto& d = metal::device(s.device);
   auto& compute_encoder = metal::get_command_encoder(s);
 
+  // Trivial skip
   size_t n = out.dtype() == float32 ? out.shape(axis) : in.shape(axis);
   if (n == 1) {
     if (in.dtype() == out.dtype()) {
@@ -555,8 +556,19 @@ void fft_op(
     n = four_step_params.first_step ? four_step_params.n1 : four_step_params.n2;
   }
 
-  // Make sure that the array is contiguous and has stride 1 in the FFT dim
   std::vector<array> copies;
+
+  // Make plan
+  auto plan = plan_fft(n);
+
+  // The four step makes copies anyway
+  if (plan.four_step) {
+    four_step_fft(in, out, axis, inverse, real, plan, copies, s, inplace);
+    compute_encoder.add_temporaries(std::move(copies));
+    return;
+  }
+
+  // Make sure that the array is contiguous and has stride 1 in the FFT dim
   auto check_input = [&axis, &copies, &s](const array& x) {
     // TODO: Pass the strides to the kernel so
     // we can avoid the copy when x is not contiguous.
@@ -604,13 +616,6 @@ void fft_op(
       }
     }
     out_data_size = out_data_size / in.shape(axis) * out.shape(axis);
-  }
-
-  auto plan = plan_fft(n);
-  if (plan.four_step) {
-    four_step_fft(in, out, axis, inverse, real, plan, copies, s, inplace);
-    compute_encoder.add_temporaries(std::move(copies));
-    return;
   }
 
   // TODO: allow donation here
