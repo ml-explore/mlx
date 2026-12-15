@@ -139,22 +139,54 @@ class TestFFT(mlx_tests.MLXTestCase):
             self.check_mx_np(mx.fft.irfft2, np.fft.irfft2, cr2, axes=(0, 1), norm=norm)
             self.check_mx_np(mx.fft.irfftn, np.fft.irfftn, cr2, axes=(0, 1), norm=norm)
 
-    def _run_ffts(self, shape, atol=1e-4, rtol=1e-4):
+    def _run_ffts(self, shape, atol=1e-4, rtol=1e-4, axis=-1):
         np.random.seed(9)
 
         r = np.random.rand(*shape).astype(np.float32)
         i = np.random.rand(*shape).astype(np.float32)
         a_np = r + 1j * i
-        self.check_mx_np(mx.fft.fft, np.fft.fft, a_np, atol=atol, rtol=rtol)
-        self.check_mx_np(mx.fft.ifft, np.fft.ifft, a_np, atol=atol, rtol=rtol)
+        kwargs = {"atol": atol, "rtol": rtol, "axis": axis}
+        self.check_mx_np(mx.fft.fft, np.fft.fft, a_np, **kwargs)
+        self.check_mx_np(mx.fft.ifft, np.fft.ifft, a_np, **kwargs)
 
-        self.check_mx_np(mx.fft.rfft, np.fft.rfft, r, atol=atol, rtol=rtol)
+        self.check_mx_np(mx.fft.rfft, np.fft.rfft, r, **kwargs)
 
-        ia_np = np.fft.rfft(r)
-        self.check_mx_np(
-            mx.fft.irfft, np.fft.irfft, ia_np, atol=atol, rtol=rtol, n=shape[-1]
-        )
-        self.check_mx_np(mx.fft.irfft, np.fft.irfft, ia_np, atol=atol, rtol=rtol)
+        ia_np = np.fft.rfft(r, axis=axis)
+        self.check_mx_np(mx.fft.irfft, np.fft.irfft, ia_np, n=shape[axis], **kwargs)
+        self.check_mx_np(mx.fft.irfft, np.fft.irfft, ia_np, **kwargs)
+
+    def test_fft_strided_axis(self):
+        # The FFT axis is not contiguous in memory
+        for n in (8, 28, 364, 2048, 4096, 17, 102):
+            atol = 1e-4 if n < 1025 else 1e-3
+            self._run_ffts((n, 5), atol=atol, axis=0)
+            self._run_ffts((2, n, 3), atol=atol, axis=1)
+
+    def test_fft_strided_layouts(self):
+        # Transposed, strided and reversed inputs
+        np.random.seed(0)
+        r = np.random.rand(34, 6, 3)
+        i = np.random.rand(34, 6, 3)
+        c = r + 1j * i
+        c = c.astype(np.complex64)
+        transposes = [
+            (2, 0, 1),
+            (1, 0, 2),
+        ]
+        for tpose in transposes:
+            for op, x in (("fft", c), ("rfft", r), ("irfft", c)):
+                with self.subTest(op=op, tpose=tpose):
+                    in_np = x.transpose(tpose)
+                    out_np = getattr(np.fft, op)(in_np, axis=1)
+                    in_mx = mx.array(x).transpose(tpose)
+                    out_mx = getattr(mx.fft, op)(in_mx, axis=1)
+                    np.testing.assert_allclose(out_np, out_mx, atol=1e-4, rtol=1e-4)
+
+        # Zero strides along the FFT axis
+        x = np.random.rand(1, 6).astype(np.complex64)
+        out_np = np.fft.fft(np.broadcast_to(x, (17, 6)), axis=0)
+        out_mx = mx.fft.fft(mx.broadcast_to(mx.array(x), (17, 6)), axis=0)
+        np.testing.assert_allclose(out_np, out_mx, atol=1e-4, rtol=1e-4)
 
     def test_fft_shared_mem(self):
         nums = np.concatenate(
@@ -211,13 +243,15 @@ class TestFFT(mlx_tests.MLXTestCase):
         # changing that placement.
         rng = np.random.default_rng(0)
         cases = (
-            (mx.fft.fft, (5, 41)),
-            (mx.fft.ifft, (5, 41)),
+            (mx.fft.fft, (5, 41), -1),
+            (mx.fft.ifft, (5, 41), -1),
+            (mx.fft.fft, (41, 5), 0),
+            (mx.fft.ifft, (41, 5), 0),
         )
         expected = np.arange(1000, 1441, dtype=np.int32)
-        for transform, shape in cases:
+        for transform, shape, axis in cases:
             with (
-                self.subTest(transform=transform.__name__, shape=shape),
+                self.subTest(transform=transform.__name__, shape=shape, axis=axis),
                 mx.stream(mx.gpu),
             ):
                 x_np = (
@@ -233,13 +267,16 @@ class TestFFT(mlx_tests.MLXTestCase):
                     victim = mx.array(expected)
                     mx.eval(victim)
                     del hole
-                    y = transform(x)
+                    y = transform(x, axis=axis)
                     mx.eval(y)
                     outputs.append(y)
                     np.testing.assert_array_equal(np.array(victim), expected)
                 np_transform = getattr(np.fft, transform.__name__)
                 np.testing.assert_allclose(
-                    np.array(outputs[-1]), np_transform(x_np), atol=1e-3, rtol=1e-4
+                    np.array(outputs[-1]),
+                    np_transform(x_np, axis=axis),
+                    atol=1e-3,
+                    rtol=1e-4,
                 )
 
     @unittest.skip("Too slow for CI but useful for local testing.")
