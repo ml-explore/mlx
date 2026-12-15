@@ -158,6 +158,32 @@ class TestLinalg(mlx_tests.MLXTestCase):
         with self.assertRaises(ValueError):
             mx.linalg.vector_norm(x, axis=(1, -1))
 
+    def test_matrix_norm(self):
+        x_np = np.array([[3.0, 4.0], [0.0, 0.0]], dtype=np.float32)
+        x = mx.array(x_np)
+        self.assertEqual(mx.linalg.matrix_norm(x).item(), 5.0)
+        for o in ["fro", 1, -1, 2, -2, "nuc", float("inf"), -float("inf")]:
+            stream = mx.cpu if o in (2, -2, "nuc") else mx.default_device()
+            out = mx.linalg.matrix_norm(x, ord=o, stream=stream)
+            expected = np.linalg.matrix_norm(x_np, ord=o)
+            with self.subTest(ord=o):
+                self.assertAlmostEqual(out.item(), float(expected), places=5)
+
+        # Reduce the last two axes and keep the batch shape
+        b = mx.ones((2, 3, 3))
+        self.assertTrue(np.array_equal(np.array(mx.linalg.matrix_norm(b)), [3.0, 3.0]))
+        self.assertEqual(mx.linalg.matrix_norm(b, keepdims=True).shape, (2, 1, 1))
+
+        # Integer input is promoted, so squares do not wrap
+        i = mx.array([[100, 100], [100, 100]], dtype=mx.int8)
+        self.assertEqual(mx.linalg.matrix_norm(i).dtype, mx.float32)
+        self.assertAlmostEqual(mx.linalg.matrix_norm(i).item(), 200.0)
+
+        # Complex input gives a real dtype
+        c = mx.array([[1 + 2j, -3 + 4j], [0 - 1j, 2 - 2j]], dtype=mx.complex64)
+        for o in [1, -1, float("inf"), -float("inf")]:
+            self.assertEqual(mx.linalg.matrix_norm(c, ord=o).dtype, mx.float32)
+
     def test_norm(self):
         vector_ords = [None, 0.5, 0, 1, 2, 3, -1, float("inf"), -float("inf")]
         matrix_ords = [None, "fro", "nuc", -1, 1, -2, 2, float("inf"), -float("inf")]
