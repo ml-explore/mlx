@@ -6109,6 +6109,9 @@ array tensordot(
 }
 
 array outer(const array& a, const array& b, StreamOrDevice s /* = {} */) {
+  if (a.ndim() != 1 || b.ndim() != 1) {
+    throw std::invalid_argument("[outer] Inputs must be 1-D arrays.");
+  }
   return multiply(
       reshape(a, {static_cast<int>(a.size()), 1}, s), flatten(b, s), s);
 }
