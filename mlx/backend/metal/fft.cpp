@@ -574,25 +574,51 @@ void fft_op(
         (x.flags().row_contiguous || x.flags().col_contiguous);
   };
 
+  // Find axis ordering by srides
+  auto stride_order = [](const array& x) {
+    Shape order(x.ndim());
+    std::iota(order.begin(), order.end(), 0);
+    std::stable_sort(order.begin(), order.end(), [&x](int l, int r) {
+      return std::abs(x.strides()[l]) > std::abs(x.strides()[r]);
+    });
+    return order;
+  };
+
+  // Dense strides with a stride 1 axis and the other axes in the given order
+  auto axis_dense_strides = [&axis](const Shape& shape, const Shape& order) {
+    Strides strides(shape.size());
+    strides[axis] = 1;
+    int64_t stride = shape[axis];
+    for (int i = shape.size() - 1; i >= 0; i--) {
+      if (order[i] != static_cast<int>(axis)) {
+        strides[order[i]] = stride;
+        stride *= shape[order[i]];
+      }
+    }
+    return strides;
+  };
+
+  // TODO: Pass the strides to the kernel so we can avoid the copy
+  // when x is not contiguous in other paths
+
+  // Rader and stockham can now take strides
+  bool general = !inplace && plan.bluestein_n < 0 &&
+      !four_step_params.required && !is_contiguous_fft(in);
+
   // Make sure that the array is contiguous and has stride 1 in the FFT dim
-  auto check_input = [&axis, &copies, &is_contiguous_fft, &s](const array& x) {
-    // TODO: Pass the strides to the kernel so
-    // we can avoid the copy when x is not contiguous.
-    bool no_copy = is_contiguous_fft(x);
-    if (no_copy) {
+  auto check_input = [&axis,
+                      &copies,
+                      &is_contiguous_fft,
+                      &stride_order,
+                      &axis_dense_strides,
+                      &s](const array& x) {
+    if (is_contiguous_fft(x)) {
       return x;
     } else {
       array x_copy(x.shape(), x.dtype(), nullptr, {});
-      Strides strides;
-      int64_t cur_stride = x.shape(axis);
-      for (int a = 0; a < x.ndim(); a++) {
-        if (a == axis) {
-          strides.push_back(1);
-        } else {
-          strides.push_back(cur_stride);
-          cur_stride *= x.shape(a);
-        }
-      }
+
+      auto inp_order = stride_order(x);
+      auto strides = axis_dense_strides(x.shape(), inp_order);
 
       auto flags = x.flags();
       auto [data_size, is_row_contiguous, is_col_contiguous] =
@@ -608,20 +634,39 @@ void fft_op(
       return x_copy;
     }
   };
-  const array& in_contiguous = check_input(in);
+
+  // If we are directly reading strided, we do not need to check
+  const array& in_contiguous = general ? in : check_input(in);
 
   // real to complex: n -> (n/2)+1
   // complex to real: (n/2)+1 -> n
+
+  Shape order;
   auto out_strides = in_contiguous.strides();
   size_t out_data_size = in_contiguous.data_size();
   auto out_flags = in_contiguous.flags();
-  if (in.shape(axis) != out.shape(axis)) {
-    for (int i = 0; i < out_strides.size(); i++) {
-      if (out_strides[i] != 1) {
-        out_strides[i] = out_strides[i] / in.shape(axis) * out.shape(axis);
+
+  // Regular path, we build output strides based on input strides / shapes
+  if (!general) {
+    if (in.shape(axis) != out.shape(axis)) {
+      for (int i = 0; i < out_strides.size(); i++) {
+        if (out_strides[i] != 1) {
+          out_strides[i] = out_strides[i] / in.shape(axis) * out.shape(axis);
+        }
       }
+      out_data_size = out_data_size / in.shape(axis) * out.shape(axis);
     }
-    out_data_size = out_data_size / in.shape(axis) * out.shape(axis);
+  } else {
+    // We generate output strides based on output shape
+    order = stride_order(in);
+    out_strides = axis_dense_strides(out.shape(), order);
+    out_data_size = out.size();
+
+    auto [_, is_row_contiguous, is_col_contiguous] =
+        check_contiguity(out.shape(), out_strides);
+    out_flags.contiguous = true;
+    out_flags.row_contiguous = is_row_contiguous;
+    out_flags.col_contiguous = is_col_contiguous;
   }
 
   // TODO: allow donation here
