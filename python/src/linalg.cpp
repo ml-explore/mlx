@@ -774,5 +774,5 @@ void init_linalg(nb::module_& parent_module) {
   // Array API standard aliases (https://data-apis.org/array-api/latest/).
   parent_module.attr("matrix_norm") = m.attr("norm");
   m.attr("matrix_transpose") = parent_module.attr("matrix_transpose");
-  m.attr("outer") = nb::module_::import_("mlx._linalg").attr("outer");
+  m.attr("outer") = parent_module.attr("outer");
 }
