@@ -534,7 +534,10 @@ void init_array(nb::module_& m) {
                      nb::dtype<mx::bfloat16_t>()),
                   mx::bfloat16));
             } else {
-              new (&arr) mx::array(nd_array_to_mlx(nd, std::nullopt));
+              auto dtype = (val == mx::Dtype::Val::float64)
+                  ? std::optional<mx::Dtype>(mx::float64)
+                  : std::nullopt;
+              new (&arr) mx::array(nd_array_to_mlx(nd, dtype));
             }
           })
       .def(
