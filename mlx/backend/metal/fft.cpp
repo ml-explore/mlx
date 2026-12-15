@@ -568,12 +568,17 @@ void fft_op(
     return;
   }
 
+  // Helper lambdas
+  auto is_contiguous_fft = [&axis](const array& x) {
+    return x.strides()[axis] == 1 &&
+        (x.flags().row_contiguous || x.flags().col_contiguous);
+  };
+
   // Make sure that the array is contiguous and has stride 1 in the FFT dim
-  auto check_input = [&axis, &copies, &s](const array& x) {
+  auto check_input = [&axis, &copies, &is_contiguous_fft, &s](const array& x) {
     // TODO: Pass the strides to the kernel so
     // we can avoid the copy when x is not contiguous.
-    bool no_copy = x.strides()[axis] == 1 &&
-        (x.flags().row_contiguous || x.flags().col_contiguous);
+    bool no_copy = is_contiguous_fft(x);
     if (no_copy) {
       return x;
     } else {
@@ -609,6 +614,7 @@ void fft_op(
   // complex to real: (n/2)+1 -> n
   auto out_strides = in_contiguous.strides();
   size_t out_data_size = in_contiguous.data_size();
+  auto out_flags = in_contiguous.flags();
   if (in.shape(axis) != out.shape(axis)) {
     for (int i = 0; i < out_strides.size(); i++) {
       if (out_strides[i] != 1) {
@@ -621,14 +627,10 @@ void fft_op(
   // TODO: allow donation here
   if (!inplace) {
     out.set_data(
-        allocator::malloc(out.nbytes()),
-        out_data_size,
-        out_strides,
-        in_contiguous.flags());
+        allocator::malloc(out.nbytes()), out_data_size, out_strides, out_flags);
   } else {
     // Reuse the buffer with this step's layout.
-    out.copy_shared_buffer(
-        out, out_strides, in_contiguous.flags(), out_data_size);
+    out.copy_shared_buffer(out, out_strides, out_flags, out_data_size);
   }
 
   auto radices = supported_radices();
