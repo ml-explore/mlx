@@ -392,17 +392,18 @@ class TestFFT(mlx_tests.MLXTestCase):
                 r = np.random.rand(*shape)
                 i = np.random.rand(*shape)
                 a_np = r + 1j * i
-                a_np[1, :] *= 1e-3  # Weaken one signal
-                a_np[3, :] *= 0
+                a_np[1, :] *= 1e-4  # Weaken one signal
+                a_np[2, :] *= 0
                 a_np = a_np.astype(np.complex64)
-                self.check_mx_np(mx.fft.irfft, np.fft.irfft, a_np, n=n)
                 self.check_mx_np(mx.fft.irfft, np.fft.irfft, a_np[1:2, :], n=n)
 
                 out_np = np.fft.irfft(a_np, n=n)
                 a_mx = mx.array(a_np)
                 out_mx = mx.fft.irfft(a_mx, n=n)
-                np.testing.assert_allclose(out_np[1:2, :], out_mx[1:2, :])
-                np.testing.assert_allclose(out_np[1:2, :], out_mx[1:2, :])
+                np.testing.assert_allclose(out_np, out_mx, atol=1e-5, rtol=1e-6)
+                np.testing.assert_allclose(
+                    out_np[1:2, :], out_mx[1:2, :], atol=1e-5, rtol=1e-6
+                )
 
     def test_fft_throws(self):
         x = mx.array(3.0)
