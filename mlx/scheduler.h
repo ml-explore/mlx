@@ -35,6 +35,14 @@ class MLX_API Scheduler {
   void signal_event(Stream s, Event event, std::function<void(Event&)> task);
   void check_error(Stream s);
 
+  // Block the caller when too many tasks or too much memory is in flight.
+  // Commits the GPU streams in open_streams first so that tasks can finish.
+  void wait_for_capacity(const std::set<Stream>& open_streams);
+
+ private:
+  friend Stream mlx::core::new_stream(Device d);
+  friend class ActiveTask;
+
   void notify_new_task(const Stream& stream) {
     n_active_tasks_.fetch_add(1);
   }
@@ -43,13 +51,6 @@ class MLX_API Scheduler {
     n_active_tasks_.fetch_sub(1);
     n_active_tasks_.notify_all();
   }
-
-  // Block the caller when too many tasks or too much memory is in flight.
-  // Commits the GPU streams in open_streams first so that tasks can finish.
-  void wait_for_capacity(const std::set<Stream>& open_streams);
-
- private:
-  friend Stream mlx::core::new_stream(Device d);
 
   StreamThread& get_thread(Stream s);
 
@@ -81,14 +82,6 @@ inline void check_error(Stream s) {
   scheduler().check_error(s);
 }
 
-inline void notify_new_task(const Stream& stream) {
-  scheduler().notify_new_task(stream);
-}
-
-inline void notify_task_completion(const Stream& stream) {
-  scheduler().notify_task_completion(stream);
-}
-
 inline void wait_for_capacity(const std::set<Stream>& open_streams) {
   scheduler().wait_for_capacity(open_streams);
 }
@@ -98,7 +91,7 @@ inline void wait_for_capacity(const std::set<Stream>& open_streams) {
 class ActiveTask {
  public:
   explicit ActiveTask(Stream stream) : stream_(stream) {
-    notify_new_task(stream_);
+    scheduler().notify_new_task(stream_);
   }
   ActiveTask(const ActiveTask&) = delete;
   ActiveTask& operator=(const ActiveTask&) = delete;
@@ -108,7 +101,7 @@ class ActiveTask {
 
   void done() {
     if (!std::exchange(done_, true)) {
-      notify_task_completion(stream_);
+      scheduler().notify_task_completion(stream_);
     }
   }
 

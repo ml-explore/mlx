@@ -343,8 +343,9 @@ TEST_CASE("test eval reads the task count while cpu tasks complete") {
 TEST_CASE("test wait for capacity blocks until a task completes") {
   auto s = default_stream(default_device());
   synchronize(s);
+  std::vector<std::unique_ptr<scheduler::ActiveTask>> tasks;
   for (int i = 0; i < 11; ++i) {
-    scheduler::notify_new_task(s);
+    tasks.push_back(std::make_unique<scheduler::ActiveTask>(s));
   }
   std::atomic<bool> returned{false};
   std::thread waiter([&returned] {
@@ -353,12 +354,9 @@ TEST_CASE("test wait for capacity blocks until a task completes") {
   });
   std::this_thread::sleep_for(std::chrono::milliseconds(50));
   CHECK_FALSE(returned);
-  scheduler::notify_task_completion(s);
+  tasks.pop_back();
   waiter.join();
   CHECK(returned);
-  for (int i = 0; i < 10; ++i) {
-    scheduler::notify_task_completion(s);
-  }
 }
 
 TEST_CASE("test wait for capacity returns when under the limit") {

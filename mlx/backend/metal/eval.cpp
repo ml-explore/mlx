@@ -71,8 +71,9 @@ void eval(array& arr) {
 
   if (encoder.needs_commit()) {
     encoder.end_encoding();
-    auto task = std::make_shared<scheduler::ActiveTask>(s);
-    encoder.commit([task, buffers = std::move(buffers)]() { task->done(); });
+    auto active = std::make_shared<scheduler::ActiveTask>(s);
+    encoder.commit(
+        [active, buffers = std::move(buffers)]() { active->done(); });
   } else {
     command_buffer->addCompletedHandler(
         [buffers = std::move(buffers)](MTL::CommandBuffer* cbuf) {});

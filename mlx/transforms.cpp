@@ -340,11 +340,6 @@ array eval_impl(std::vector<array> outputs, bool async) {
       } else {
         cpu::eval(arr);
       }
-      // The kernel is queued, so a later failure must not run it again.
-      arr.set_status(array::Status::evaluated);
-      for (auto& sib : arr.siblings()) {
-        sib.set_status(array::Status::evaluated);
-      }
 
 #ifndef NDEBUG
       // The synchronizer has no output data.
