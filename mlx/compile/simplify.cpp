@@ -240,6 +240,9 @@ void compile_simplify(
                     continue;
                   }
                   try_merge(group[i], group[j]);
+                  if (mask[group[i]]) {
+                    break;
+                  }
                 }
               }
             }
@@ -253,6 +256,9 @@ void compile_simplify(
                   continue;
                 }
                 try_merge(i, j);
+                if (mask[i]) {
+                  break;
+                }
               }
             }
           }
