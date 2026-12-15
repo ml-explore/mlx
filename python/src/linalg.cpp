@@ -1,6 +1,7 @@
 // Copyright © 2023-2024 Apple Inc.
 
 #include <nanobind/nanobind.h>
+#include <nanobind/stl/optional.h>
 #include <nanobind/stl/pair.h>
 #include <nanobind/stl/string.h>
 #include <nanobind/stl/variant.h>
@@ -771,6 +772,69 @@ void init_linalg(nb::module_& parent_module) {
             >>> logabsdet
             array(0.693147, dtype=float32)
       )pbdoc");
+
+  m.def(
+      "diagonal",
+      [](const mx::array& a, int offset, mx::StreamOrDevice s) {
+        return mx::diagonal(a, offset, -2, -1, s);
+      },
+      nb::arg(),
+      nb::kw_only(),
+      "offset"_a = 0,
+      "stream"_a = nb::none(),
+      nb::sig(
+          "def diagonal(a: array, /, *, offset: int = 0, stream: StreamOrDevice = None) -> array"),
+      R"pbdoc(
+        Extract the diagonal along the last two axes of ``a``.
+
+        This function differs from :func:`mlx.core.diagonal` in that it always
+        treats the last two axes as the matrix axes. :func:`mlx.core.diagonal`
+        uses the first two axes by default.
+
+        Args:
+            a (array): Input array with at least two dimensions.
+            offset (int, optional): Offset from the main diagonal. Default: ``0``.
+            stream (Stream, optional): Stream or device.
+
+        Returns:
+            array: The selected diagonals along the last axis.
+      )pbdoc");
+
+  m.def(
+      "trace",
+      [](const mx::array& a,
+         int offset,
+         std::optional<mx::Dtype> dtype,
+         mx::StreamOrDevice s) {
+        if (!dtype.has_value()) {
+          return mx::trace(a, offset, -2, -1, s);
+        }
+        return mx::trace(a, offset, -2, -1, dtype.value(), s);
+      },
+      nb::arg(),
+      nb::kw_only(),
+      "offset"_a = 0,
+      "dtype"_a = nb::none(),
+      "stream"_a = nb::none(),
+      nb::sig(
+          "def trace(a: array, /, *, offset: int = 0, dtype: Dtype | None = None, stream: StreamOrDevice = None) -> array"),
+      R"pbdoc(
+        Sum the diagonal along the last two axes of ``a``.
+
+        This function differs from :func:`mlx.core.trace` in that it always
+        treats the last two axes as the matrix axes. :func:`mlx.core.trace`
+        uses the first two axes by default.
+
+        Args:
+            a (array): Input array with at least two dimensions.
+            offset (int, optional): Offset from the main diagonal. Default: ``0``.
+            dtype (Dtype, optional): Data type of the sum.
+            stream (Stream, optional): Stream or device.
+
+        Returns:
+            array: The sum of each selected diagonal.
+      )pbdoc");
+
   // Array API standard aliases (https://data-apis.org/array-api/latest/).
   parent_module.attr("matrix_norm") = m.attr("norm");
   m.attr("matrix_transpose") = parent_module.attr("matrix_transpose");
