@@ -1083,9 +1083,12 @@ TEST_CASE("test compile horizontal fusion checks") {
     auto outs = compile(norm_with_rstd)({x});
     CHECK_NE(&outs[0].primitive(), &outs[1].primitive());
     check_close(outs, norm_with_rstd({x}));
+  }
 
+  {
     // Reductions fuse on the GPU, so use the CPU to keep the Reduce
     StreamContext ctx(Device::cpu);
+    auto x = reshape(arange(8.0f), {2, 4});
     auto out = compile(norm_without_rstd)({x})[0];
     auto& p = out.primitive();
     CHECK_EQ(typeid(p), typeid(Compiled));
