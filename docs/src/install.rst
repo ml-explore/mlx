@@ -60,6 +60,16 @@ requirements:
 - Python >= 3.11
 
 
+Split wheels with Bazel
+^^^^^^^^^^^^^^^^^^^^^^^
+
+When Bazel's ``rules_python`` unpacks the ``mlx`` and backend wheels into
+separate directories, use wheels with the same version and keep their
+``.dist-info`` metadata. Set ``enable_implicit_namespace_pkgs = True`` in
+``pip.parse`` and ``legacy_create_init = False`` on the Python target so Bazel
+does not create an initializer in the backend package.
+
+
 Troubleshooting
 ^^^^^^^^^^^^^^^
 
