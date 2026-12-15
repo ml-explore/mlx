@@ -1204,6 +1204,13 @@ class TestArray(mlx_tests.MLXTestCase):
             y = pickle.loads(pickle.dumps(x))
             self.assertEqualArray(y, x)
 
+        # float64 is CPU only
+        with mx.stream(mx.cpu):
+            x = mx.array([0.1, 0.2], dtype=mx.float64)
+            y = pickle.loads(pickle.dumps(x))
+            self.assertEqualArray(y, x)
+            self.assertEqual(y.tolist(), x.tolist())
+
     def test_array_copy(self):
         dtypes = [
             mx.int8,
