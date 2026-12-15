@@ -323,8 +323,7 @@ TEST_CASE("test compile unary fused") {
   }
 
   {
-    // Reductions fuse on the GPU, so use the CPU to keep the Reduce
-    StreamContext ctx(Device::cpu);
+    auto scoped = config::scoped_update({{"MLX_DISABLE_REDUCE_FUSION", 1}});
     auto cfun = compile(unary_fused_2);
     auto x = array({1.0, 2.0});
     auto out = cfun({x});
@@ -427,8 +426,7 @@ TEST_CASE("test compile binary fused") {
   }
 
   {
-    // Reductions fuse on the GPU, so use the CPU to keep the Reduce
-    StreamContext ctx(Device::cpu);
+    auto scoped = config::scoped_update({{"MLX_DISABLE_REDUCE_FUSION", 1}});
     auto cfun = compile(binary_fused_3);
     auto x = array({1.0, 2.0});
     auto y = array({1.0, 2.0});
@@ -1086,8 +1084,7 @@ TEST_CASE("test compile horizontal fusion checks") {
   }
 
   {
-    // Reductions fuse on the GPU, so use the CPU to keep the Reduce
-    StreamContext ctx(Device::cpu);
+    auto scoped = config::scoped_update({{"MLX_DISABLE_REDUCE_FUSION", 1}});
     auto x = reshape(arange(8.0f), {2, 4});
     auto out = compile(norm_without_rstd)({x})[0];
     auto& p = out.primitive();

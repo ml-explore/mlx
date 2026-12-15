@@ -1,13 +1,13 @@
 // Copyright © 2026 Apple Inc.
 
 #include <algorithm>
+#include <cctype>
 #include <functional>
 
 #include <fmt/format.h>
 #include <sstream>
 
 #include "mlx/backend/common/compiled.h"
-#include "mlx/backend/common/reduce.h"
 #include "mlx/backend/common/utils.h"
 #include "mlx/backend/gpu/copy.h"
 #include "mlx/backend/metal/compiled.h"
@@ -80,15 +80,8 @@ ReduceLayout get_reduce_layout(
     bool contiguous = false;
     if (strided.size() == 1) {
       auto& x = *strided[0];
-      bool neg = false;
-      for (int j = 0; j < x.ndim(); ++j) {
-        if (x.shape(j) > 1 && x.strides()[j] < 0) {
-          neg = true;
-          break;
-        }
-      }
       contiguous = x.shape() == shape && x.flags().contiguous &&
-          x.data_size() == x.size() && !neg;
+          x.data_size() == x.size();
     } else {
       bool all_row = true;
       bool all_col = true;
@@ -119,6 +112,9 @@ ReduceLayout get_reduce_layout(
   std::vector<Strides> keep_strides(strided.size());
   std::vector<Strides> red_strides(strided.size());
   for (int d = 0; d < int(shape.size()); ++d) {
+    if (shape[d] == 1) {
+      continue;
+    }
     (reduced[d] ? red_shape : keep_shape).push_back(shape[d]);
     for (size_t i = 0; i < strided.size(); ++i) {
       auto& x = *strided[i];
@@ -131,6 +127,18 @@ ReduceLayout get_reduce_layout(
       collapse_contiguous_dims(red_shape, red_strides);
   std::tie(keep_shape, keep_strides) =
       collapse_contiguous_dims(keep_shape, keep_strides);
+  if (red_shape.empty()) {
+    red_shape.push_back(1);
+    for (auto& st : red_strides) {
+      st.push_back(0);
+    }
+  }
+  if (axes.size() < shape.size() && keep_shape.empty()) {
+    keep_shape.push_back(1);
+    for (auto& st : keep_strides) {
+      st.push_back(0);
+    }
+  }
   if (red_shape.size() > 1) {
     return layout;
   }
@@ -170,13 +178,14 @@ ReduceLayout get_reduce_layout(
 
   layout.shape = std::move(keep_shape);
   for (auto s : layout.shape) {
+    if (s > int64_t(UINT32_MAX) / layout.outer) {
+      layout.type = ReduceLayout::None;
+      return layout;
+    }
     layout.outer *= s;
   }
   for (auto& st : keep_strides) {
     layout.strides.insert(layout.strides.end(), st.begin(), st.end());
-  }
-  if (layout.outer > UINT32_MAX) {
-    layout.type = ReduceLayout::None;
   }
   return layout;
 }
@@ -210,7 +219,7 @@ ReduceSource reduce_source(const std::vector<array>& tape, Dtype out_type) {
   src.out_t = get_type_string(out_type);
   src.acc_t = get_type_string(accumulate_type(reduce_type, reduce.dtype()));
   auto op = reduce_op_name(reduce_type, reduce.dtype());
-  op[0] = std::toupper(op[0]);
+  op[0] = std::toupper(static_cast<unsigned char>(op[0]));
   src.op = op + "<" + src.acc_t + ">";
   return src;
 }
@@ -316,7 +325,7 @@ std::string reduce_body(
         name,
         elem(name));
   }
-  build_tape(body, std::vector<array>(tape.begin(), tape.end() - 1), src.namer);
+  build_tape(body, tape, src.namer, tape.size() - 1);
   body += fmt::format(
       "  {0} = op({0}, cast_to<{1}>(tmp_{2}));\n",
       total,
@@ -471,7 +480,7 @@ std::string build_col_kernel(
   os += "  if (n_cols == N_READS) {\n";
   os += "  for (int k = lid.y; k < n; k += BM) {\n" + fixed_loads;
   os += "  for (int i = 0; i < N_READS; i++) {\n" + body + "  }\n  }\n";
-  os += "  } else {\n";
+  os += "  } else if (n_cols > 0) {\n";
   os += "  for (int k = lid.y; k < n; k += BM) {\n" + fixed_loads;
   os += "  for (int i = 0; i < n_cols; i++) {\n" + body + "  }\n  }\n";
   os += "  }\n";
@@ -584,7 +593,8 @@ void compiled_reduce(
 
   // Read 32 (row) or 8 (column) bytes of the widest input with pattern 'c'
   // per thread and step
-  int max_itemsize = 1;
+  int max_itemsize =
+      row ? 1 : int(accumulate_type(reduce_type, out.dtype()).size());
   int n_buffers = row ? 6 : 8;
   for (size_t i = 0, j = 0; i < inputs.size(); ++i) {
     if (is_constant(i)) {
@@ -598,15 +608,17 @@ void compiled_reduce(
   int n_reads = row ? std::clamp(32 / max_itemsize, REDUCE_N_READS, 16)
                     : std::clamp(8 / max_itemsize, 2, 8);
 
+  int64_t outer = layout.outer;
+  int64_t size = layout.reduce_size;
+
   // Narrow columns use fewer threads along the columns and more along the
   // reduction
   int64_t col_lanes =
       next_power_of_2(std::min<size_t>(ceildiv(layout.cols, n_reads), 32));
-  int64_t col_bm = col_threads / col_lanes;
+  int64_t col_bm = std::min<int64_t>(
+      col_threads / col_lanes,
+      next_power_of_2(std::min<int64_t>(size, col_threads)));
   int64_t col_groups = ceildiv(layout.cols, col_lanes * n_reads);
-
-  int64_t outer = layout.outer;
-  int64_t size = layout.reduce_size;
   bool small = row && size <= row_small_reads * n_reads;
 
   // Split the reduction when there are few threadgroups. Blocks are below
@@ -615,8 +627,8 @@ void compiled_reduce(
   int64_t min_block = row ? row_min_block : col_bm * col_min_rows;
   int64_t n_splits = 1;
   if (!small && groups < target_groups) {
-    n_splits =
-        std::min(ceildiv(size, min_block), ceildiv(target_groups, groups));
+    n_splits = std::min<int64_t>(
+        std::max<int64_t>(1, size / min_block), ceildiv(target_groups, groups));
   }
   n_splits = std::max<int64_t>(n_splits, ceildiv(size, int64_t(1) << 30));
   int64_t block_size = ceildiv(size, n_splits);
@@ -629,8 +641,6 @@ void compiled_reduce(
     return compiled_reduce_fallback(
         s, trace_inputs, tape, constant_ids, inputs, shape, out);
   }
-
-  out.set_data(allocator::malloc(std::max(out.nbytes(), size_t(4))));
 
   // Partial results keep the accumulation type
   Dtype out_type =
@@ -668,26 +678,22 @@ void compiled_reduce(
   });
 
   auto& compute_encoder = metal::get_command_encoder(s);
-  auto make_temporary = [&](Shape shape, Dtype dtype) {
-    array a(std::move(shape), dtype, nullptr, {});
-    a.set_data(allocator::malloc(a.nbytes()));
-    compute_encoder.add_temporary(a);
-    return a;
-  };
+  if (n_splits == 1) {
+    out.set_data(allocator::malloc(out.nbytes()));
+  }
   array partial = out;
   if (n_splits > 1) {
-    partial = make_temporary(
+    partial = array(
         row ? Shape{int(outer), int(n_splits)}
             : Shape{int(n_splits), int(out.size())},
-        out_type);
+        out_type,
+        nullptr,
+        {});
+    partial.set_data(allocator::malloc(partial.nbytes()));
+    compute_encoder.add_temporary(partial);
   }
 
-  // Encode dummy values for no kept axes
   int ndim = layout.shape.size();
-  if (ndim == 0) {
-    layout.shape.push_back(0);
-    layout.strides.push_back(0);
-  }
 
   compute_encoder.set_compute_pipeline_state(kernel);
   int cnt = 0;
@@ -728,30 +734,30 @@ void compiled_reduce(
     return;
   }
 
-  // Reduce the partial results into a flat view of the output, or into a
-  // temporary of the accumulation type which is then cast to the output
-  array result = out;
-  if (out_type != out.dtype()) {
-    result = make_temporary(out.shape(), out_type);
-  }
-  array flat({int(out.size())}, out_type, nullptr, {});
-  flat.copy_shared_buffer(result, {1}, result.flags(), result.size());
-  auto op_name = reduce_op_name(reduce_type, out.dtype());
-  if (row && outer == 1) {
-    all_reduce_dispatch(partial, flat, op_name, compute_encoder, d, s);
+  // Reduce the partial results and cast to the output type if needed
+  Shape flat_shape = out.size() == 1
+      ? Shape{1, 1}
+      : (row ? Shape{int(outer), 1} : Shape{1, int(out.size())});
+  std::vector<int> partial_axes =
+      out.size() == 1 ? std::vector<int>{0, 1} : std::vector<int>{row ? 1 : 0};
+  array flat(std::move(flat_shape), out_type, nullptr, {});
+  Reduce(s, reduce_type, partial_axes).eval_gpu({partial}, flat);
+  if (out_type == out.dtype()) {
+    auto [data_size, rc, cc] = check_contiguity(out.shape(), out.strides());
+    out.copy_shared_buffer(flat, out.strides(), {true, rc, cc}, data_size);
   } else {
-    std::vector<int> partial_axes = {row ? 1 : 0};
-    auto plan = get_reduction_plan(partial, partial_axes);
-    if (row) {
-      row_reduce_general_dispatch(
-          partial, flat, op_name, plan, partial_axes, compute_encoder, d, s);
-    } else {
-      strided_reduce_general_dispatch(
-          partial, flat, op_name, plan, partial_axes, compute_encoder, d, s);
-    }
-  }
-  if (out_type != out.dtype()) {
-    copy_gpu_inplace(result, out, CopyType::Vector, s);
+    compute_encoder.add_temporary(flat);
+    out.set_data(allocator::malloc(out.nbytes()));
+    copy_gpu_inplace(
+        flat,
+        out,
+        flat.shape(),
+        flat.strides(),
+        flat.strides(),
+        0,
+        0,
+        CopyType::Vector,
+        s);
   }
 }
 

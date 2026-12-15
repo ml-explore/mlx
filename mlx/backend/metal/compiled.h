@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <limits>
 #include <string>
 
 #include "mlx/array.h"
@@ -10,11 +11,13 @@
 
 namespace mlx::core {
 
-// Write the computation of the tape into tmp_* variables.
+// Write the computation of the first n elements of the tape into tmp_*
+// variables.
 void build_tape(
     std::string& os,
     const std::vector<array>& tape,
-    NodeNamer& namer);
+    NodeNamer& namer,
+    size_t n = std::numeric_limits<size_t>::max());
 
 // Evaluate a Compiled primitive whose tape ends with a Reduce.
 void compiled_reduce(

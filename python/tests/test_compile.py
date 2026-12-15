@@ -2001,10 +2001,33 @@ class TestCompile(mlx_tests.MLXTestCase):
             check(lambda a, b: mx.sum(a * b, axis=0), a, b, atol=1e-3, rtol=1e-4)
             check(lambda a, b: mx.min(a - b, axis=0), a, b)
 
+        # Interior size-1 axes and 1-element split column outputs
+        s1 = mx.random.normal((16, 32, 1, 32))
+        s2 = mx.random.normal((16, 32, 1, 32))
+        check(
+            lambda a, b: mx.sum(a * b, axis=(1, 2, 3)),
+            s1,
+            s2,
+            atol=1e-3,
+            rtol=1e-4,
+        )
+        check(lambda a, b: mx.sum(a * b, axis=0), s1, s2, atol=1e-4, rtol=1e-4)
+        c1 = mx.random.normal((100000, 2))[:, :1]
+        c2 = mx.random.normal((100000, 2))[:, :1]
+        check(lambda a, b: mx.sum(a * b, axis=0), c1, c2, atol=1e-2, rtol=1e-3)
+        check(
+            lambda a, b: mx.sum(a * b, axis=1),
+            mx.random.normal((64, 2, 5)),
+            mx.random.normal((64, 2, 1)),
+            atol=1e-4,
+        )
+
         # Layouts which use the unfused kernels at run time
         check(lambda a, b: mx.sum(a * b), x, w)
         check(lambda a, b: mx.sum(a * b, axis=-1), x[::-1], y)
+        check(lambda a, b: mx.sum(a * b, axis=-1), x[:, :, ::-1], y)
         check(lambda a, b: mx.sum(a * b, axis=0), x[:, :, ::-1], y)
+        check(lambda a, b: mx.sum(a * b, axis=0), x[::-1], y)
         check(lambda a, b: mx.sum(a * b, axis=(0, 2)), x, y)
         check(lambda a, b: mx.max(a * b, axis=(0, 2)), x[::-1], y)
 
@@ -2034,6 +2057,64 @@ class TestCompile(mlx_tests.MLXTestCase):
         # CUDA codegen does not support complex casts
         if fusion:
             check(lambda a: mx.sum(mx.abs(a), axis=-1), x.astype(mx.complex64))
+            check(
+                lambda a: mx.sum(a * 2),
+                x.astype(mx.complex64),
+                fused=False,
+                atol=1e-3,
+                rtol=1e-4,
+            )
+
+        # Split float16 / bfloat16 sum and prod
+        for t in [mx.float16, mx.bfloat16]:
+            for shape, axis in [((32768,), -1), ((3, 32768), -1), ((32768, 16), 0)]:
+                a = mx.random.uniform(-0.1, 0.1, shape).astype(t)
+                b = mx.random.uniform(-0.1, 0.1, shape).astype(t)
+                check(
+                    lambda a, b: mx.sum(a * b, axis=axis),
+                    a,
+                    b,
+                    atol=0.05,
+                    rtol=0.05,
+                )
+                idx = mx.arange(32768)
+                if len(shape) == 2:
+                    idx = idx[:, None] if axis == 0 else idx[None, :]
+                p1 = mx.where((idx % 4096) == 0, mx.array(1.25, t), mx.array(1.0, t))
+                p1 = mx.broadcast_to(p1, shape)
+                p2 = mx.where((idx % 8192) == 0, mx.array(-1.0, t), mx.array(1.0, t))
+                p2 = mx.broadcast_to(p2, shape)
+                check(
+                    lambda a, b: mx.prod(a * b, axis=axis),
+                    p1,
+                    p2,
+                    atol=1e-2,
+                    rtol=1e-2,
+                )
+
+        # 64-bit integer reductions and narrow-to-wide column accumulation
+        for t in [mx.int64, mx.uint64]:
+            a = mx.random.randint(0, 100, (17, 1000), dtype=mx.int32).astype(t)
+            b = mx.random.randint(0, 100, (17, 1000), dtype=mx.int32).astype(t)
+            check(lambda a, b: mx.sum(a + b, axis=-1), a, b, atol=0, rtol=0)
+            check(lambda a, b: mx.max(a + b, axis=-1), a, b, atol=0, rtol=0)
+            check(lambda a, b: mx.sum(a + b, axis=0), a, b, atol=0, rtol=0)
+        u8 = mx.random.randint(0, 10, (1000, 17), dtype=mx.uint8)
+        check(
+            lambda a: mx.sum(a.astype(mx.int64) + 1, axis=0),
+            u8,
+            atol=0,
+            rtol=0,
+        )
+
+        # Non-bool all / any on floats (-0.0 is falsy, NaN is truthy)
+        fvals = mx.array(
+            [[0.0, -0.0, 0.0], [1.0, float("nan"), -2.0], [1.0, -0.0, 3.0]]
+        )
+        for op in [mx.all, mx.any]:
+            check(lambda a: op(a * 1.0, axis=-1), fvals)
+            check(lambda a: op(a * 1.0, axis=0), fvals)
+            check(lambda a: op(a * 1.0), fvals)
 
         # Empty arrays
         check(lambda a, b: mx.sum(a * b, axis=-1), x[:, :, :0], y[:, :, :0])
@@ -2044,14 +2125,17 @@ class TestCompile(mlx_tests.MLXTestCase):
         z = mx.where(x > 2.0, mx.nan, x)
         check(lambda a, b: mx.max(a * b, axis=-1), z, y)
 
-        # Many inputs
-        xs = [mx.random.normal((64, 300)) for _ in range(28)]
+        # Many inputs (balanced binary tree hits the 31-buffer column limit)
+        xs = [mx.random.normal((64, 300)) for _ in range(23)]
 
         def many(*a):
-            acc = a[0]
-            for b in a[1:]:
-                acc = acc * 0.5 + b
-            return acc
+            vals = list(a)
+            while len(vals) > 1:
+                vals = [
+                    vals[i] + vals[i + 1] if i + 1 < len(vals) else vals[i]
+                    for i in range(0, len(vals), 2)
+                ]
+            return vals[0]
 
         check(lambda *a: mx.sum(many(*a), axis=-1), *xs, atol=1e-4)
         check(lambda *a: mx.sum(many(*a), axis=0), *xs, atol=1e-4)
@@ -2063,6 +2147,8 @@ class TestCompile(mlx_tests.MLXTestCase):
 
         mx.eval(x, y)
         out = mx.compile(fun)(x, y)
+        if fusion:
+            self.assertFalse(is_fused(out[0]))
         expected = fun(x, y)
         self.assertTrue(mx.allclose(out[0], expected[0], atol=1e-5))
         self.assertTrue(mx.array_equal(out[1], expected[1]))
@@ -2076,6 +2162,8 @@ class TestCompile(mlx_tests.MLXTestCase):
         ys1 = y[:, :, :1]
         mx.eval(xs1, ys1)
         out = mx.compile(fun_same_shape)(xs1, ys1)
+        if fusion:
+            self.assertFalse(is_fused(out[0]))
         expected = fun_same_shape(xs1, ys1)
         self.assertTrue(mx.allclose(out[0], expected[0], atol=1e-5))
         self.assertTrue(mx.array_equal(out[1], expected[1]))
@@ -2129,7 +2217,7 @@ class TestCompile(mlx_tests.MLXTestCase):
             return mx.max(a - b, axis=0)
 
         cfun = mx.compile(fun, shapeless=True)
-        for shape in [(4, 8), (16, 3)]:
+        for shape in [(4, 8), (16, 3), (1, 5), (1, 1)]:
             a = mx.random.normal(shape)
             b = mx.random.normal(shape[-1:])
             self.assertTrue(mx.allclose(cfun(a, b), fun(a, b)))

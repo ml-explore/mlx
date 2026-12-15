@@ -17,8 +17,10 @@ namespace mlx::core {
 void build_tape(
     std::string& os,
     const std::vector<array>& tape,
-    NodeNamer& namer) {
-  for (auto& x : tape) {
+    NodeNamer& namer,
+    size_t n) {
+  for (size_t k = 0; k < n && k < tape.size(); ++k) {
+    auto& x = tape[k];
     os += fmt::format(
         "  {0} tmp_{1} = ", get_type_string(x.dtype()), namer.get_name(x));
     if (is_static_cast(x.primitive())) {
