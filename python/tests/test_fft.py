@@ -369,6 +369,41 @@ class TestFFT(mlx_tests.MLXTestCase):
         r_np = np.fft.ifft(segment, n=n_fft)
         self.assertTrue(np.allclose(r, r_np, atol=1e-5, rtol=1e-5))
 
+    def test_irfft_edge_bins(self):
+        np.random.seed(0)
+
+        for n in (364, 365, 34, 17, 94, 47):
+            for batch in (1, 3):
+                with self.subTest(n=n, batch=batch):
+                    shape = (batch, n // 2 + 1)
+                    r = np.random.rand(*shape)
+                    i = np.random.rand(*shape)
+                    a_np = r + 1j * i
+                    a_np = a_np.astype(np.complex64)
+                    self.check_mx_np(mx.fft.irfft, np.fft.irfft, a_np, n=n)
+
+    def test_irfft_batching(self):
+        np.random.seed(0)
+
+        batch = 4
+        for n in (32, 17, 94, 47):
+            with self.subTest(n=n, batch=batch):
+                shape = (batch, n // 2 + 1)
+                r = np.random.rand(*shape)
+                i = np.random.rand(*shape)
+                a_np = r + 1j * i
+                a_np[1, :] *= 1e-3  # Weaken one signal
+                a_np[3, :] *= 0
+                a_np = a_np.astype(np.complex64)
+                self.check_mx_np(mx.fft.irfft, np.fft.irfft, a_np, n=n)
+                self.check_mx_np(mx.fft.irfft, np.fft.irfft, a_np[1:2, :], n=n)
+
+                out_np = np.fft.irfft(a_np, n=n)
+                a_mx = mx.array(a_np)
+                out_mx = mx.fft.irfft(a_mx, n=n)
+                np.testing.assert_allclose(out_np[1:2, :], out_mx[1:2, :])
+                np.testing.assert_allclose(out_np[1:2, :], out_mx[1:2, :])
+
     def test_fft_throws(self):
         x = mx.array(3.0)
         with self.assertRaises(ValueError):
