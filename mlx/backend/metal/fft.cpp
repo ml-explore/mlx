@@ -708,10 +708,10 @@ void fft_op(
   // Setup function constants
   bool power_of_2 = is_power_of_2(fft_size);
 
-  auto make_int = [](int* a, int i) {
+  auto make_int = [](const int* a, int i) {
     return std::make_tuple(a, MTL::DataType::DataTypeInt, i);
   };
-  auto make_bool = [](bool* a, int i) {
+  auto make_bool = [](const bool* a, int i) {
     return std::make_tuple(a, MTL::DataType::DataTypeBool, i);
   };
 
@@ -761,6 +761,8 @@ void fft_op(
   if (plan.bluestein_n > 0 && !real) {
     func_consts.push_back(make_bool(&use_bluestein_twiddle_table, 22));
   }
+  func_consts.push_back(make_bool(&do_strided_load, 50));
+
   int threads_per_fft = (fft_size + elems_per_thread - 1) / elems_per_thread;
 
   // We batch among threadgroups for improved efficiency when n is small
@@ -772,6 +774,14 @@ void fft_op(
         threadgroup_batch_size,
         std::min(MIN_COALESCE_WIDTH, MAX_STOCKHAM_FFT_SIZE / fft_size));
   }
+
+  // Batching for strided as well
+  if (do_strided_load) {
+    threadgroup_batch_size = std::max(
+        threadgroup_batch_size,
+        std::min(MIN_COALESCE_WIDTH, MAX_STOCKHAM_FFT_SIZE / fft_size));
+  }
+
   int threadgroup_mem_size = next_power_of_2(threadgroup_batch_size * fft_size);
   // The plan keeps every step within the threadgroup memory limit
   assert(threadgroup_mem_size <= MAX_STOCKHAM_FFT_SIZE);
@@ -817,6 +827,10 @@ void fft_op(
     if (use_bluestein_twiddle_table) {
       kname << "_precomputed";
     }
+    if (do_strided_load) {
+      kname << "_strided";
+    }
+
     std::string hash_name = kname.str();
     auto template_def = func_name == "four_step_fft" ? get_template_definition(
                                                            base_name,
@@ -885,6 +899,13 @@ void fft_op(
       compute_encoder.set_bytes(n, 5);
       compute_encoder.set_bytes(total_batch_size, 6);
       compute_encoder.set_bytes(plan.rader_n, 7);
+
+      if (do_strided_load) {
+        compute_encoder.set_bytes(batch_ndim, 8);
+        compute_encoder.set_vector_bytes(in_batch_adjusted, 9);
+        compute_encoder.set_vector_bytes(in_strides_adjusted, 10);
+      }
+
     } else if (four_step_params.required) {
       compute_encoder.set_compute_pipeline_state(kernel);
       compute_encoder.set_input_array(in_contiguous, 0);
@@ -900,6 +921,12 @@ void fft_op(
 
       compute_encoder.set_bytes(n, 2);
       compute_encoder.set_bytes(total_batch_size, 3);
+
+      if (do_strided_load) {
+        compute_encoder.set_bytes(batch_ndim, 8);
+        compute_encoder.set_vector_bytes(in_batch_adjusted, 9);
+        compute_encoder.set_vector_bytes(in_strides_adjusted, 10);
+      }
     }
 
     auto group_dims = MTL::Size(1, threadgroup_batch_size, threads_per_fft);
