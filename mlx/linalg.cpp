@@ -61,7 +61,10 @@ inline array l2_norm(
   if (issubdtype(a.dtype(), complexfloating)) {
     return sqrt(sum(multiply(abs(a, s), abs(a, s), s), axis, keepdims, s), s);
   } else {
-    return sqrt(sum(square(a, s), axis, keepdims, s), s);
+    auto x = issubdtype(a.dtype(), inexact)
+        ? a
+        : astype(a, at_least_float(a.dtype()), s);
+    return sqrt(sum(square(x, s), axis, keepdims, s), s);
   }
 }
 

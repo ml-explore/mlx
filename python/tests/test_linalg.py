@@ -236,6 +236,19 @@ class TestLinalg(mlx_tests.MLXTestCase):
                             np.allclose(out_np, out_mx, atol=1e-5, rtol=1e-6)
                         )
 
+    def test_norm_integer_promotion(self):
+        # Squares exceed the range of int8/int16, so norm must promote.
+        for dtype, value in [(mx.int8, 100), (mx.int16, 300)]:
+            x = mx.array([value, value], dtype=dtype)
+            expected = value * math.sqrt(2)
+            for out in [
+                mx.linalg.vector_norm(x),
+                mx.linalg.norm(x),
+                mx.linalg.norm(x.reshape(1, 2), ord="fro"),
+            ]:
+                self.assertEqual(out.dtype, mx.float32)
+                self.assertTrue(np.allclose(out, expected, rtol=1e-6))
+
     def test_complex_norm(self):
         for shape in [(3,), (2, 3), (2, 3, 3)]:
             x_np = np.random.uniform(size=shape).astype(
