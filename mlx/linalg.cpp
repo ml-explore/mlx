@@ -358,6 +358,63 @@ array tri_inv(
   return inv_impl(a, /*tri=*/true, upper, s);
 }
 
+array matrix_power(const array& a, int n, StreamOrDevice s /* = {} */) {
+  if (a.ndim() < 2) {
+    std::ostringstream msg;
+    msg << "[linalg::matrix_power] Arrays must have >= 2 dimensions. "
+        << "Received array with " << a.ndim() << " dimensions.";
+    throw std::invalid_argument(msg.str());
+  }
+  if (a.shape(-1) != a.shape(-2)) {
+    throw std::invalid_argument(
+        "[linalg::matrix_power] Only defined for square matrices.");
+  }
+  if (!issubdtype(a.dtype(), inexact)) {
+    std::ostringstream msg;
+    msg << "[linalg::matrix_power] Only inexact types are supported but "
+        << a.dtype() << " was provided.";
+    throw std::invalid_argument(msg.str());
+  }
+
+  if (n == 0) {
+    // GPU scatter does not support complex64, so make eye in float32.
+    return broadcast_to(
+        astype(eye(a.shape(-1), s), a.dtype(), s), a.shape(), s);
+  }
+
+  // Use int64_t so that negating INT_MIN does not overflow.
+  int64_t e = n;
+  array base = a;
+  if (e < 0) {
+    if (to_stream(s).device == Device::gpu) {
+      throw std::invalid_argument(
+          "[linalg::matrix_power] Negative powers are not yet supported on "
+          "the GPU. Explicitly pass a CPU stream to run it.");
+    }
+    if (a.dtype() != float32 && a.dtype() != float64) {
+      std::ostringstream msg;
+      msg << "[linalg::matrix_power] Negative powers require float32 or "
+          << "float64 arrays. Received array with type " << a.dtype() << ".";
+      throw std::invalid_argument(msg.str());
+    }
+    base = inv(a, s);
+    e = -e;
+  }
+
+  std::optional<array> result;
+  while (true) {
+    if (e & 1) {
+      result = result ? matmul(*result, base, s) : base;
+    }
+    e >>= 1;
+    if (e == 0) {
+      break;
+    }
+    base = matmul(base, base, s);
+  }
+  return *result;
+}
+
 array cholesky(
     const array& a,
     bool upper /* = false */,
