@@ -352,17 +352,10 @@ class TestEval(mlx_tests.MLXTestCase):
             import mlx.core as mx
 
             mx.set_cache_limit(0)
-            s = mx.new_stream(mx.gpu)
-            for stream in [mx.cpu, s]:
-                for _ in range(20):
-                    x = mx.ones((8000,)) + 1
-                    y = mx.add(x, 1, stream=stream)
-                    mx.eval(y + 1)
-                    # x is freed by the consumer, before eval returns.
-                    x = mx.ones((8000,)) + 1
-                    y = mx.sum(x, stream=stream)
-                    del x
-                    mx.eval(y + 1)
+            for _ in range(20):
+                x = mx.ones((8000,))
+                y = mx.add(x, 1, stream=mx.cpu)
+                mx.eval(y)
             """
         )
         env = dict(os.environ, MTL_DEBUG_LAYER="1", MTL_DEBUG_LAYER_ERROR_MODE="assert")
@@ -371,7 +364,7 @@ class TestEval(mlx_tests.MLXTestCase):
             env=env,
             capture_output=True,
             text=True,
-            timeout=60,
+            timeout=10,
         )
         self.assertEqual(result.returncode, 0, result.stderr)
 

@@ -9,23 +9,6 @@
 
 namespace mlx::core {
 
-namespace {
-
-// A consumer on another stream can free x before this command buffer
-// completes. Keep the Metal buffer alive until then, and commit so that
-// the command buffer completes soon.
-void hold_until_completed(Stream stream, const array& x) {
-  auto& encoder = metal::get_command_encoder(stream);
-  if (auto* ptr = x.buffer().ptr(); ptr) {
-    encoder.get_command_buffer()->addCompletedHandler(
-        [buf = NS::RetainPtr(static_cast<MTL::Buffer*>(ptr))](
-            MTL::CommandBuffer*) {});
-  }
-  metal::commit_command_buffer(stream);
-}
-
-} // namespace
-
 struct FenceImpl {
   FenceImpl(Stream stream) {
     auto d = metal::device(stream.device).mtl_device();
@@ -109,9 +92,6 @@ uint32_t Fence::update(Stream stream, const array& x, bool cross_device) {
   if (!f.use_fast) {
     f.event->set_value(f.count);
     f.event->signal(stream);
-    if (stream.device == Device::gpu) {
-      hold_until_completed(stream, x);
-    }
     return f.count;
   }
 
@@ -153,7 +133,6 @@ uint32_t Fence::update(Stream stream, const array& x, bool cross_device) {
 
   compute_encoder.get_command_buffer()->addCompletedHandler(
       [fence_ = fence_](MTL::CommandBuffer* cbuf) {});
-  hold_until_completed(stream, x);
   return f.count;
 }
 

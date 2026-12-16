@@ -8,22 +8,6 @@
 #include "mlx/scheduler.h"
 #include "mlx/utils.h"
 
-namespace mlx::core::metal {
-
-void commit_command_buffer(Stream s, std::function<void()> completion) {
-  auto& encoder = get_command_encoder(s);
-  encoder.end_encoding();
-  scheduler::notify_new_task(s);
-  encoder.commit([s, completion = std::move(completion)]() {
-    if (completion) {
-      completion();
-    }
-    scheduler::notify_task_completion(s);
-  });
-}
-
-} // namespace mlx::core::metal
-
 namespace mlx::core::gpu {
 
 void init() {}
@@ -42,7 +26,7 @@ void new_thread_unsafe_stream(Stream s) {
   encoders.try_emplace(s.index, d, s.index, d.residency_sets());
 }
 
-void eval(array& arr) {
+void eval(array& arr, bool needs_fence) {
   auto pool = metal::new_scoped_memory_pool();
   auto s = arr.primitive().stream();
   auto& encoder = metal::get_command_encoder(s);
@@ -85,11 +69,25 @@ void eval(array& arr) {
   encoder.verify_graph(arr.primitive().name(), arr.inputs(), outputs);
 #endif
 
+  // Retain the raw buffer of output when it is passed to another stream, see
+  // test_gpu_output_read_on_other_stream_lifetime for the test case.
+  NS::SharedPtr<MTL::Buffer> buf;
+  if (needs_fence) {
+    if (auto* ptr = arr.buffer().ptr(); ptr) {
+      buf = NS::RetainPtr(static_cast<MTL::Buffer*>(ptr));
+    }
+  }
+
   if (encoder.needs_commit()) {
-    metal::commit_command_buffer(s, [buffers = std::move(buffers)]() {});
+    encoder.end_encoding();
+    auto active = std::make_shared<scheduler::ActiveTask>(s);
+    encoder.commit([active,
+                    buffers = std::move(buffers),
+                    buf = std::move(buf)]() { active->done(); });
   } else {
     command_buffer->addCompletedHandler(
-        [buffers = std::move(buffers)](MTL::CommandBuffer* cbuf) {});
+        [buffers = std::move(buffers),
+         buf = std::move(buf)](MTL::CommandBuffer* cbuf) {});
   }
 }
 
