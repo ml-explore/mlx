@@ -23,7 +23,7 @@ array_api_tests/test_linalg.py::test_linalg_vecdot
 array_api_tests/test_linalg.py::test_vecdot
 array_api_tests/test_linalg.py::test_vecdot_conj
 array_api_tests/test_linalg.py::test_eigvals
-### Fails on Metal: ord 2, -2 and "nuc" need SVD, which is CPU-only.
+### Fails on Metal: ords 2, -2 and "nuc" use SVD, which is CPU-only.
 array_api_tests/test_linalg.py::test_matrix_norm
 ### The test passes `dtype` to `mx.sum`, which does not support it.
 array_api_tests/test_linalg.py::test_trace
