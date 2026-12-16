@@ -108,72 +108,72 @@ template class MLX_API TypeToDtype<bfloat16_t>;
 template class MLX_API TypeToDtype<complex64_t>;
 
 template <>
-TypeToDtype<bool>::operator Dtype() {
+MLX_API TypeToDtype<bool>::operator Dtype() {
   return bool_;
 }
 
 template <>
-TypeToDtype<uint8_t>::operator Dtype() {
+MLX_API TypeToDtype<uint8_t>::operator Dtype() {
   return uint8;
 }
 
 template <>
-TypeToDtype<uint16_t>::operator Dtype() {
+MLX_API TypeToDtype<uint16_t>::operator Dtype() {
   return uint16;
 }
 
 template <>
-TypeToDtype<uint32_t>::operator Dtype() {
+MLX_API TypeToDtype<uint32_t>::operator Dtype() {
   return uint32;
 }
 
 template <>
-TypeToDtype<uint64_t>::operator Dtype() {
+MLX_API TypeToDtype<uint64_t>::operator Dtype() {
   return uint64;
 }
 
 template <>
-TypeToDtype<int8_t>::operator Dtype() {
+MLX_API TypeToDtype<int8_t>::operator Dtype() {
   return int8;
 }
 
 template <>
-TypeToDtype<int16_t>::operator Dtype() {
+MLX_API TypeToDtype<int16_t>::operator Dtype() {
   return int16;
 }
 
 template <>
-TypeToDtype<int32_t>::operator Dtype() {
+MLX_API TypeToDtype<int32_t>::operator Dtype() {
   return int32;
 }
 
 template <>
-TypeToDtype<int64_t>::operator Dtype() {
+MLX_API TypeToDtype<int64_t>::operator Dtype() {
   return int64;
 }
 
 template <>
-TypeToDtype<float16_t>::operator Dtype() {
+MLX_API TypeToDtype<float16_t>::operator Dtype() {
   return float16;
 }
 
 template <>
-TypeToDtype<float>::operator Dtype() {
+MLX_API TypeToDtype<float>::operator Dtype() {
   return float32;
 }
 
 template <>
-TypeToDtype<double>::operator Dtype() {
+MLX_API TypeToDtype<double>::operator Dtype() {
   return float32;
 }
 
 template <>
-TypeToDtype<bfloat16_t>::operator Dtype() {
+MLX_API TypeToDtype<bfloat16_t>::operator Dtype() {
   return bfloat16;
 }
 
 template <>
-TypeToDtype<complex64_t>::operator Dtype() {
+MLX_API TypeToDtype<complex64_t>::operator Dtype() {
   return complex64;
 }
 
