@@ -11,6 +11,7 @@
 
 #include "mlx/linalg.h"
 #include "python/src/small_vector.h"
+#include "python/src/utils.h"
 
 namespace mx = mlx::core;
 namespace nb = nanobind;
@@ -906,6 +907,40 @@ void init_linalg(nb::module_& parent_module) {
 
         Returns:
             array: The sum of each selected diagonal.
+      )pbdoc");
+
+  m.def(
+      "matrix_rank",
+      [](const mx::array& a,
+         const std::optional<ScalarOrArray>& rtol,
+         mx::StreamOrDevice s) {
+        std::optional<mx::array> rtol_ = std::nullopt;
+        if (rtol) {
+          rtol_ = to_array(*rtol);
+        }
+        return mx::linalg::matrix_rank(a, rtol_, s);
+      },
+      nb::arg(),
+      nb::kw_only(),
+      "rtol"_a = nb::none(),
+      "stream"_a = nb::none(),
+      nb::sig(
+          "def matrix_rank(a: array, /, *, rtol: float | array | None = None, stream: StreamOrDevice = None) -> array"),
+      R"pbdoc(
+        Count the singular values of ``a`` above a relative tolerance.
+
+        The rank is the number of singular values greater than
+        ``rtol`` times the largest singular value of each matrix.
+
+        Args:
+            a (array): Input array with at least two dimensions.
+            rtol (float or array, optional): Relative tolerance. Must
+              broadcast against the batch shape of ``a``. Default:
+              ``max(M, N) * eps`` for an ``(M, N)`` matrix.
+            stream (Stream, optional): Stream or device.
+
+        Returns:
+            array: The rank of each matrix.
       )pbdoc");
 
   // Array API standard aliases (https://data-apis.org/array-api/latest/).
