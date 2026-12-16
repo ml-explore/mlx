@@ -11,7 +11,6 @@ array_api_tests/test_linalg.py::test_linalg_matmul
 array_api_tests/test_linalg.py::test_matmul
 array_api_tests/test_linalg.py::test_matrix_norm
 array_api_tests/test_linalg.py::test_matrix_power
-array_api_tests/test_linalg.py::test_matrix_rank
 array_api_tests/test_linalg.py::test_pinv
 array_api_tests/test_linalg.py::test_qr
 array_api_tests/test_linalg.py::test_slogdet
@@ -32,7 +31,6 @@ array_api_tests/test_linalg.py::test_trace
 array_api_tests/test_has_names.py::test_has_names[linalg-matmul]
 array_api_tests/test_has_names.py::test_has_names[linalg-matrix_norm]
 array_api_tests/test_has_names.py::test_has_names[linalg-matrix_power]
-array_api_tests/test_has_names.py::test_has_names[linalg-matrix_rank]
 array_api_tests/test_has_names.py::test_has_names[linalg-svdvals]
 array_api_tests/test_has_names.py::test_has_names[linalg-tensordot]
 array_api_tests/test_has_names.py::test_has_names[linalg-vecdot]
@@ -58,7 +56,6 @@ array_api_tests/test_signatures.py::test_extension_func_signature[linalg.inv]
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.matmul]
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.matrix_norm]
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.matrix_power]
-array_api_tests/test_signatures.py::test_extension_func_signature[linalg.matrix_rank]
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.pinv]
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.qr]
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.slogdet]

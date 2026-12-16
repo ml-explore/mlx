@@ -7,10 +7,13 @@
 #include <nanobind/stl/variant.h>
 #include <nanobind/stl/vector.h>
 
+#include <sstream>
 #include <variant>
 
 #include "mlx/linalg.h"
+#include "mlx/utils.h"
 #include "python/src/small_vector.h"
+#include "python/src/utils.h"
 
 namespace mx = mlx::core;
 namespace nb = nanobind;
@@ -833,6 +836,65 @@ void init_linalg(nb::module_& parent_module) {
 
         Returns:
             array: The sum of each selected diagonal.
+      )pbdoc");
+
+  m.def(
+      "matrix_rank",
+      [](const mx::array& a,
+         const std::optional<ScalarOrArray>& rtol,
+         mx::StreamOrDevice s) {
+        if (a.ndim() < 2) {
+          std::ostringstream msg;
+          msg << "[linalg::matrix_rank] Arrays must have >= 2 dimensions. "
+                 "Received array with "
+              << a.ndim() << " dimensions.";
+          throw std::invalid_argument(msg.str());
+        }
+        if (a.shape(-2) == 0 || a.shape(-1) == 0) {
+          // An empty matrix has no non-zero singular values.
+          mx::Shape shape(a.shape().begin(), a.shape().end() - 2);
+          return mx::zeros(shape, mx::int32, s);
+        }
+        auto sv = mx::linalg::svd(a, /* compute_uv = */ false, s).at(0);
+        auto largest = mx::max(sv, -1, /* keepdims = */ true, s);
+        mx::array cutoff = [&]() {
+          if (rtol) {
+            // Broadcasts against shape(a)[:-2], so add the axis that the
+            // singular values were reduced over.
+            auto r = mx::expand_dims(to_array(*rtol, sv.dtype()), -1, s);
+            return mx::multiply(r, largest, s);
+          }
+          auto eps = static_cast<double>(std::max(a.shape(-2), a.shape(-1))) *
+              mx::finfo(sv.dtype()).eps;
+          return mx::multiply(mx::array(eps, sv.dtype()), largest, s);
+        }();
+        return mx::sum(
+            mx::astype(mx::greater(sv, cutoff, s), mx::int32, s),
+            -1,
+            /* keepdims = */ false,
+            s);
+      },
+      nb::arg(),
+      nb::kw_only(),
+      "rtol"_a = nb::none(),
+      "stream"_a = nb::none(),
+      nb::sig(
+          "def matrix_rank(a: array, /, *, rtol: float | array | None = None, stream: StreamOrDevice = None) -> array"),
+      R"pbdoc(
+        Count the singular values of ``a`` above a relative tolerance.
+
+        The rank is the number of singular values greater than
+        ``rtol`` times the largest singular value of each matrix.
+
+        Args:
+            a (array): Input array with at least two dimensions.
+            rtol (float or array, optional): Relative tolerance. Must
+              broadcast against the batch shape of ``a``. Default:
+              ``max(M, N) * eps`` for an ``(M, N)`` matrix.
+            stream (Stream, optional): Stream or device.
+
+        Returns:
+            array: The rank of each matrix.
       )pbdoc");
 
   // Array API standard aliases (https://data-apis.org/array-api/latest/).
