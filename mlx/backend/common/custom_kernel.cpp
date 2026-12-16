@@ -211,19 +211,21 @@ std::string template_arguments_hash(
   hash.reserve(512);
 
   for (const auto& [name, arg] : template_args) {
+    hash += "_";
+    hash += std::to_string(name.size());
+    hash += "_";
+    hash += name;
     if (std::holds_alternative<int>(arg)) {
       std::string number = std::to_string(std::get<int>(arg));
-      for (char& c : number) {
-        if (c == '-') {
-          c = '_';
-        }
+      if (number[0] == '-') {
+        number[0] = 'm';
       }
-      hash += "_";
+      hash += "_i";
       hash += number;
     } else if (std::holds_alternative<bool>(arg)) {
-      hash += (std::get<bool>(arg)) ? "_t" : "_f";
+      hash += std::get<bool>(arg) ? "_t" : "_f";
     } else if (std::holds_alternative<Dtype>(arg)) {
-      hash += "_";
+      hash += "_d";
       hash += get_type_string(std::get<Dtype>(arg));
     }
   }

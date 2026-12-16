@@ -1574,6 +1574,95 @@ class TestFast(mlx_tests.MLXTestCase):
                 )
                 self.assertTrue(mx.array_equal(out, expected))
 
+    @unittest.skipIf(not mx.is_available(mx.gpu), "No GPU available")
+    def test_custom_kernel_template_arg_names(self):
+        if mx.metal.is_available():
+            elem = "uint elem = thread_position_in_grid.x;"
+            const_qual = "constant "
+            custom_kernel = mx.fast.metal_kernel
+        elif mx.cuda.is_available():
+            elem = "auto elem = cooperative_groups::this_grid().thread_rank();"
+            const_qual = ""
+            custom_kernel = mx.fast.cuda_kernel
+
+        kernel = custom_kernel(
+            name="template_arg_names",
+            input_names=["inp"],
+            output_names=["out"],
+            source=f"""
+                {elem}
+                out[elem] = inp[elem] * T(A) - T(B);
+            """,
+        )
+        x = mx.ones((4,), dtype=mx.float32)
+        first = kernel(
+            inputs=[x],
+            template=[("T", mx.float32), ("A", 2), ("B", 1)],
+            grid=(4, 1, 1),
+            threadgroup=(4, 1, 1),
+            output_shapes=[(4,)],
+            output_dtypes=[mx.float32],
+            stream=mx.gpu,
+        )[0]
+        second = kernel(
+            inputs=[x],
+            template=[("T", mx.float32), ("B", 2), ("A", 1)],
+            grid=(4, 1, 1),
+            threadgroup=(4, 1, 1),
+            output_shapes=[(4,)],
+            output_dtypes=[mx.float32],
+            stream=mx.gpu,
+        )[0]
+        mx.eval(first, second)
+        self.assertTrue(mx.array_equal(first, mx.ones((4,), dtype=mx.float32)))
+        self.assertTrue(mx.array_equal(second, mx.full((4,), -1.0, dtype=mx.float32)))
+
+        # Distinct names whose flat name+value concatenation could collide
+        header = f"""
+            {const_qual}constexpr int A = 0;
+            {const_qual}constexpr int A_1 = 0;
+            {const_qual}constexpr int A_ = 0;
+            {const_qual}constexpr int N = 0;
+            {const_qual}constexpr int M = 0;
+        """
+        boundary = custom_kernel(
+            name="template_arg_name_boundaries",
+            input_names=["inp"],
+            output_names=["out"],
+            header=header,
+            source=f"""
+                {elem}
+                out[elem] = (
+                    inp[elem] + A + A_1 * 100 + A_ * 10000
+                    + N * 1000 + M * 100000
+                );
+            """,
+        )
+        z = mx.zeros((4,), dtype=mx.int32)
+        cases = [
+            ([("A", 12)], 12),
+            ([("A_1", 2)], 200),
+            ([("A", -1)], -1),
+            ([("A_", 1)], 10000),
+            ([("N", 4)], 4000),
+            ([("M", 4)], 400000),
+        ]
+        outs = [
+            boundary(
+                inputs=[z],
+                template=tmpl,
+                grid=(4, 1, 1),
+                threadgroup=(4, 1, 1),
+                output_shapes=[(4,)],
+                output_dtypes=[mx.int32],
+                stream=mx.gpu,
+            )[0]
+            for tmpl, _ in cases
+        ]
+        mx.eval(*outs)
+        for (_, expected), out in zip(cases, outs):
+            self.assertEqual(out.tolist(), [expected] * 4)
+
     @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
     def test_custom_function_metal_kernel_vmap_jvp(self):
         kernel = mx.fast.metal_kernel(
