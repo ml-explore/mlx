@@ -47,6 +47,34 @@ class TestCompile(mlx_tests.MLXTestCase):
         self.assertEqual(out.dtype, mx.int32)
         self.assertTrue(mx.array_equal(out, mx.array([2, 4])))
 
+    def test_cse_merge_masked_element_regression(self):
+        # Regression test for https://github.com/ml-explore/mlx/issues/5139:
+        # try_merge can swap its arguments and mask the outer loop element;
+        # merging into the already-masked element corrupted parents_map and
+        # crashed mx.compile with unordered_map::at.
+        def with_stop_gradient(x, w):
+            y = x * 2.0
+            s = mx.stop_gradient(y)
+            a = mx.sin(s)
+            b = mx.sin(y)
+            c = mx.sin(s)
+            return (a + b) + (c @ w)
+
+        def cse_reorder(x, w):
+            y1 = mx.exp(x)
+            y2 = mx.exp(x)
+            d = mx.cos(y1)
+            a = mx.sin(y2)
+            b = mx.sin(y1)
+            c = mx.sin(y2)
+            return (d + a + b) + (c @ w)
+
+        x = mx.ones((2, 2))
+        w = mx.ones((2, 2))
+        for fun in (with_stop_gradient, cse_reorder):
+            out = mx.compile(fun)(x, w)
+            self.assertTrue(mx.allclose(out, fun(x, w)))
+
     def test_compile_sigmoid_matches_eager(self):
         # Regression test: `Sigmoid` spelled an unqualified `metal::exp`, which
         # the prebuilt metallib (-fno-fast-math) resolves to the precise

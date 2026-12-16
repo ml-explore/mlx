@@ -192,6 +192,13 @@ void compile_simplify(
           std::vector<bool> mask(N, false);
 
           auto try_merge = [&](int dst_idx, int src_idx) {
+            // A previous merge may have masked either element (the swap
+            // below can mask the caller's dst); never merge into or out of
+            // a masked index, or the dead element gets revived and
+            // parents_map ends up corrupted.
+            if (mask[dst_idx] || mask[src_idx]) {
+              return;
+            }
             if (tape_order[parents->second[src_idx].first.id()] <
                 tape_order[parents->second[dst_idx].first.id()]) {
               std::swap(src_idx, dst_idx);
@@ -240,6 +247,11 @@ void compile_simplify(
                     continue;
                   }
                   try_merge(group[i], group[j]);
+                  if (mask[group[i]]) {
+                    // The merge masked the outer element (try_merge can
+                    // swap); stop merging into the dead index this pass.
+                    break;
+                  }
                 }
               }
             }
@@ -253,6 +265,10 @@ void compile_simplify(
                   continue;
                 }
                 try_merge(i, j);
+                if (mask[i]) {
+                  // Same as above: the outer element died mid-loop.
+                  break;
+                }
               }
             }
           }
