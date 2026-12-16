@@ -1,5 +1,9 @@
 # Copyright © 2023 Apple Inc.
 
+import os
+import subprocess
+import sys
+import textwrap
 import unittest
 
 import mlx.core as mx
@@ -338,6 +342,31 @@ class TestEval(mlx_tests.MLXTestCase):
         self.assertTrue(mx.array_equal(p, mx.array([[0, 1, 2], [0, 1, 2]])))
         self.assertEqual(lower.shape, (2, 3, 0))
         self.assertEqual(upper.shape, (2, 0, 0))
+
+    @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
+    def test_gpu_output_read_on_other_stream_lifetime(self):
+        # The Metal debug layer fails if x is released before the command
+        # buffer that writes it completes.
+        code = textwrap.dedent(
+            """
+            import mlx.core as mx
+
+            mx.set_cache_limit(0)
+            for _ in range(20):
+                x = mx.ones((8000,))
+                y = mx.add(x, 1, stream=mx.cpu)
+                mx.eval(y)
+            """
+        )
+        env = dict(os.environ, MTL_DEBUG_LAYER="1", MTL_DEBUG_LAYER_ERROR_MODE="assert")
+        result = subprocess.run(
+            [sys.executable, "-c", code],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
 
     @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
     def test_custom_kernel_empty_and_nonempty_outputs(self):

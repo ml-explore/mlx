@@ -26,7 +26,7 @@ void new_thread_unsafe_stream(Stream s) {
   encoders.try_emplace(s.index, d, s.index, d.residency_sets());
 }
 
-void eval(array& arr) {
+void eval(array& arr, bool needs_fence) {
   auto pool = metal::new_scoped_memory_pool();
   auto s = arr.primitive().stream();
   auto& encoder = metal::get_command_encoder(s);
@@ -69,14 +69,25 @@ void eval(array& arr) {
   encoder.verify_graph(arr.primitive().name(), arr.inputs(), outputs);
 #endif
 
+  // Retain the raw buffer of output when it is passed to another stream, see
+  // test_gpu_output_read_on_other_stream_lifetime for the test case.
+  NS::SharedPtr<MTL::Buffer> buf;
+  if (needs_fence) {
+    if (auto* ptr = arr.buffer().ptr(); ptr) {
+      buf = NS::RetainPtr(static_cast<MTL::Buffer*>(ptr));
+    }
+  }
+
   if (encoder.needs_commit()) {
     encoder.end_encoding();
     auto active = std::make_shared<scheduler::ActiveTask>(s);
-    encoder.commit(
-        [active, buffers = std::move(buffers)]() { active->done(); });
+    encoder.commit([active,
+                    buffers = std::move(buffers),
+                    buf = std::move(buf)]() { active->done(); });
   } else {
     command_buffer->addCompletedHandler(
-        [buffers = std::move(buffers)](MTL::CommandBuffer* cbuf) {});
+        [buffers = std::move(buffers),
+         buf = std::move(buf)](MTL::CommandBuffer* cbuf) {});
   }
 }
 

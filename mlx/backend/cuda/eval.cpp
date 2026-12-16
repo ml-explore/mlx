@@ -42,7 +42,7 @@ void new_thread_unsafe_stream(Stream s) {
   encoders.try_emplace(s.index, d);
 }
 
-void eval(array& arr) {
+void eval(array& arr, bool needs_fence) {
   nvtx3::scoped_range r("gpu::eval");
   // Ensure CUDA context is active on this thread. Required when MLX is called
   // from threads that have not yet established a CUDA context (e.g. thread

@@ -336,7 +336,7 @@ array eval_impl(std::vector<array> outputs, bool async) {
       }
 
       if (arr.primitive().device() == Device::gpu) {
-        gpu::eval(arr);
+        gpu::eval(arr, needs_fence.contains(arr.id()));
       } else {
         cpu::eval(arr);
       }
