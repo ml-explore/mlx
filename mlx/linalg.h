@@ -87,6 +87,8 @@ inline std::vector<array> svd(const array& a, StreamOrDevice s = {}) {
   return svd(a, true, s);
 }
 
+MLX_API array svdvals(const array& a, StreamOrDevice s = {});
+
 MLX_API array inv(const array& a, StreamOrDevice s = {});
 
 MLX_API array

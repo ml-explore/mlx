@@ -1210,6 +1210,45 @@ class TestLinalg(mlx_tests.MLXTestCase):
 
         self.assertTrue(np.allclose(mx.trace(a), np.trace(np.asarray(a))))
 
+    def test_svdvals(self):
+        np.random.seed(0)
+        for shape in [(4, 3), (3, 4), (4, 4), (2, 3, 4), (2, 2, 4, 3)]:
+            for dtype_mx, dtype_np, tol in [
+                (mx.float32, np.float32, 1e-4),
+                (mx.complex64, np.complex64, 1e-4),
+            ]:
+                with self.subTest(shape=shape, dtype=dtype_mx):
+                    if dtype_np == np.complex64:
+                        a_np = (
+                            np.random.randn(*shape) + 1j * np.random.randn(*shape)
+                        ).astype(dtype_np)
+                    else:
+                        a_np = np.random.randn(*shape).astype(dtype_np)
+                    a_mx = mx.array(a_np)
+                    s_mx = mx.linalg.svdvals(a_mx, stream=mx.cpu)
+                    s_np = np.linalg.svd(a_np, compute_uv=False)
+                    self.assertEqual(s_mx.dtype, mx.float32)
+                    self.assertEqual(s_mx.shape, s_np.shape)
+                    self.assertTrue(np.allclose(s_mx, s_np, rtol=tol, atol=tol))
+                    s_svd = mx.linalg.svd(a_mx, compute_uv=False, stream=mx.cpu)
+                    self.assertTrue(mx.allclose(s_mx, s_svd, rtol=1e-6, atol=1e-6))
+
+        # Zero-size matrices
+        for shape in [(0, 0), (0, 3), (3, 0), (2, 0, 3), (0, 3, 4)]:
+            a_np = np.zeros(shape, dtype=np.float32)
+            s_mx = mx.linalg.svdvals(mx.array(a_np), stream=mx.cpu)
+            s_np = np.linalg.svd(a_np, compute_uv=False)
+            self.assertEqual(s_mx.shape, s_np.shape)
+            self.assertEqual(s_mx.dtype, mx.float32)
+
+        # Positional-only input argument
+        with self.assertRaises(TypeError):
+            mx.linalg.svdvals(a=mx.eye(2), stream=mx.cpu)
+
+        # Error: < 2D
+        with self.assertRaises(ValueError):
+            mx.linalg.svdvals(mx.array([1.0, 2.0]), stream=mx.cpu)
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()

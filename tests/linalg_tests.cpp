@@ -800,3 +800,48 @@ TEST_CASE("[mlx.core.linalg.vector_norm]") {
         vector_norm(array(0.0f), 0.0).item<float>(), doctest::Approx(0.0f));
   }
 }
+
+TEST_CASE("[mlx.core.linalg.svdvals]") {
+  // 2D rectangular matrix matches svd(..., compute_uv=false)
+  {
+    array a = reshape(arange(1, 13, float32), {4, 3});
+    auto s = svdvals(a, Device::cpu);
+    auto expected = svd(a, false, Device::cpu).at(0);
+    CHECK_EQ(s.shape(), Shape{3});
+    CHECK_EQ(s.dtype(), float32);
+    CHECK(allclose(s, expected).item<bool>());
+  }
+
+  // Batched 3D matrices
+  {
+    array a = reshape(arange(1, 25, float32), {2, 3, 4});
+    auto s = svdvals(a, Device::cpu);
+    auto expected = svd(a, false, Device::cpu).at(0);
+    CHECK_EQ(s.shape(), Shape{2, 3});
+    CHECK(allclose(s, expected).item<bool>());
+  }
+
+  // complex64 -> float32
+  {
+    array a = array(
+        {complex64_t{3.0f, 0.0f},
+         complex64_t{0.0f, 0.0f},
+         complex64_t{0.0f, 0.0f},
+         complex64_t{0.0f, 4.0f}},
+        {2, 2});
+    auto s = svdvals(a, Device::cpu);
+    CHECK_EQ(s.dtype(), float32);
+    CHECK(allclose(s, array({4.0f, 3.0f})).item<bool>());
+  }
+
+  // Zero-size matrices
+  {
+    auto s = svdvals(zeros({2, 0, 3}, float32), Device::cpu);
+    CHECK_EQ(s.shape(), Shape{2, 0});
+    CHECK_EQ(s.dtype(), float32);
+  }
+
+  // Invalid rank (< 2D)
+  CHECK_THROWS_AS(
+      svdvals(array({1.0f, 2.0f}), Device::cpu), std::invalid_argument);
+}

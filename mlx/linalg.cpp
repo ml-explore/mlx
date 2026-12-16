@@ -324,6 +324,10 @@ svd(const array& a, bool compute_uv, StreamOrDevice s /* = {} */) {
       {a});
 }
 
+array svdvals(const array& a, StreamOrDevice s /* = {} */) {
+  return svd(a, /* compute_uv = */ false, s).at(0);
+}
+
 array inv_impl(const array& a, bool tri, bool upper, StreamOrDevice s) {
   check_cpu_stream(s, "[linalg::inv]");
   check_float(a.dtype(), "[linalg::inv]");
