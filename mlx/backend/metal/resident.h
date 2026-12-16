@@ -5,6 +5,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstdint>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <thread>
@@ -82,9 +83,14 @@ class ResidencySets {
   // https://developer.apple.com/metal/Metal-Feature-Set-Tables.pdf
   static constexpr uint32_t kMaxSets = 32;
 
+  // Residency set methods are not thread-safe. Every call on a set holds its
+  // own mutex, so the refresh thread can request residency for one set
+  // without mtx_ while the other sets stay usable. Take mtx_ before a set's
+  // mutex, never the reverse.
   struct Set {
     NS::SharedPtr<MTL::ResidencySet> set;
     size_t size{0};
+    std::mutex mtx;
   };
 
   // The set an allocation lives in and the size it was inserted with. Sizes
@@ -98,11 +104,13 @@ class ResidencySets {
   // The following all require mtx_. add_set_locked reports whether the driver
   // gave us a set; the new set is the last one. add_to_set_locked returns the
   // set it used. Neither it nor remove_from_set_locked commits, so a bulk
-  // resize costs one commit per set instead of one per allocation.
+  // resize costs one commit per set instead of one per allocation;
+  // commit_locked does that.
   bool add_set_locked(std::string* error = nullptr);
   uint32_t choose_set_locked(size_t bytes);
   uint32_t add_to_set_locked(const MTL::Allocation* buf, Placement& at);
   void remove_from_set_locked(const MTL::Allocation* buf, Placement& at);
+  void commit_locked(uint32_t idx);
 
   MTL::Device* device_{nullptr};
   bool enabled_{false};
@@ -112,8 +120,9 @@ class ResidencySets {
   size_t capacity_{0};
   size_t total_wired_{0};
 
-  // Sets indexed by id. Append-only, so ids stay valid and dense.
-  std::vector<Set> sets_;
+  // Sets indexed by id. Append-only, so ids stay valid and dense. Each set is
+  // shared so the refresh thread can hold it without mtx_.
+  std::vector<std::shared_ptr<Set>> sets_;
   // Every tracked allocation, wired or not.
   std::unordered_map<const MTL::Allocation*, Placement> buf_to_set_;
 

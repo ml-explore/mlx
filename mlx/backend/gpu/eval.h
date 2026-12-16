@@ -13,7 +13,7 @@ namespace mlx::core::gpu {
 void init();
 void new_stream(Stream s);
 void new_thread_unsafe_stream(Stream s);
-void eval(array& arr);
+void eval(array& arr, bool needs_fence);
 void finalize(Stream s);
 void synchronize(Stream s);
 void clear_streams();

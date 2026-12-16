@@ -1746,6 +1746,53 @@ class TestArray(mlx_tests.MLXTestCase):
         a[:, None, 0] = mx.ones((2,))
         a[:, None, 0] = mx.ones((1, 2))
 
+    def test_setitem_scalar_and_array_index(self):
+        # Ints next to arrays are advanced indices, as in NumPy
+        a1 = np.array([0, 2])
+        a2 = np.array([[1], [3]])
+        cases = [
+            (1, slice(0, 2), a1),
+            (-1, slice(None), a2),
+            (slice(0, 2), a1, slice(None), 1),
+            (slice(0, 2), 1, None, a2),
+            (a2, slice(None), 1, None),
+            (None, a1, slice(None), -2),
+            (a1, slice(None, None, 2), 1),
+            (1, slice(None, None, -1), a1, 2),
+            (a1, slice(1, None), a2),
+            (a1, slice(0, 2), 0, slice(None)),
+            (1, slice(None), a1, slice(1, 3)),
+            (a1, slice(None), a2, slice(None)),
+            (1, a1, slice(None)),
+            (slice(None), 1, a1),
+            (a1, 1, slice(None, None, 2)),
+            (a1, None, slice(None)),
+            (slice(0, 2), a1, None),
+            (np.int64(1), slice(None), a1),
+        ]
+        base = np.arange(4 * 5 * 6 * 7, dtype=np.float32).reshape(4, 5, 6, 7)
+        for idx_np in cases:
+            idx_mx = tuple(
+                mx.array(i) if isinstance(i, np.ndarray) else i for i in idx_np
+            )
+            with self.subTest(idx=idx_np):
+                expected = base[idx_np]
+                self.assertTrue(np.array_equal(mx.array(base)[idx_mx], expected))
+
+                val = np.arange(expected.size, dtype=np.float32) + 1000
+                val = val.reshape(expected.shape)
+
+                a_np = base.copy()
+                a_np[idx_np] = val
+                a_mx = mx.array(base)
+                a_mx[idx_mx] = mx.array(val)
+                self.assertTrue(np.array_equal(a_mx, a_np))
+
+                a_np = base.copy()
+                a_np[idx_np] += val
+                a_mx = mx.array(base).at[idx_mx].add(mx.array(val))
+                self.assertTrue(np.array_equal(a_mx, a_np))
+
     def test_array_at(self):
         a = mx.array(1)
         with self.assertRaises(ValueError):

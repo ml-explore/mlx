@@ -4,6 +4,7 @@
 
 #include "mlx/backend/metal/kernels/complex.h"
 #include "mlx/backend/metal/kernels/fft/radix.h"
+#include "mlx/backend/metal/kernels/utils.h"
 
 /* FFT helpers for reading and writing from/to device memory.
 
@@ -327,6 +328,24 @@ struct ReadWriter {
       }
     }
   }
+
+  METAL_FUNC void load_general(
+      constant const int* shape,
+      constant const int64_t* strides,
+      int ndim) const thread {
+    int64_t el = elem.x * grid.y + elem.y;
+    int64_t batch_idx = elem_to_loc(el, shape, strides, ndim);
+    int64_t stride = strides[ndim];
+    threadgroup complex_T* seq_buf = buf + elem.y * n;
+
+    short m = grid.z;
+    short fft_idx = elem.z;
+
+    for (int e = 0; e < elems_per_thread; e++) {
+      int index = metal::min(fft_idx + e * m, n - 1);
+      seq_buf[index] = post_in(in[batch_idx + index * stride]);
+    }
+  }
 };
 
 // Packed RFFT/IRFFT remains float-specific. This generic foundation covers
@@ -568,8 +587,9 @@ METAL_FUNC void ReadWriter<float2, float>::load_padded(
     float2 x = in[batch_idx + index];
     float2 y = in[batch_idx + index + next_in];
     if (index < length_over_2) {
+      bool first_val = index == 0;
       bool last_val = length % 2 == 0 && index == length_over_2 - 1;
-      if (last_val) {
+      if (first_val || last_val) {
         x = float2(x.x, 0);
         y = float2(y.x, 0);
       }
@@ -708,5 +728,77 @@ ReadWriter<float2, float, /*step=*/1, /*real=*/true>::write_strided(
   for (int e = 0; e < elems_per_thread; e++) {
     out[strided_device_idx + e * stride] =
         pre_out(buf[strided_shared_idx + e], overall_n).x;
+  }
+}
+
+template <>
+METAL_FUNC void ReadWriter<float, float2>::load_general(
+    constant const int* shape,
+    constant const int64_t* strides,
+    int ndim) const thread {
+  int grid_index = elem.x * grid.y + elem.y;
+  int64_t batch_idx =
+      elem_to_loc(int64_t(grid_index * 2), shape, strides, ndim);
+  int64_t stride = strides[ndim];
+  threadgroup float2* seq_buf = buf + elem.y * n;
+
+  // No out of bounds accesses on odd batch sizes
+  int next_grid_in = grid_index * 2 + 1;
+  int64_t next_in = batch_size % 2 == 1 && (grid_index * 2) == (batch_size - 1)
+      ? 0
+      : elem_to_loc(int64_t(next_grid_in), shape, strides, ndim) - batch_idx;
+
+  short m = grid.z;
+  short fft_idx = elem.z;
+
+  for (int e = 0; e < elems_per_thread; e++) {
+    int index = metal::min(fft_idx + e * m, n - 1);
+    seq_buf[index].x = in[batch_idx + index * stride];
+    seq_buf[index].y = in[batch_idx + index * stride + next_in];
+  }
+}
+
+template <>
+METAL_FUNC void ReadWriter<float2, float>::load_general(
+    constant const int* shape,
+    constant const int64_t* strides,
+    int ndim) const thread {
+  short n_over_2 = (n / 2) + 1;
+  int grid_index = elem.x * grid.y + elem.y;
+  int64_t batch_idx =
+      elem_to_loc(int64_t(grid_index * 2), shape, strides, ndim);
+  int64_t stride = strides[ndim];
+  threadgroup float2* seq_buf = buf + elem.y * n;
+
+  // No out of bounds accesses on odd batch sizes
+  int next_grid_in = grid_index * 2 + 1;
+  int64_t next_in = batch_size % 2 == 1 && (grid_index * 2) == (batch_size - 1)
+      ? 0
+      : elem_to_loc(int64_t(next_grid_in), shape, strides, ndim) - batch_idx;
+
+  short m = grid.z;
+  short fft_idx = elem.z;
+
+  float2 conj = {1, -1};
+  float2 plus_j = {0, 1};
+
+  for (int t = 0; t < elems_per_thread / 2 + 1; t++) {
+    int index = metal::min(fft_idx + t * m, n_over_2 - 1);
+    float2 x = in[batch_idx + index * stride];
+    float2 y = in[batch_idx + index * stride + next_in];
+    // NumPy forces first input to be real
+    bool first_val = index == 0;
+    // NumPy forces last input on even irffts to be real
+    bool last_val = n % 2 == 0 && index == n_over_2 - 1;
+    if (first_val || last_val) {
+      x = float2(x.x, 0);
+      y = float2(y.x, 0);
+    }
+    seq_buf[index] = x + complex_mul<float>(y, plus_j);
+    seq_buf[index].y = -seq_buf[index].y;
+    if (index > 0 && !last_val) {
+      seq_buf[n - index] = (x * conj) + complex_mul<float>(y * conj, plus_j);
+      seq_buf[n - index].y = -seq_buf[n - index].y;
+    }
   }
 }
