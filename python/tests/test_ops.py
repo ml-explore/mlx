@@ -2787,6 +2787,13 @@ class TestOps(mlx_tests.MLXTestCase):
         expected = mx.array([bf_max, 6.9, 0.0, -bf_max]).astype(mx.bfloat16)
         self.assertTrue(mx.array_equal(out_mx, expected))
 
+        # float64 (CPU only)
+        a = mx.array([float("nan"), float("inf"), -float("inf"), 1.5], dtype=mx.float64)
+        out = mx.nan_to_num(a, stream=mx.cpu)
+        self.assertEqual(out.dtype, mx.float64)
+        expected = np.nan_to_num(np.array(a.tolist(), dtype=np.float64))
+        self.assertTrue(np.array_equal(np.array(out.tolist()), expected))
+
     def test_pad_reflect_symmetric(self):
         # mx.pad reflect/symmetric must match numpy.pad exactly. Covers
         # in-bounds, multi-reflect (pad larger than the axis, exercising the
