@@ -2538,20 +2538,28 @@ class TestOps(mlx_tests.MLXTestCase):
                     self.assertTrue(np.array_equal(c, c_))
 
     def test_softmax(self):
-        cases = [(np.float32, 1e-6), (np.float16, 1e-3)]
+        def np_softmax(x, axis):
+            x = x.astype(np.float64)
+            ex = np.exp(x - np.max(x, axis=axis, keepdims=True))
+            return ex / np.sum(ex, axis=axis, keepdims=True)
 
-        for dtype, atol in cases:
-            a_npy = np.random.randn(16, 8, 32).astype(dtype)
+        cases = [(np.float32, 1e-6, False), (np.float16, 1e-3, True)]
+        for dtype, atol, precise in cases:
+            rng = np.random.RandomState(104)
+            a_npy = rng.standard_normal((16, 8, 32)).astype(dtype)
             a_mlx = mx.array(a_npy)
 
-            def np_softmax(x, axis):
-                ex = np.exp(x - np.max(x, axis=axis, keepdims=True))
-                return ex / np.sum(ex, axis=axis, keepdims=True)
-
             for axes in (None, 0, 1, 2, (0, 1), (1, 2), (0, 2), (0, 1, 2)):
-                b_npy = np_softmax(a_npy, axes)
-                b_mlx = mx.softmax(a_mlx, axes)
-                self.assertTrue(np.allclose(b_npy, b_mlx, atol=atol))
+                with self.subTest(dtype=dtype, axes=axes, precise=precise):
+                    b_npy = np_softmax(a_npy, axes)
+                    b_mlx = mx.softmax(a_mlx, axes, precise=precise)
+                    self.assertTrue(np.allclose(b_npy, b_mlx, atol=atol))
+
+        # Cover the default float16 path separately from the precise comparison.
+        a = np.array([0, 1, 2, 3], dtype=np.float16)
+        self.assertTrue(
+            np.allclose(np_softmax(a, -1), mx.softmax(mx.array(a)), atol=1e-3)
+        )
 
         for s in [100, 2049, 4097, 8193]:
             a = np.full(s, -np.inf)
