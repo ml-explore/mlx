@@ -10,6 +10,8 @@
 #include "mlx/scheduler.h"
 #include "mlx/utils.h"
 
+#include <memory>
+
 #include <nvtx3/nvtx3.hpp>
 
 namespace mlx::core::gpu {
@@ -56,6 +58,11 @@ void eval(array& arr) {
     }
     arr.primitive().eval_gpu(arr.inputs(), outputs);
   }
+  // The kernel is queued, so a later failure must not run it again.
+  arr.set_status(array::Status::evaluated);
+  for (auto& sib : arr.siblings()) {
+    sib.set_status(array::Status::evaluated);
+  }
 
   auto& stream = arr.primitive().stream();
   auto& encoder = cu::get_command_encoder(stream);
@@ -75,9 +82,8 @@ void eval(array& arr) {
 #endif
 
   if (encoder.needs_commit()) {
-    scheduler::notify_new_task(stream);
-    encoder.add_completed_handler(
-        [stream]() { scheduler::notify_task_completion(stream); });
+    auto active = std::make_shared<scheduler::ActiveTask>(stream);
+    encoder.add_completed_handler([active]() { active->done(); });
     encoder.commit();
   }
 }
