@@ -837,7 +837,7 @@ TEST_CASE("test matrix_power") {
 
   // Non-square throws
   CHECK_THROWS(
-      matrix_power(array({1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f}, {2, 3}), 2));
+      matrix_power(array({1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f}, {2, 3}), 1));
 
   // Unsupported types throw
   CHECK_THROWS(matrix_power(array({1, 0, 0, 1}, {2, 2}), 1));
