@@ -368,7 +368,7 @@ void init_linalg(nb::module_& parent_module) {
       nb::sig(
           "def cholesky_inv(a: array, upper: bool = False, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
-        Compute the inverse of a real symmetric positive semi-definite matrix using it's Cholesky decomposition.
+        Compute the inverse of a real symmetric positive semi-definite matrix using its Cholesky decomposition.
 
         Let :math:`\mathbf{A}` be a real symmetric positive semi-definite matrix and :math:`\mathbf{L}` its Cholesky decomposition such that:
 
@@ -389,8 +389,8 @@ void init_linalg(nb::module_& parent_module) {
         Args:
             a (array): Input array. This is the Cholesky factor
               :math:`\mathbf{L}`, not :math:`\mathbf{A}` itself.
-            upper (bool, optional): If ``True``, return the upper triangular Cholesky factor.
-              If ``False``, return the lower triangular Cholesky factor. Default: ``False``.
+            upper (bool, optional): If ``True``, assumes ``a`` is the upper triangular Cholesky factor.
+              If ``False``, assumes ``a`` is the lower triangular Cholesky factor. Default: ``False``.
             stream (Stream, optional): Stream or device. Defaults to ``None``
               in which case the default stream of the default device is used.
 
