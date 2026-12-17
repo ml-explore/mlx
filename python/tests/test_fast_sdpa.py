@@ -2273,6 +2273,37 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                 q, q, q, scale=1.0, window_size=2, force_fused=True
             )
 
+    def test_sdpa_large_window_size(self):
+        int_max = (1 << 31) - 1
+        for dtype, tol in (
+            (mx.float32, 1e-4),
+            (mx.float16, 1e-2),
+            (mx.bfloat16, 2e-2),
+        ):
+            for qL, kL in ((16, 16), (4, 16)):
+                q = mx.random.normal((1, 2, qL, 64)).astype(dtype)
+                k = mx.random.normal((1, 2, kL, 64)).astype(dtype)
+                v = mx.random.normal((1, 2, kL, 64)).astype(dtype)
+                scale = 64**-0.5
+                for mask in (None, "causal"):
+                    ref = mlx_ref_attn(q, k, v, scale=scale, mask=mask)
+                    for window in (int_max, int_max - 16):
+                        with self.subTest(
+                            dtype=dtype, qL=qL, kL=kL, mask=mask, window=window
+                        ):
+                            out = mx.fast.scaled_dot_product_attention(
+                                q,
+                                k,
+                                v,
+                                scale=scale,
+                                mask=mask,
+                                window_size=window,
+                            )
+                            self.assertTrue(mx.all(mx.isfinite(out)).item())
+                            self.assertTrue(
+                                mx.allclose(ref, out, atol=tol, rtol=tol).item()
+                            )
+
     def test_sdpa_all_masked_row(self):
         for dt in (mx.float32, mx.float16, mx.bfloat16):
             q = mx.ones((1, 4, 1, 64), dtype=dt)
