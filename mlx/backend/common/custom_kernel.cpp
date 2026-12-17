@@ -211,6 +211,8 @@ std::string template_arguments_hash(
   hash.reserve(512);
 
   for (const auto& [name, arg] : template_args) {
+    hash += "_";
+    hash += name;
     if (std::holds_alternative<int>(arg)) {
       std::string number = std::to_string(std::get<int>(arg));
       for (char& c : number) {
