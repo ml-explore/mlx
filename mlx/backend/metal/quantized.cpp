@@ -1138,7 +1138,7 @@ bool use_qmm_int_nax(
     int K,
     int group_size,
     int bits) {
-  if (!config::get("MLX_ENABLE_INT8_QMM", 1) || !metal::is_nax_available() ||
+  if (!config::get("MLX_ENABLE_INT8_QMM", 0) || !metal::is_nax_available() ||
       (bits != 4 && bits != 6 && bits != 8) || (group_size < 64) ||
       (x.dtype() != bfloat16) || (K % 64 != 0) || (N % 64 != 0) ||
       (x.offset() % 16 != 0)) {
