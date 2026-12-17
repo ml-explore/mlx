@@ -1108,6 +1108,9 @@ MLX_API array arctan(const array& a, StreamOrDevice s = {});
 /** Inverse tangent of the ratio of two arrays */
 MLX_API array arctan2(const array& a, const array& b, StreamOrDevice s = {});
 
+/** Element-wise hypotenuse of two arrays */
+MLX_API array hypot(const array& a, const array& b, StreamOrDevice s = {});
+
 /** Hyperbolic Sine of the elements of an array */
 MLX_API array sinh(const array& a, StreamOrDevice s = {});
 

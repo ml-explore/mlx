@@ -3582,6 +3582,18 @@ array arctan2(const array& a, const array& b, StreamOrDevice s /* = {} */) {
       shape, dtype, std::make_shared<ArcTan2>(to_stream(s)), std::move(inputs));
 }
 
+array hypot(const array& a, const array& b, StreamOrDevice s /* = {} */) {
+  if (issubdtype(a.dtype(), complexfloating) ||
+      issubdtype(b.dtype(), complexfloating)) {
+    throw std::invalid_argument("[hypot] Not supported for complex types.");
+  }
+  auto dtype = at_least_float(promote_types(a.dtype(), b.dtype()));
+  auto inputs = broadcast_arrays({astype(a, dtype, s), astype(b, dtype, s)}, s);
+  auto shape = inputs[0].shape();
+  return array(
+      shape, dtype, std::make_shared<Hypot>(to_stream(s)), std::move(inputs));
+}
+
 array sinh(const array& a, StreamOrDevice s /* = {} */) {
   auto dtype = at_least_float(a.dtype());
   auto input = astype(a, dtype, s);
