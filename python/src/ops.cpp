@@ -1205,6 +1205,38 @@ void init_ops(nb::module_& m) {
             array: The inverse tangent of the ratio of ``a`` and ``b``.
       )pbdoc");
   m.def(
+      "hypot",
+      [](const ScalarOrArray& x1_,
+         const ScalarOrArray& x2_,
+         mx::StreamOrDevice s) {
+        auto [x1, x2] = to_arrays(x1_, x2_);
+        return mx::hypot(x1, x2, s);
+      },
+      nb::arg(),
+      nb::arg(),
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      nb::sig(
+          "def hypot(x1: scalar | array, x2: scalar | array, /, *, stream: StreamOrDevice = None) -> array"),
+      R"pbdoc(
+        Element-wise hypotenuse of two arrays.
+
+        Computes ``sqrt(x1**2 + x2**2)`` with numpy-style broadcasting
+        semantics, avoiding intermediate overflow and underflow. Either or both
+        inputs can also be scalars.
+
+        Args:
+            x1 (array or scalar): First input array or scalar.
+            x2 (array or scalar): Second input array or scalar.
+
+        Returns:
+            array: The element-wise hypotenuse of ``x1`` and ``x2``.
+
+        Examples:
+            >>> mx.hypot(mx.array([3.0, 5.0]), mx.array([4.0, 12.0]))
+            array([5, 13], dtype=float32)
+      )pbdoc");
+  m.def(
       "sinh",
       [](const ScalarOrArray& a, mx::StreamOrDevice s) {
         return mx::sinh(to_array(a), s);
