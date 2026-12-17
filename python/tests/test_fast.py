@@ -1082,6 +1082,45 @@ class TestFast(mlx_tests.MLXTestCase):
         self.assertTrue(mx.allclose(out[0], a))
 
     @unittest.skipIf(not mx.is_available(mx.gpu), "No GPU available")
+    def test_custom_kernel_template_names_in_cache_key(self):
+        # Regression test for issues/5157: two calls whose template arguments
+        # carry the same values under different names produce different
+        # template declarations in the generated source, so they must not
+        # share a cached program.
+        if not mx.metal.is_available():
+            self.skipTest("Metal-specific template handling")
+
+        source = """
+            uint elem = thread_position_in_grid.x;
+            out[elem] = inp[elem] * T(A) - T(B);
+        """
+        kernel = mx.fast.metal_kernel(
+            name="affine",
+            input_names=["inp"],
+            output_names=["out"],
+            source=source,
+        )
+        x = mx.ones((4,), dtype=mx.float32)
+        first = kernel(
+            inputs=[x],
+            template=[("T", mx.float32), ("A", 2), ("B", 1)],
+            grid=(4, 1, 1),
+            threadgroup=(4, 1, 1),
+            output_shapes=[(4,)],
+            output_dtypes=[mx.float32],
+        )[0]
+        second = kernel(
+            inputs=[x],
+            template=[("T", mx.float32), ("B", 2), ("A", 1)],
+            grid=(4, 1, 1),
+            threadgroup=(4, 1, 1),
+            output_shapes=[(4,)],
+            output_dtypes=[mx.float32],
+        )[0]
+        self.assertTrue(mx.array_equal(first, mx.array([1.0, 1.0, 1.0, 1.0])))
+        self.assertTrue(mx.array_equal(second, mx.array([-1.0, -1.0, -1.0, -1.0])))
+
+    @unittest.skipIf(not mx.is_available(mx.gpu), "No GPU available")
     def test_custom_kernel_args(self):
         if mx.metal.is_available():
             source = """

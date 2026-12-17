@@ -211,6 +211,11 @@ std::string template_arguments_hash(
   hash.reserve(512);
 
   for (const auto& [name, arg] : template_args) {
+    // The name is part of the generated source's template declaration, so
+    // it is part of the cache key: [A=2, B=1] and [B=2, A=1] produce
+    // different template definitions and must not share a program.
+    hash += "_";
+    hash += name;
     if (std::holds_alternative<int>(arg)) {
       std::string number = std::to_string(std::get<int>(arg));
       for (char& c : number) {
