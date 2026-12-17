@@ -80,6 +80,7 @@ class TestVmap(mlx_tests.MLXTestCase):
             "equal",
             "greater",
             "greater_equal",
+            "hypot",
             "less",
             "less_equal",
             "logaddexp",

@@ -495,6 +495,26 @@ TEST_CASE("test op vjps") {
     CHECK(out.second[1].item<float>() == doctest::Approx(-2.0f / 13.0f));
   }
 
+  // Test hypot
+  {
+    auto out = vjp(
+        [](const std::vector<array>& xs) {
+          return std::vector<array>{hypot(xs[0], xs[1])};
+        },
+        {array(3.0f), array(4.0f)},
+        {array(1.0f)});
+    CHECK(out.second[0].item<float>() == doctest::Approx(0.6f));
+    CHECK(out.second[1].item<float>() == doctest::Approx(0.8f));
+
+    auto jvp_single = jvp(
+        [](const std::vector<array>& xs) {
+          return std::vector<array>{hypot(array(3.0f), xs[0])};
+        },
+        {array(4.0f)},
+        {array(2.0f)});
+    CHECK(jvp_single.second[0].item<float>() == doctest::Approx(1.6f));
+  }
+
   // Test log
   {
     auto out = vjp([](array in) { return log(in); }, array(2.0f), array(1.0f));
@@ -1186,6 +1206,7 @@ TEST_CASE("test jvp from vjp") {
 
     CHECK(compute_derivs(add));
     CHECK(compute_derivs(divide));
+    CHECK(compute_derivs(mlx::core::hypot));
     CHECK(compute_derivs(logaddexp));
     CHECK(compute_derivs(maximum));
     CHECK(compute_derivs(minimum));

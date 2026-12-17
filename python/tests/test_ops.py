@@ -1346,6 +1346,101 @@ class TestOps(mlx_tests.MLXTestCase):
         b = mx.array([0.0])
         self.assertTrue(math.isnan(mx.logaddexp(a, b).item()))
 
+    def test_hypot(self):
+        a = mx.array([3.0, -3.0, -3.0, 0.0, 5.0])
+        b = mx.array([4.0, 4.0, -4.0, 0.0, 12.0])
+        result = mx.hypot(a, b)
+        expected = np.hypot(np.array(a), np.array(b))
+        self.assertTrue(np.allclose(result, expected))
+
+        # Commutativity and sign symmetry
+        self.assertTrue(mx.array_equal(mx.hypot(a, b), mx.hypot(b, a)))
+        self.assertTrue(mx.array_equal(mx.hypot(a, b), mx.hypot(-a, b)))
+        self.assertTrue(mx.array_equal(mx.hypot(a, b), mx.hypot(-a, -b)))
+
+        # Broadcasting (shape and values) and scalars
+        x = mx.array([[3.0], [5.0], [8.0]], dtype=mx.float32)
+        y = mx.array([[4.0, 0.0, 12.0, 15.0]], dtype=mx.float32)
+        rb = mx.hypot(x, y)
+        self.assertEqual(rb.shape, (3, 4))
+        self.assertTrue(np.allclose(rb, np.hypot(np.array(x), np.array(y))))
+        self.assertTrue(np.allclose(mx.hypot(mx.array([3.0]), 4), [5.0]))
+        self.assertTrue(np.allclose(mx.hypot(3, mx.array([4.0])), [5.0]))
+        with self.assertRaises(ValueError):
+            mx.hypot(mx.ones((2, 3)), mx.ones((4, 5)))
+
+        # Dtypes, weak scalar preservation, and value verification
+        for dt, rtol in [(mx.float16, 1e-3), (mx.bfloat16, 1e-2), (mx.float32, 1e-6)]:
+            u = mx.array([3.0, 5.0], dtype=dt)
+            v = mx.array([4.0, 12.0], dtype=dt)
+            r = mx.hypot(u, v)
+            self.assertEqual(r.dtype, dt)
+            self.assertTrue(
+                np.allclose(np.array(r.astype(mx.float32)), [5.0, 13.0], rtol=rtol)
+            )
+            rs = mx.hypot(u, 4.0)
+            self.assertEqual(rs.dtype, dt)
+            self.assertTrue(
+                np.allclose(
+                    np.array(rs.astype(mx.float32)),
+                    [5.0, math.hypot(5.0, 4.0)],
+                    rtol=rtol,
+                )
+            )
+        r64 = mx.hypot(
+            mx.array([3.0], mx.float64), mx.array([4.0], mx.float64), stream=mx.cpu
+        )
+        self.assertEqual(r64.dtype, mx.float64)
+        self.assertTrue(np.allclose(r64, [5.0]))
+        ri = mx.hypot(mx.array([3], mx.int32), mx.array([4], mx.int32))
+        self.assertEqual(ri.dtype, mx.float32)
+        self.assertTrue(np.allclose(ri, [5.0]))
+
+        # Special values and overflow/underflow
+        inf = float("inf")
+        nan = float("nan")
+        a_sp = mx.array([inf, nan, inf, -inf, -0.0, nan, 1e30, 1e-30], dtype=mx.float32)
+        b_sp = mx.array([nan, inf, inf, nan, -0.0, 4.0, 1e30, 1e-30], dtype=mx.float32)
+        r_sp = np.array(mx.hypot(a_sp, b_sp))
+        self.assertTrue(all(math.isinf(r_sp[i]) and r_sp[i] > 0 for i in range(4)))
+        self.assertEqual(r_sp[4], 0.0)
+        self.assertFalse(math.copysign(1.0, r_sp[4]) < 0)
+        self.assertTrue(math.isnan(r_sp[5]))
+        self.assertTrue(
+            np.allclose(
+                r_sp[6:],
+                [math.sqrt(2.0) * 1e30, math.sqrt(2.0) * 1e-30],
+                rtol=1e-5,
+                atol=0,
+            )
+        )
+
+        # FP16 overflow/underflow
+        a_h = mx.array([40000.0, 1e-4], dtype=mx.float16)
+        r_h = np.array(mx.hypot(a_h, a_h).astype(mx.float32))
+        self.assertTrue(
+            np.allclose(
+                r_h,
+                [math.sqrt(2.0) * 40000.0, math.sqrt(2.0) * 1e-4],
+                rtol=2e-3,
+                atol=0,
+            )
+        )
+
+        # Complex is not supported
+        z = mx.array([1 + 2j], dtype=mx.complex64)
+        with self.assertRaises(ValueError):
+            mx.hypot(z, z)
+
+        # Compiled fusion
+        @mx.compile
+        def fused(u, v):
+            return mx.hypot(u, v) + 1.0
+
+        self.assertTrue(
+            np.allclose(fused(mx.array([3.0, 5.0]), mx.array([4.0, 12.0])), [6.0, 14.0])
+        )
+
     def test_log(self):
         a = mx.array([1, 0.5, 10, 100])
         result = mx.log(a)
