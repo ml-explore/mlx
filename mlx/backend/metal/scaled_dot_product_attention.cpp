@@ -713,8 +713,8 @@ int visible_keys(int N, int qL, int window_size, bool do_causal) {
   if (window_size <= 0) {
     return N;
   }
-  int span = do_causal ? window_size : 2 * window_size;
-  return std::min(N, span + qL - 1);
+  int64_t span = do_causal ? int64_t{window_size} : 2 * int64_t{window_size};
+  return static_cast<int>(std::min<int64_t>(N, span + qL - 1));
 }
 
 bool sdpa_vector(

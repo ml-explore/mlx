@@ -146,15 +146,15 @@ template <
 
     kb_min_causal = (q_min / BK);
   } else if (has_window) {
-    int k_max = q_max + window_size - 1;
-    kb_lim = (k_max + BK - 1) / BK;
-    kb_lim = min(params->NK, kb_lim);
+    long k_max = long(q_max) + long(window_size) - 1;
+    long kb_lim_l = (k_max + BK - 1) / BK;
+    kb_lim = int(min(long(params->NK), kb_lim_l));
   }
 
   if (has_window) {
     // The smallest k this block attends to is decided by the window
-    int k_min = max(0, q_min - window_size + 1);
-    kb_start = k_min / BK;
+    long k_min = max(long(0), long(q_min) - long(window_size) + 1);
+    kb_start = int(k_min / BK);
 
     // Move the K and V pointers to the first key block
     K += kb_start * BK * params->K_strides[2];
@@ -162,10 +162,11 @@ template <
 
     // All queries in the block [q_min, q_max) attend to
     // keys [common_k_min, common_k_max)
-    auto common_k_min = max(0, q_max - window_size);
-    auto common_k_max = q_min + window_size;
-    kb_win_lo = (common_k_min + BK - 1) / BK;
-    kb_win_hi = common_k_max / BK;
+    long common_k_min = max(long(0), long(q_max) - long(window_size));
+    long common_k_max =
+        min(long(params->NK) * BK, long(q_min) + long(window_size));
+    kb_win_lo = int((common_k_min + BK - 1) / BK);
+    kb_win_hi = int(common_k_max / BK);
   }
 
   // Prepare threadgroup memory
