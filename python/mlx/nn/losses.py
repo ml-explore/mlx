@@ -530,7 +530,7 @@ def huber_loss(
     abs_errors = mx.abs(errors)
     quadratic = mx.minimum(abs_errors, delta)
     linear = abs_errors - quadratic
-    loss = 0.5 * quadratic**2 + delta * linear
+    loss = (0.5 * quadratic) * quadratic + delta * linear
 
     return _reduce(loss, reduction)
 

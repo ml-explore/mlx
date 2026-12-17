@@ -452,6 +452,13 @@ class TestLosses(mlx_tests.MLXTestCase):
         loss = nn.losses.huber_loss(inputs, targets, reduction="mean")
         self.assertEqual(loss, 0.5)
 
+    def test_huber_loss_float16_overflow(self):
+        inputs = mx.array([-288.0, 320.0, 336.0], dtype=mx.float16)
+        loss = nn.losses.huber_loss(inputs, mx.zeros_like(inputs), delta=320.0)
+        expected = mx.array([41472.0, 51200.0, 56320.0], dtype=mx.float16)
+        self.assertEqual(loss.dtype, inputs.dtype)
+        self.assertTrue(mx.array_equal(loss, expected))
+
     def test_log_cosh_loss(self):
         inputs = mx.ones((2, 4))
         targets = mx.zeros((2, 4))
