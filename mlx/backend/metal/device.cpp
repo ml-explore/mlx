@@ -505,6 +505,7 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
   if (!encoder_) {
     return;
   }
+  wait_in_flight_ = wait_in_flight_ || wait_in_flight;
 
   // Remove temporaries from inputs and outputs.
   for (auto& t : temporaries_) {
@@ -543,7 +544,7 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
     // A spin wait must start after all earlier encoders, as it might block
     // earlier operations to be finished.
     // See https://github.com/ml-explore/mlx/pull/4689
-    if (wait_in_flight) {
+    if (wait_in_flight_) {
       for (auto& [_, fence] : prev_ce_outputs_) {
         if (fence != fence_) {
           done->waiting_on.insert(fence);
@@ -565,6 +566,7 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
 
   encoder_->endEncoding();
   encoder_.reset();
+  wait_in_flight_ = false;
   needs_barrier_ = false;
   concurrent_ = false;
   prev_inputs_.clear();

@@ -7,7 +7,9 @@
 #include <algorithm>
 #include <array>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
+#include <future>
 #include <new>
 #include <span>
 #include <thread>
@@ -438,4 +440,166 @@ TEST_CASE(
       break;
     }
   }
+}
+
+TEST_CASE("retrying a failed eval does not reuse a donated input") {
+  for (auto d : {Device::gpu, Device::cpu}) {
+    bool on_gpu = d == Device::gpu;
+    CAPTURE(on_gpu);
+    for (long n = 1;; ++n) {
+      CAPTURE(n);
+      // Unnamed inputs, so add can write its output into one of them.
+      auto a = add(ones({16}, d), ones({16}, d), d);
+
+      fired = false;
+      countdown = n;
+      try {
+        eval(a);
+      } catch (const std::bad_alloc&) {
+      }
+      countdown = 0;
+      eval(a);
+      CHECK_EQ(sum(a).item<float>(), 32.0f);
+      if (!fired) {
+        break;
+      }
+    }
+  }
+}
+
+namespace {
+
+void scan_eval_for_leaked_tasks(Device device) {
+  // A leaked task never completes, so eval would wait for capacity forever.
+  std::promise<void> finished;
+  auto watchdog = std::thread([done = finished.get_future()]() {
+    if (done.wait_for(std::chrono::seconds(120)) != std::future_status::ready) {
+      std::fprintf(stderr, "eval still waits for capacity after 120s\n");
+      std::_Exit(1);
+    }
+  });
+
+  // Commit after every operation, so each one counts as an active task.
+  auto ops = config::scoped_update({{"MLX_MAX_OPS_PER_BUFFER", 1}});
+  StreamContext ctx(device);
+  auto x = ones({256});
+  eval(x);
+  for (int round = 0; round < 3; ++round) {
+    for (long n = 1;; ++n) {
+      auto y = x;
+      for (int i = 0; i < 10; ++i) {
+        y = exp(negative(add(y, x)));
+      }
+      fired = false;
+      countdown = n;
+      try {
+        eval(y);
+      } catch (const std::bad_alloc&) {
+      }
+      countdown = 0;
+      if (!fired) {
+        break;
+      }
+    }
+  }
+  auto y = x;
+  for (int i = 0; i < 64; ++i) {
+    y = negative(y);
+  }
+  eval(y);
+  finished.set_value();
+  watchdog.join();
+  CHECK_EQ(sum(y).item<float>(), 256.0f);
+}
+
+} // namespace
+
+TEST_CASE("an allocation failure in eval does not leak an active task") {
+  SUBCASE("gpu") {
+    scan_eval_for_leaked_tasks(Device::gpu);
+  }
+  SUBCASE("cpu") {
+    scan_eval_for_leaked_tasks(Device::cpu);
+  }
+}
+
+namespace {
+
+constinit thread_local id spin_encoder = nullptr;
+constinit thread_local int n_spin_encoders = 0;
+constinit thread_local int n_spin_encoders_without_wait = 0;
+constinit IMP original_dispatch = nullptr;
+constinit IMP original_spin_end = nullptr;
+
+void recording_dispatch(id self, SEL sel, MTL::Size grid, MTL::Size group) {
+  if (grid.width == 1 && grid.height == 1 && grid.depth == 1) {
+    spin_encoder = self;
+  }
+  reinterpret_cast<void (*)(id, SEL, MTL::Size, MTL::Size)>(original_dispatch)(
+      self, sel, grid, group);
+}
+
+void recording_spin_end(id self, SEL sel) {
+  if (self == spin_encoder) {
+    spin_encoder = nullptr;
+    ++n_spin_encoders;
+    auto waits = std::span(fence_waits.data(), n_fence_waits);
+    if (std::ranges::none_of(
+            waits, [self](const FenceWait& w) { return w.encoder == self; })) {
+      ++n_spin_encoders_without_wait;
+    }
+  }
+  reinterpret_cast<void (*)(id, SEL)>(original_spin_end)(self, sel);
+}
+
+struct RecordingSpins {
+  RecordingFences fences;
+  Method dispatch;
+  Method end;
+  RecordingSpins() {
+    auto queue = NS::TransferPtr(
+        metal::device(Device::gpu).mtl_device()->newCommandQueue());
+    auto* encoder = queue->commandBuffer()->computeCommandEncoder(
+        MTL::DispatchTypeConcurrent);
+    auto cls = object_getClass(reinterpret_cast<id>(encoder));
+    encoder->endEncoding();
+    dispatch =
+        RecordingFences::find(cls, "dispatchThreads:threadsPerThreadgroup:");
+    end = RecordingFences::find(cls, "endEncoding");
+    original_dispatch = method_setImplementation(
+        dispatch, reinterpret_cast<IMP>(&recording_dispatch));
+    original_spin_end = method_setImplementation(
+        end, reinterpret_cast<IMP>(&recording_spin_end));
+  }
+  ~RecordingSpins() {
+    method_setImplementation(dispatch, original_dispatch);
+    method_setImplementation(end, original_spin_end);
+  }
+};
+
+} // namespace
+
+TEST_CASE("a spin wait retried after a failure still waits for earlier work") {
+  auto fast = config::scoped_update({{"MLX_METAL_FAST_SYNCH", 1}});
+  RecordingSpins recording;
+  for (long n = 1;; ++n) {
+    CAPTURE(n);
+    auto x = exp(ones({256}, Device::gpu), Device::gpu);
+    auto c = exp(ones({256}, Device::cpu), Device::cpu);
+    auto y = add(x, c, Device::gpu);
+
+    fired = false;
+    countdown = n;
+    try {
+      eval(y);
+    } catch (const std::bad_alloc&) {
+    }
+    countdown = 0;
+    synchronize();
+    if (!fired) {
+      break;
+    }
+  }
+  CHECK_GT(n_spin_encoders, 0);
+  CHECK_EQ(n_spin_encoders_without_wait, 0);
 }

@@ -47,6 +47,8 @@ STEEL_CONST int rader_3_steps_ [[function_constant(20)]];
 STEEL_CONST int rader_2_steps_ [[function_constant(21)]];
 STEEL_CONST bool use_bluestein_twiddle_table_ [[function_constant(22)]];
 
+STEEL_CONST bool do_strided_load [[function_constant(50)]];
+
 // Generate the compact radix-8 Stockham twiddle table used by the fused
 // 4096-point Bluestein convolution. The first p=1 stage needs no twiddles;
 // the remaining stages contribute 8, 64, and 512 entries.
@@ -247,8 +249,14 @@ template <int tg_mem_size, typename in_T, typename out_T>
 [[kernel]] void fft(
     const device in_T* in [[buffer(0)]],
     device out_T* out [[buffer(1)]],
-    constant const int& n,
-    constant const int& batch_size,
+    constant const int& n [[buffer(2)]],
+    constant const int& batch_size [[buffer(3)]],
+    constant const int& batch_ndim
+    [[buffer(8), function_constant(do_strided_load)]],
+    constant const int* batch_shape
+    [[buffer(9), function_constant(do_strided_load)]],
+    constant const int64_t* in_strides
+    [[buffer(10), function_constant(do_strided_load)]],
     uint3 elem [[thread_position_in_grid]],
     uint3 grid [[threads_per_grid]]) {
   using scalar_T = typename FFTIOTypeTraits<in_T, out_T>::scalar_T;
@@ -268,7 +276,12 @@ template <int tg_mem_size, typename in_T, typename out_T>
   if (read_writer.out_of_bounds()) {
     return;
   };
-  read_writer.load();
+
+  if (do_strided_load) {
+    read_writer.load_general(batch_shape, in_strides, batch_ndim);
+  } else {
+    read_writer.load();
+  }
 
   threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -291,9 +304,15 @@ template <int tg_mem_size, typename in_T, typename out_T>
         raders_b_q [[buffer(2)]],
     const device short* raders_g_q [[buffer(3)]],
     const device short* raders_g_minus_q [[buffer(4)]],
-    constant const int& n,
-    constant const int& batch_size,
-    constant const int& rader_n,
+    constant const int& n [[buffer(5)]],
+    constant const int& batch_size [[buffer(6)]],
+    constant const int& rader_n [[buffer(7)]],
+    constant const int& batch_ndim
+    [[buffer(8), function_constant(do_strided_load)]],
+    constant const int* batch_shape
+    [[buffer(9), function_constant(do_strided_load)]],
+    constant const int64_t* in_strides
+    [[buffer(10), function_constant(do_strided_load)]],
     uint3 elem [[thread_position_in_grid]],
     uint3 grid [[threads_per_grid]]) {
   using scalar_T = typename FFTIOTypeTraits<in_T, out_T>::scalar_T;
@@ -336,7 +355,12 @@ template <int tg_mem_size, typename in_T, typename out_T>
   if (read_writer.out_of_bounds()) {
     return;
   };
-  read_writer.load();
+
+  if (do_strided_load) {
+    read_writer.load_general(batch_shape, in_strides, batch_ndim);
+  } else {
+    read_writer.load();
+  }
 
   threadgroup_barrier(mem_flags::mem_threadgroup);
 

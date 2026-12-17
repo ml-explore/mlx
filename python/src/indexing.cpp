@@ -1,6 +1,7 @@
 // Copyright © 2023-2024 Apple Inc.
 #include <nanobind/ndarray.h>
 
+#include <algorithm>
 #include <numeric>
 #include <optional>
 #include <sstream>
@@ -303,6 +304,17 @@ auto mlx_expand_ellipsis(const mx::Shape& shape, const nb::tuple& entries) {
   return std::make_pair(non_none_indices, indices);
 }
 
+bool is_advanced_index(const nb::object& obj) {
+  return nb::isinstance<mx::array>(obj) || is_index_scalar(obj);
+}
+
+// NumPy puts the advanced index dims first if they are not adjacent
+bool advanced_indices_first(const std::vector<nb::object>& indices) {
+  auto first = std::ranges::find_if(indices, is_advanced_index);
+  auto rest = std::ranges::find_if_not(first, indices.end(), is_advanced_index);
+  return std::ranges::any_of(rest, indices.end(), is_advanced_index);
+}
+
 mx::array mlx_get_item_nd(mx::array src, const nb::tuple& entries) {
   // No indices make this a noop
   if (entries.size() == 0) {
@@ -336,31 +348,9 @@ mx::array mlx_get_item_nd(mx::array src, const nb::tuple& entries) {
   // Check whether we have arrays or integer indices and delegate to gather_nd
   // after removing the slices at the end and all Nones.
   std::vector<nb::object> remaining_indices;
-  bool have_array = false;
+  bool have_array = std::ranges::any_of(indices, nb::isinstance<mx::array>);
   {
-    // First check whether the results of gather are going to be 1st or
-    // normally in between.
-    bool have_non_array = false;
-    bool gather_first = false;
-    for (auto& idx : indices) {
-      if (nb::isinstance<mx::array>(idx) || is_index_scalar(idx)) {
-        if (have_array && have_non_array) {
-          gather_first = true;
-          break;
-        }
-        have_array = true;
-      } else {
-        have_non_array |= have_array;
-      }
-    }
-
-    int n_arr = 0;
-    for (auto& idx : indices) {
-      n_arr += nb::isinstance<mx::array>(idx);
-    }
-
-    have_array &= n_arr > 0;
-
+    bool gather_first = advanced_indices_first(indices);
     if (have_array) {
       int last_array;
       // Then find the last array
@@ -647,22 +637,18 @@ mlx_scatter_args_nd(
 
   // Analyse the types of the indices
   size_t max_dim = 0;
-  bool arrays_first = false;
+  bool arrays_first = advanced_indices_first(indices);
   int num_none = 0;
   int num_slices = 0;
   int num_arrays = 0;
   int num_strided_slices = 0;
   int num_simple_slices_post = 0;
   {
-    bool have_array = false;
-    bool have_non_array = false;
     for (auto& idx : indices) {
       if (idx.is_none()) {
-        have_non_array = have_array;
         num_none++;
 
       } else if (nb::isinstance<nb::slice>(idx)) {
-        have_non_array = have_array;
         num_slices++;
 
         auto slice = nb::cast<nb::slice>(idx);
@@ -675,10 +661,6 @@ mlx_scatter_args_nd(
         }
 
       } else if (nb::isinstance<mx::array>(idx)) {
-        have_array = true;
-        if (have_array && have_non_array) {
-          arrays_first = true;
-        }
         max_dim = std::max(nb::cast<mx::array>(idx).ndim(), max_dim);
         num_arrays++;
         num_simple_slices_post = 0;
@@ -688,7 +670,8 @@ mlx_scatter_args_nd(
 
   // We have index dims for the arrays, strided slices (implemented as arrays),
   // none
-  int idx_ndim = max_dim + num_none + num_slices - num_simple_slices_post;
+  int idx_ndim = max_dim + num_none + num_slices -
+      (arrays_first ? 0 : num_simple_slices_post);
 
   // If we have simple non-strided slices, we also attach an index for that
   idx_ndim = idx_ndim == 0 ? 1 : idx_ndim;

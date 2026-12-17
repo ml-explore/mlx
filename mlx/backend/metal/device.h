@@ -142,6 +142,7 @@ class MLX_API CommandEncoder {
   NS::SharedPtr<MTL::Fence> fence_;
   bool needs_barrier_{false};
   bool concurrent_{false};
+  bool wait_in_flight_{false};
   std::vector<array> temporaries_;
   SmallUnorderedSet<MTL::Resource*> prev_inputs_;
   SmallUnorderedSet<MTL::Resource*> prev_outputs_;

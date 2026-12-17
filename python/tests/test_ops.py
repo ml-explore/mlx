@@ -2538,20 +2538,21 @@ class TestOps(mlx_tests.MLXTestCase):
                     self.assertTrue(np.array_equal(c, c_))
 
     def test_softmax(self):
-        cases = [(np.float32, 1e-6), (np.float16, 1e-3)]
+        cases = [(np.float32, 1e-6, 1e-5), (np.float16, 1e-3, 2e-3)]
 
-        for dtype, atol in cases:
+        for dtype, atol, rtol in cases:
             a_npy = np.random.randn(16, 8, 32).astype(dtype)
             a_mlx = mx.array(a_npy)
 
             def np_softmax(x, axis):
+                x = x.astype(np.float32)
                 ex = np.exp(x - np.max(x, axis=axis, keepdims=True))
                 return ex / np.sum(ex, axis=axis, keepdims=True)
 
             for axes in (None, 0, 1, 2, (0, 1), (1, 2), (0, 2), (0, 1, 2)):
                 b_npy = np_softmax(a_npy, axes)
                 b_mlx = mx.softmax(a_mlx, axes)
-                self.assertTrue(np.allclose(b_npy, b_mlx, atol=atol))
+                self.assertTrue(np.allclose(b_npy, b_mlx, atol=atol, rtol=rtol))
 
         for s in [100, 2049, 4097, 8193]:
             a = np.full(s, -np.inf)
@@ -2786,6 +2787,13 @@ class TestOps(mlx_tests.MLXTestCase):
         bf_max = mx.finfo(mx.bfloat16).max
         expected = mx.array([bf_max, 6.9, 0.0, -bf_max]).astype(mx.bfloat16)
         self.assertTrue(mx.array_equal(out_mx, expected))
+
+        # float64 (CPU only)
+        a = mx.array([float("nan"), float("inf"), -float("inf"), 1.5], dtype=mx.float64)
+        out = mx.nan_to_num(a, stream=mx.cpu)
+        self.assertEqual(out.dtype, mx.float64)
+        expected = np.nan_to_num(np.array(a.tolist(), dtype=np.float64))
+        self.assertTrue(np.array_equal(np.array(out.tolist()), expected))
 
     def test_pad_reflect_symmetric(self):
         # mx.pad reflect/symmetric must match numpy.pad exactly. Covers

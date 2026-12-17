@@ -3358,16 +3358,11 @@ std::vector<array> Select::jvp(
     if (arg == 0) {
       return zeros_like(primals[1], stream());
     } else if (arg == 1) {
-      return multiply(
-          astype(primals[0], tangents[i].dtype(), stream()),
-          tangents[i],
-          stream());
+      return where(
+          primals[0], tangents[i], array(0, tangents[i].dtype()), stream());
     } else {
-      return multiply(
-          astype(
-              logical_not(primals[0], stream()), tangents[i].dtype(), stream()),
-          tangents[i],
-          stream());
+      return where(
+          primals[0], array(0, tangents[i].dtype()), tangents[i], stream());
     }
   };
 
@@ -3391,16 +3386,17 @@ std::vector<array> Select::vjp(
     if (arg == 0) {
       vjps.push_back(zeros_like(primals[0], stream()));
     } else if (arg == 1) {
-      vjps.push_back(multiply(
-          astype(primals[0], cotangents[0].dtype(), stream()),
+      // Multiplying by a mask gives nan for an inf cotangent, as in
+      // sqrt(where(x > 0, x, 0)) at x <= 0
+      vjps.push_back(where(
+          primals[0],
           cotangents[0],
+          array(0, cotangents[0].dtype()),
           stream()));
     } else if (arg == 2) {
-      vjps.push_back(multiply(
-          astype(
-              logical_not(primals[0], stream()),
-              cotangents[0].dtype(),
-              stream()),
+      vjps.push_back(where(
+          primals[0],
+          array(0, cotangents[0].dtype()),
           cotangents[0],
           stream()));
     }
