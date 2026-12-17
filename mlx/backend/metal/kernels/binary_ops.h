@@ -333,6 +333,13 @@ struct ArcTan2 {
   }
 };
 
+struct Hypot {
+  template <typename T>
+  T operator()(T x, T y) thread {
+    return static_cast<T>(hypot(static_cast<float>(x), static_cast<float>(y)));
+  }
+};
+
 struct DivMod {
   template <typename T>
   metal::array<T, 2> operator()(T x, T y) thread {
