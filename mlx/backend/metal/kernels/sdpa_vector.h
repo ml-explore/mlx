@@ -344,7 +344,7 @@ template <typename T, int D, int V = D, int TK = (D + V > 512 ? 2 : 4)>
   }
 
   // For each key
-  if constexpr (TK > 1) {
+  if constexpr (cache_q) {
     for (; i + (TK - 1) * blocks < N; i += blocks * TK) {
       // Prefetch: issue all TK K/V loads first so the HW can overlap them.
       T k_reg[TK][qk_per_thread];
@@ -410,7 +410,7 @@ template <typename T, int D, int V = D, int TK = (D + V > 512 ? 2 : 4)>
     }
   }
 
-  // Process remaining keys one at a time (all keys when TK == 1)
+  // Process remaining keys one at a time (all keys when !cache_q)
   for (; i < N; i += blocks) {
     bool use_key = true;
     if (has_window) {
