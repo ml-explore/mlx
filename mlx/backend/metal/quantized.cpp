@@ -330,7 +330,7 @@ auto quantize_input(
       array(scales_shape, uint8, nullptr, {})};
   auto& compute_encoder = metal::get_command_encoder(s);
   for (auto& out : outputs) {
-    out.set_data(allocator::malloc(out.nbytes()));
+    out.set_data(compute_encoder.malloc(out.nbytes()));
     compute_encoder.add_temporary(out);
   }
   quantize_impl(inputs, outputs, mode, group_size, bits, false, s);
@@ -393,10 +393,12 @@ array quantize_dequantize_input(
   array x = ensure_row_contiguous(x_pre, d, s);
   // If x is a copy it should be donatable
   donate_x |= x.is_donatable();
-  auto xhat =
-      donate_x ? x : array(allocator::malloc(x.nbytes()), x.shape(), x.dtype());
+  auto& compute_encoder = metal::get_command_encoder(s);
+  auto xhat = donate_x
+      ? x
+      : array(compute_encoder.malloc(x.nbytes()), x.shape(), x.dtype());
   if (!donate_x) {
-    metal::get_command_encoder(s).add_temporary(xhat);
+    compute_encoder.add_temporary(xhat);
   }
   fp_quantize_dequantize(x, global_scale, xhat, mode, group_size, bits, d, s);
   return xhat;
@@ -883,7 +885,7 @@ void qvm_splitk(
   }
   temp_shape.insert(temp_shape.end() - 2, split_k);
   array intermediate(temp_shape, x.dtype(), nullptr, {});
-  intermediate.set_data(allocator::malloc(intermediate.nbytes()));
+  intermediate.set_data(compute_encoder.malloc(intermediate.nbytes()));
   compute_encoder.add_temporary(intermediate);
 
   std::string type_string = get_type_string(x.dtype());
@@ -1164,9 +1166,9 @@ std::pair<array, array> quantize_rows_int8(
   auto& compute_encoder = metal::get_command_encoder(s);
   int rows = ceildiv(M, row_align) * row_align;
   array x_q({rows, K}, int8, nullptr, {});
-  x_q.set_data(allocator::malloc(x_q.nbytes()));
+  x_q.set_data(compute_encoder.malloc(x_q.nbytes()));
   array x_s({rows, 2, K / group_size}, float32, nullptr, {});
-  x_s.set_data(allocator::malloc(x_s.nbytes()));
+  x_s.set_data(compute_encoder.malloc(x_s.nbytes()));
   compute_encoder.add_temporaries({x_q, x_s});
 
   std::string type_string = get_type_string(x.dtype());
@@ -1268,7 +1270,7 @@ void qmm_int_nax(
   int k_partition_size = K / split_k;
   int split_k_partition_stride = M * N;
   array intermediate({split_k, M, N}, float32, nullptr, {});
-  intermediate.set_data(allocator::malloc(intermediate.nbytes()));
+  intermediate.set_data(compute_encoder.malloc(intermediate.nbytes()));
   compute_encoder.add_temporary(intermediate);
   compute_encoder.set_output_array(intermediate, 5);
   compute_encoder.set_bytes(k_partition_size, 9);
@@ -1630,7 +1632,7 @@ void qmm_splitk_nax(
   int split_k_partition_stride = M * N;
 
   array intermediate({split_k, M, N}, float32, nullptr, {});
-  intermediate.set_data(allocator::malloc(intermediate.nbytes()));
+  intermediate.set_data(compute_encoder.malloc(intermediate.nbytes()));
   compute_encoder.add_temporary(intermediate);
 
   std::string type_string = get_type_string(x.dtype());
@@ -1790,7 +1792,7 @@ void qmm_splitk(
   // steel_matmul_splitk.
   auto& compute_encoder = metal::get_command_encoder(s);
   array intermediate({split_k, M, N}, float32, nullptr, {});
-  intermediate.set_data(allocator::malloc(intermediate.nbytes()));
+  intermediate.set_data(compute_encoder.malloc(intermediate.nbytes()));
   compute_encoder.add_temporary(intermediate);
 
   // Grid: (N_tiles, M_tiles, split_k)
@@ -2595,16 +2597,17 @@ void dispatch_qmm_t(
 void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto& s = stream();
   auto& d = metal::device(s.device);
+  auto& compute_encoder = metal::get_command_encoder(s);
 
   // Return 0s if x is empty
   if (inputs[0].size() == 0) {
     array zero = array(0, out.dtype());
     fill_gpu(zero, out, s);
-    metal::get_command_encoder(s).add_temporary(std::move(zero));
+    compute_encoder.add_temporary(std::move(zero));
     return;
   }
 
-  out.set_data(allocator::malloc(out.nbytes()));
+  out.set_data(compute_encoder.malloc(out.nbytes()));
   if (out.size() == 0) {
     return;
   }
@@ -2711,16 +2714,17 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
 void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto& s = stream();
   auto& d = metal::device(s.device);
+  auto& compute_encoder = metal::get_command_encoder(s);
 
   // Return 0s if x is empty
   if (inputs[0].size() == 0) {
     array zero = array(0, out.dtype());
     fill_gpu(zero, out, s);
-    metal::get_command_encoder(s).add_temporary(std::move(zero));
+    compute_encoder.add_temporary(std::move(zero));
     return;
   }
 
-  out.set_data(allocator::malloc(out.nbytes()));
+  out.set_data(compute_encoder.malloc(out.nbytes()));
   if (out.size() == 0) {
     return;
   }
@@ -2843,7 +2847,7 @@ void QQMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   const array& w_pre = inputs[1];
   auto mode = quantization_mode_to_string(mode_);
 
-  out.set_data(allocator::malloc(out.nbytes()));
+  out.set_data(metal::get_command_encoder(stream()).malloc(out.nbytes()));
   if (out.size() == 0) {
     return;
   }
@@ -2947,7 +2951,7 @@ void GatherQQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   const array& rhs_indices = ensure_row_contiguous(inputs[3], d, s);
   auto mode = quantization_mode_to_string(mode_);
 
-  out.set_data(allocator::malloc(out.nbytes()));
+  out.set_data(metal::get_command_encoder(stream()).malloc(out.nbytes()));
   if (out.size() == 0) {
     return;
   }
@@ -3067,7 +3071,7 @@ void fast::Quantize::eval_gpu(
     const std::vector<array>& inputs,
     std::vector<array>& outputs) {
   for (auto& out : outputs) {
-    out.set_data(allocator::malloc(out.nbytes()));
+    out.set_data(metal::get_command_encoder(stream()).malloc(out.nbytes()));
   }
   quantize_impl(
       inputs, outputs, mode_, group_size_, bits_, dequantize_, stream());

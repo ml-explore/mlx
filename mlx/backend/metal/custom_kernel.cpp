@@ -18,6 +18,7 @@ void CustomKernel::eval_gpu(
   (void)shared_memory_;
 
   auto& s = stream();
+  auto& compute_encoder = metal::get_command_encoder(s);
 
   std::vector<array> copies;
 
@@ -26,7 +27,7 @@ void CustomKernel::eval_gpu(
       copies.emplace_back(init_value_.value(), out.dtype());
       fill_gpu(copies.back(), out, s);
     } else {
-      out.set_data(allocator::malloc(out.nbytes()));
+      out.set_data(compute_encoder.malloc(out.nbytes()));
     }
   }
 
@@ -52,7 +53,6 @@ void CustomKernel::eval_gpu(
   auto lib = d.get_library(
       lib_name, compile_options_, [this] { return metal::utils() + source_; });
   auto kernel = d.get_kernel(name_, lib);
-  auto& compute_encoder = metal::get_command_encoder(s);
   compute_encoder.set_compute_pipeline_state(kernel);
   int index = 0;
   for (int i = 0; i < checked_inputs.size(); i++) {
