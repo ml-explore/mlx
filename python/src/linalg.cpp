@@ -212,6 +212,47 @@ void init_linalg(nb::module_& parent_module) {
           array: The vector norm(s).
       )pbdoc");
   m.def(
+      "matrix_norm",
+      [](const mx::array& x,
+         const bool keepdims,
+         const std::variant<int, double, std::string>& ord_,
+         const mx::StreamOrDevice stream) {
+        std::vector<int> axis{-2, -1};
+        if (auto pv = std::get_if<std::string>(&ord_); pv) {
+          return mx::linalg::norm(x, *pv, axis, keepdims, stream);
+        }
+        double ord;
+        if (auto pv = std::get_if<int>(&ord_); pv) {
+          ord = *pv;
+        } else {
+          ord = std::get<double>(ord_);
+        }
+        return mx::linalg::norm(x, ord, axis, keepdims, stream);
+      },
+      nb::arg(),
+      nb::kw_only(),
+      "keepdims"_a = false,
+      "ord"_a = "fro",
+      "stream"_a = nb::none(),
+      nb::sig(
+          "def matrix_norm(x: array, /, *, keepdims: bool = False, ord: int | float | str = 'fro', stream: StreamOrDevice = None) -> array"),
+      R"pbdoc(
+        Computes the matrix norm over the last two axes.
+
+        Args:
+          x (array): Input array with at least two dimensions.
+          keepdims (bool, optional): If ``True``, the normed axes are left in
+            the result as dimensions with size one. Default: ``False``.
+          ord (int, float or str, optional): Order of the norm. Default: ``"fro"``.
+            The orders ``2``, ``-2`` and ``"nuc"`` use SVD and require a CPU
+            stream.
+          stream (Stream, optional): Stream or device. Defaults to ``None``
+            in which case the default stream of the default device is used.
+
+        Returns:
+          array: The matrix norm(s).
+      )pbdoc");
+  m.def(
       "qr",
       &mx::linalg::qr,
       "a"_a,

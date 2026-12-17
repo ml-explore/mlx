@@ -61,7 +61,10 @@ inline array l2_norm(
   if (issubdtype(a.dtype(), complexfloating)) {
     return sqrt(sum(multiply(abs(a, s), abs(a, s), s), axis, keepdims, s), s);
   } else {
-    return sqrt(sum(square(a, s), axis, keepdims, s), s);
+    auto x = issubdtype(a.dtype(), inexact)
+        ? a
+        : astype(a, at_least_float(a.dtype()), s);
+    return sqrt(sum(square(x, s), axis, keepdims, s), s);
   }
 }
 
@@ -109,7 +112,7 @@ inline array matrix_norm(
     const std::vector<int>& axis,
     bool keepdims,
     StreamOrDevice s) {
-  auto dtype = at_least_float(a.dtype());
+  auto dtype = a.dtype() == complex64 ? float32 : at_least_float(a.dtype());
   int row_axis = (axis[0] < 0) ? axis[0] + a.ndim() : axis[0];
   int col_axis = (axis[1] < 0) ? axis[1] + a.ndim() : axis[1];
   if (ord == -1.0) {
