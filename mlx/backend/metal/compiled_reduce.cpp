@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <functional>
 
 #include <fmt/format.h>
 #include <sstream>
@@ -57,9 +56,10 @@ struct ReduceLayout {
   int64_t reduce_size{1};
 };
 
+template <typename F>
 ReduceLayout get_reduce_layout(
     const std::vector<array>& inputs,
-    const std::function<bool(size_t)>& is_constant,
+    const F& is_constant,
     const Shape& shape,
     const std::vector<int>& axes) {
   ReduceLayout layout;
@@ -220,17 +220,18 @@ ReduceSource reduce_source(const std::vector<array>& tape, Dtype out_type) {
   src.acc_t = get_type_string(accumulate_type(reduce_type, reduce.dtype()));
   auto op = reduce_op_name(reduce_type, reduce.dtype());
   op[0] = std::toupper(static_cast<unsigned char>(op[0]));
-  src.op = op + "<" + src.acc_t + ">";
+  src.op = fmt::format("{}<{}>", op, src.acc_t);
   return src;
 }
 
 // Write the input and common arguments and return the next buffer index.
+template <typename F>
 int write_arguments(
     std::string& os,
     ReduceSource& src,
     const std::string& kernel_name,
     const std::vector<array>& inputs,
-    const std::function<bool(size_t)>& is_constant) {
+    const F& is_constant) {
   os += fmt::format(
       "[[host_name(\"{0}\")]]\n[[kernel]] void {0}(\n", kernel_name);
   int cnt = 0;
@@ -263,11 +264,12 @@ int write_arguments(
 
 // Move the strided inputs to the start of their block and load constants and
 // scalars.
+template <typename F>
 void write_setup(
     std::string& os,
     ReduceSource& src,
     const std::vector<array>& inputs,
-    const std::function<bool(size_t)>& is_constant,
+    const F& is_constant,
     const std::string& pattern,
     bool col) {
   int j = 0;
@@ -311,11 +313,12 @@ void write_setup(
 
 // The body for one element. `elem` gives the index into inputs with pattern
 // 'c'.
+template <typename F>
 std::string reduce_body(
     ReduceSource& src,
     const std::vector<array>& tape,
     const std::string& total,
-    const std::function<std::string(const std::string&)>& elem) {
+    F&& elem) {
   std::string body;
   for (auto& x : src.elem_inputs) {
     auto& name = src.namer.get_name(x);
@@ -337,11 +340,12 @@ std::string reduce_body(
 // Reduce rows. In the small variant one thread reduces one row. Otherwise
 // one threadgroup reduces one block of one row. The block is the full row
 // unless the row is split, then the output holds partials.
+template <typename F>
 std::string build_row_kernel(
     const std::string& kernel_name,
     const std::vector<array>& inputs,
     const std::vector<array>& tape,
-    const std::function<bool(size_t)>& is_constant,
+    const F& is_constant,
     const std::string& pattern,
     Dtype out_type,
     bool small,
@@ -389,9 +393,13 @@ std::string build_row_kernel(
     os += "  for (int k = lid * N_READS; k < n; k += lsize.x * N_READS) {\n";
   }
   os += "  if (k + N_READS <= n) {\n";
-  os += "  for (int i = 0; i < N_READS; i++) {\n" + body + "  }\n";
+  os += "  for (int i = 0; i < N_READS; i++) {\n";
+  os += body;
+  os += "  }\n";
   os += "  } else {\n";
-  os += "  for (int i = 0; k + i < n; i++) {\n" + body + "  }\n";
+  os += "  for (int i = 0; k + i < n; i++) {\n";
+  os += body;
+  os += "  }\n";
   os += "  }\n  }\n";
 
   // Reduce in the threadgroup and write the result
@@ -422,11 +430,12 @@ std::string build_row_kernel(
 // BN = lsize.x * N_READS columns over one block of the reduced rows. Each
 // thread reduces N_READS consecutive columns. BM is a power of 2. The output
 // holds partials if the rows are split.
+template <typename F>
 std::string build_col_kernel(
     const std::string& kernel_name,
     const std::vector<array>& inputs,
     const std::vector<array>& tape,
-    const std::function<bool(size_t)>& is_constant,
+    const F& is_constant,
     const std::string& pattern,
     Dtype out_type,
     int n_reads) {
@@ -478,11 +487,17 @@ std::string build_col_kernel(
       src.acc_t,
       src.op);
   os += "  if (n_cols == N_READS) {\n";
-  os += "  for (int k = lid.y; k < n; k += BM) {\n" + fixed_loads;
-  os += "  for (int i = 0; i < N_READS; i++) {\n" + body + "  }\n  }\n";
+  os += "  for (int k = lid.y; k < n; k += BM) {\n";
+  os += fixed_loads;
+  os += "  for (int i = 0; i < N_READS; i++) {\n";
+  os += body;
+  os += "  }\n  }\n";
   os += "  } else if (n_cols > 0) {\n";
-  os += "  for (int k = lid.y; k < n; k += BM) {\n" + fixed_loads;
-  os += "  for (int i = 0; i < n_cols; i++) {\n" + body + "  }\n  }\n";
+  os += "  for (int k = lid.y; k < n; k += BM) {\n";
+  os += fixed_loads;
+  os += "  for (int i = 0; i < n_cols; i++) {\n";
+  os += body;
+  os += "  }\n  }\n";
   os += "  }\n";
 
   // Reduce across the threadgroup rows and write the result
@@ -511,10 +526,9 @@ std::string build_col_kernel(
   return os;
 }
 
-MTL::ComputePipelineState* get_reduce_kernel(
-    metal::Device& d,
-    const std::string& kernel_name,
-    const std::function<std::string()>& build) {
+template <typename F>
+MTL::ComputePipelineState*
+get_reduce_kernel(metal::Device& d, const std::string& kernel_name, F&& build) {
   auto lib = d.get_library(kernel_name, [&]() {
     std::string kernel = metal::utils();
     concatenate(
