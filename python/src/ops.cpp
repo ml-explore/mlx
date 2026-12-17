@@ -1223,18 +1223,13 @@ void init_ops(nb::module_& m) {
 
         Computes ``sqrt(x1**2 + x2**2)`` with NumPy-style broadcasting,
         avoiding unnecessary intermediate overflow and underflow.
-        Either or both inputs can be scalars.
 
         Args:
-            x1 (array or scalar): First input.
-            x2 (array or scalar): Second input.
+            x1 (array or scalar): Input array or scalar.
+            x2 (array or scalar): Input array or scalar.
 
         Returns:
             array: The element-wise hypotenuse of ``x1`` and ``x2``.
-
-        Examples:
-            >>> mx.hypot(mx.array([3.0, 5.0]), mx.array([4.0, 12.0]))
-            array([5, 13], dtype=float32)
       )pbdoc");
   m.def(
       "sinh",
