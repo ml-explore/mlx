@@ -692,7 +692,7 @@ TEST_CASE("batched array retention attaches completion handlers per commit") {
 }
 
 TEST_CASE(
-    "batched retention deduplicates repeated inputs and retains siblings") {
+    "batched retention retains siblings and orders owned vs unowned release") {
   auto old_cache_limit = set_cache_limit(0);
   struct CacheLimitGuard {
     size_t prev;
@@ -703,37 +703,7 @@ TEST_CASE(
   clear_cache();
   synchronize();
 
-  // 1. Repeated aliases in one async_eval (Synchronizer inputs) collapse to a
-  //    single retained reference instead of growing linearly with alias count.
-  {
-    auto a = full({64, 64}, 2.0f);
-    auto b = full({64, 64}, 3.0f);
-    eval(a, b);
-    synchronize();
-    auto y = add(a, b);
-    std::vector<array> outputs(20000, y);
-
-    HookedAddCompletedHandler hook;
-    completed_handler_failed = false;
-    fail_completed_handler_skip = 1;
-    fail_completed_handler_repeats = 10;
-    fail_completed_handler = true;
-    CHECK_THROWS_AS(async_eval(outputs), std::bad_alloc);
-    fail_completed_handler = false;
-    fail_completed_handler_repeats = 1;
-    CHECK(completed_handler_failed);
-
-    outputs.clear();
-    // Only `y` itself and the single deduplicated entry in pending_retained_
-    // should hold y's Data (not 20,000 copies from Synchronizer's inputs).
-    CHECK_EQ(y.data_shared_ptr().use_count(), 2);
-
-    CHECK_EQ(sum(y).item<float>(), 64.0f * 64.0f * 5.0f);
-    synchronize();
-    CHECK_EQ(y.data_shared_ptr().use_count(), 1);
-  }
-
-  // 2. Unused siblings stay retained while uncommitted and are released on
+  // 1. Unused siblings stay retained while uncommitted and are released on
   //    synchronize().
   {
     auto a = full({64, 64}, 7.0f);
@@ -763,6 +733,68 @@ TEST_CASE(
     CHECK_EQ(sum(q).item<float>(), 64.0f * 64.0f * 2.0f);
     synchronize();
     CHECK(weak_r.expired());
+  }
+
+  // 2. MLX-owned retained buffers are freed before commit()'s completion
+  //    callback wakes wait_for_capacity(), while unowned buffers with custom
+  //    external deleters are released after completion() finishes.
+  {
+    auto s = default_stream(Device::gpu);
+    auto owned_in = full({64, 32}, 2.0f, float32, s);
+    eval(owned_in);
+    synchronize(s);
+    REQUIRE(owned_in.data_shared_ptr()->is_owned());
+
+    std::atomic<bool> completion_ran{false};
+    std::atomic<bool> unowned_deleted{false};
+    std::atomic<bool> unowned_deleted_after_completion{false};
+    auto unowned_buf = allocator::allocator().malloc(64 * 32 * sizeof(float));
+    array unowned_in(
+        allocator::Data(
+            unowned_buf,
+            [&](allocator::Buffer b) {
+              unowned_deleted_after_completion.store(
+                  completion_ran.load(std::memory_order_acquire),
+                  std::memory_order_release);
+              unowned_deleted.store(true, std::memory_order_release);
+              allocator::allocator().free(b);
+            }),
+        {64, 32},
+        float32);
+    REQUIRE_FALSE(unowned_in.data_shared_ptr()->is_owned());
+
+    std::weak_ptr<array::Data> weak_owned = owned_in.data_shared_ptr();
+    std::weak_ptr<array::Data> weak_unowned = unowned_in.data_shared_ptr();
+
+    auto out = add(owned_in, unowned_in, s);
+    auto& enc = metal::get_command_encoder(s);
+    enc.reserve_retained(out, false);
+    enc.retain_inputs(out);
+    out = array(0.0f);
+    owned_in = array(0.0f);
+    unowned_in = array(0.0f);
+    REQUIRE_FALSE(weak_owned.expired());
+    REQUIRE_FALSE(weak_unowned.expired());
+
+    std::atomic<bool> owned_expired_in_completion{false};
+    std::atomic<bool> unowned_alive_in_completion{false};
+    auto cbuf = NS::RetainPtr(enc.get_command_buffer());
+    enc.commit([&]() {
+      owned_expired_in_completion.store(
+          weak_owned.expired(), std::memory_order_release);
+      unowned_alive_in_completion.store(
+          !weak_unowned.expired(), std::memory_order_release);
+      completion_ran.store(true, std::memory_order_release);
+    });
+    cbuf->waitUntilCompleted();
+
+    CHECK(completion_ran.load(std::memory_order_acquire));
+    CHECK(owned_expired_in_completion.load(std::memory_order_acquire));
+    CHECK(unowned_alive_in_completion.load(std::memory_order_acquire));
+    CHECK(unowned_deleted.load(std::memory_order_acquire));
+    CHECK(unowned_deleted_after_completion.load(std::memory_order_acquire));
+    CHECK(weak_owned.expired());
+    CHECK(weak_unowned.expired());
   }
 }
 

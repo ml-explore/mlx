@@ -1,5 +1,6 @@
 // Copyright © 2023-2024 Apple Inc.
 
+#include <algorithm>
 #include <cstdlib>
 #include <functional>
 #include <sstream>
@@ -455,22 +456,8 @@ void CommandEncoder::add_temporaries(std::vector<array> arrays) {
 }
 
 void CommandEncoder::reserve_retained(const array& arr, bool needs_fence) {
-  size_t extra = arr.siblings().size();
-  const auto& inputs = arr.inputs();
-  if (inputs.size() <= 16) {
-    extra += inputs.size();
-  } else {
-    SmallUnorderedSet<const void*> unique_inputs;
-    for (const auto& in : inputs) {
-      if (const void* ptr = in.data_shared_ptr().get();
-          ptr && !pending_retained_seen_.contains(ptr)) {
-        unique_inputs.insert(ptr);
-      }
-    }
-    extra += unique_inputs.size();
-  }
+  const size_t extra = arr.inputs().size() + arr.siblings().size();
   if (extra > 0) {
-    pending_retained_seen_.reserve(extra);
     const size_t needed = pending_retained_.size() + extra;
     if (pending_retained_.capacity() < needed) {
       pending_retained_.reserve(
@@ -487,41 +474,22 @@ void CommandEncoder::reserve_retained(const array& arr, bool needs_fence) {
 
 void CommandEncoder::retain_inputs(const array& arr) {
   const void* out_data = arr.data_shared_ptr().get();
-  auto retain = [&](const std::shared_ptr<array::Data>& p) {
-    const void* ptr = p.get();
-    if (!ptr || ptr == out_data || pending_retained_seen_.contains(ptr)) {
-      return;
-    }
-    if (!pending_retained_seen_.has_room(1)) {
-      pending_retained_seen_.reserve(1);
-    }
-    if (pending_retained_.capacity() == pending_retained_.size()) {
-      pending_retained_.reserve(
-          std::max<size_t>(64, pending_retained_.size() * 2));
-    }
-    pending_retained_seen_.insert_reserved(ptr);
-    pending_retained_.push_back(p);
-  };
   for (const auto& in : arr.inputs()) {
-    retain(in.data_shared_ptr());
+    if (const auto& p = in.data_shared_ptr(); p && p.get() != out_data) {
+      pending_retained_.push_back(p);
+    }
   }
   for (const auto& s : arr.siblings()) {
-    retain(s.data_shared_ptr());
+    if (const auto& p = s.data_shared_ptr(); p && p.get() != out_data) {
+      pending_retained_.push_back(p);
+    }
   }
 }
 
 void CommandEncoder::retain_buffer(MTL::Buffer* buf) {
-  if (!buf) {
-    return;
+  if (buf) {
+    pending_retained_buffers_.push_back(NS::RetainPtr(buf));
   }
-  if (pending_retained_buffers_.size() < 16) {
-    for (const auto& existing : pending_retained_buffers_) {
-      if (existing.get() == buf) {
-        return;
-      }
-    }
-  }
-  pending_retained_buffers_.push_back(NS::RetainPtr(buf));
 }
 
 void CommandEncoder::maybeInsertBarrier() {
@@ -697,6 +665,24 @@ void CommandEncoder::commit(std::function<void()> completion) {
     auto& [error, retained, retained_buffers, wait_events, signal_events, completion] =
         *done;
     auto& error_ = *error;
+    // Release MLX-owned buffers before completion() wakes wait_for_capacity(),
+    // so active_memory and buffer_cache reflect the finished command buffer.
+    // Defer unowned external deleters and raw cross-stream MTL::Buffer retains
+    // until after completion() and event signaling so custom deleters cannot
+    // deadlock waiting on this task's active count.
+    bool has_unowned = false;
+    for (auto& data : retained) {
+      if (data) {
+        if (data->is_owned()) {
+          data.reset();
+        } else {
+          has_unowned = true;
+        }
+      }
+    }
+    if (!has_unowned) {
+      retained.clear();
+    }
     if (completion) {
       completion();
     }
@@ -729,14 +715,12 @@ void CommandEncoder::commit(std::function<void()> completion) {
         event.cast<EventImpl>().signal(value);
       }
     }
-    // Release retained inputs and buffers after scheduler notification and
-    // event handling so custom external deleters cannot deadlock waiting on
-    // this task's active count.
-    retained.clear();
+    if (has_unowned) {
+      retained.clear();
+    }
     retained_buffers.clear();
   });
   done->retained.swap(pending_retained_);
-  pending_retained_seen_.clear();
   done->retained_buffers.swap(pending_retained_buffers_);
   done->wait_events = std::move(wait_events_);
   done->signal_events = std::move(signal_events_);
