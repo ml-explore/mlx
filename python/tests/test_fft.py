@@ -1,6 +1,7 @@
 # Copyright © 2023 Apple Inc.
 
 import itertools
+import os
 import unittest
 import warnings
 
@@ -288,6 +289,9 @@ class TestFFT(mlx_tests.MLXTestCase):
                 atol = 1e-4 if num < 1025 else 1e-3
                 self._run_ffts((batch_size, num), atol=atol)
 
+    @unittest.skipIf(
+        mx.cuda.is_available() and "CI" in os.environ, "not enough RAM in CI"
+    )
     def test_fft_big_powers_of_two(self):
         # TODO: improve precision on big powers of two on GPU
         for k in range(12, 17):
