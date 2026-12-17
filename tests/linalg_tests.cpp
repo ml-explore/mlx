@@ -2,6 +2,7 @@
 
 #include "doctest/doctest.h"
 
+#include <climits>
 #include <cmath>
 #include <limits>
 
@@ -799,4 +800,45 @@ TEST_CASE("[mlx.core.linalg.vector_norm]") {
     CHECK_EQ(
         vector_norm(array(0.0f), 0.0).item<float>(), doctest::Approx(0.0f));
   }
+}
+
+TEST_CASE("test matrix_power") {
+  array shear = array({1.0f, 1.0f, 0.0f, 1.0f}, {2, 2});
+
+  // n = 0 gives the identity
+  {
+    array a = array({2.0f, 0.0f, 0.0f, 3.0f}, {2, 2});
+    CHECK(allclose(matrix_power(a, 0), eye(2)).item<bool>());
+  }
+
+  // shear^5 = [[1, 5], [0, 1]]
+  {
+    array expected = array({1.0f, 5.0f, 0.0f, 1.0f}, {2, 2});
+    CHECK(allclose(matrix_power(shear, 5), expected).item<bool>());
+  }
+
+  // shear^-3 = [[1, -3], [0, 1]]
+  {
+    array expected = array({1.0f, -3.0f, 0.0f, 1.0f}, {2, 2});
+    CHECK(
+        allclose(matrix_power(shear, -3, Device::cpu), expected).item<bool>());
+  }
+
+  // -INT_MIN does not fit in an int. This checks that the loop does not hang
+  {
+    array expected =
+        array({1.0f, static_cast<float>(INT_MIN), 0.0f, 1.0f}, {2, 2});
+    CHECK(allclose(matrix_power(shear, INT_MIN, Device::cpu), expected)
+              .item<bool>());
+  }
+
+  // 1D throws
+  CHECK_THROWS(matrix_power(array({1.0f, 2.0f}), 2));
+
+  // Non-square throws
+  CHECK_THROWS(
+      matrix_power(array({1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f}, {2, 3}), 1));
+
+  // Unsupported types throw
+  CHECK_THROWS(matrix_power(array({1, 0, 0, 1}, {2, 2}), 1));
 }

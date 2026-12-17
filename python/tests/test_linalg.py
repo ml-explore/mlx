@@ -1210,6 +1210,90 @@ class TestLinalg(mlx_tests.MLXTestCase):
 
         self.assertTrue(np.allclose(mx.trace(a), np.trace(np.asarray(a))))
 
+    def test_matrix_power(self):
+        np.random.seed(42)
+        shapes = [(2, 2), (5, 5), (3, 4, 4), (2, 3, 3, 3), (0, 0), (0, 2, 2)]
+
+        def near_identity(shape, dtype=np.float32):
+            # Singular values in [0.8, 1.2], so powers and inverses stay small
+            x = np.random.normal(size=shape)
+            if np.issubdtype(dtype, np.complexfloating):
+                x = x + 1j * np.random.normal(size=shape)
+            if shape[-1] > 0:
+                x = 0.2 * x / np.linalg.norm(x, ord=2, axis=(-2, -1), keepdims=True)
+            return (np.eye(shape[-1]) + x).astype(dtype)
+
+        for dtype_mx, dtype_np, tol in [
+            (mx.float32, np.float32, 1e-5),
+            (mx.float16, np.float16, 1e-2),
+            (mx.complex64, np.complex64, 1e-5),
+        ]:
+            for shape in shapes:
+                x_np = near_identity(shape, dtype_np)
+                for n in [0, 1, 2, 3, 5, 10]:
+                    with self.subTest(dtype=dtype_mx, shape=shape, n=n):
+                        out_mx = mx.linalg.matrix_power(mx.array(x_np), n)
+                        out_np = np.linalg.matrix_power(x_np, n)
+                        self.assertEqual(out_mx.dtype, dtype_mx)
+                        self.assertEqual(out_mx.shape, out_np.shape)
+                        self.assertTrue(np.allclose(out_np, out_mx, atol=tol, rtol=tol))
+
+        # Negative powers use inv, which runs on the CPU only
+        for shape in shapes:
+            x_np = near_identity(shape)
+            for n in [-1, -2, -3]:
+                with self.subTest(shape=shape, n=n):
+                    out_mx = mx.linalg.matrix_power(mx.array(x_np), n, stream=mx.cpu)
+                    out_np = np.linalg.matrix_power(x_np, n)
+                    self.assertEqual(out_mx.dtype, mx.float32)
+                    self.assertEqual(out_mx.shape, out_np.shape)
+                    self.assertTrue(np.allclose(out_np, out_mx, atol=1e-5, rtol=1e-5))
+
+        # bfloat16 check, compared in float32
+        for shape in shapes:
+            x_mx = mx.array(near_identity(shape)).astype(mx.bfloat16)
+            x_np = np.array(x_mx.astype(mx.float32))
+            for n in [0, 1, 2, 3, 5]:
+                with self.subTest(dtype=mx.bfloat16, shape=shape, n=n):
+                    out_mx = mx.linalg.matrix_power(x_mx, n)
+                    out_np = np.linalg.matrix_power(x_np, n)
+                    self.assertEqual(out_mx.dtype, mx.bfloat16)
+                    self.assertEqual(out_mx.shape, out_np.shape)
+                    self.assertTrue(
+                        np.allclose(
+                            out_np, out_mx.astype(mx.float32), atol=2e-2, rtol=2e-2
+                        )
+                    )
+
+        a = mx.array([[1.0, 1.0], [0.0, 1.0]])
+
+        # Error: 1D
+        with self.assertRaises(ValueError):
+            mx.linalg.matrix_power(mx.array([1.0, 2.0]), 2)
+
+        # Error: non-square, for every n
+        for n in [0, 1, 2]:
+            with self.assertRaises(ValueError):
+                mx.linalg.matrix_power(mx.zeros((2, 3)), n)
+
+        # Error: integer types, for every n
+        for n in [0, 1, 2]:
+            with self.assertRaises(ValueError):
+                mx.linalg.matrix_power(mx.array([[1, 0], [0, 1]]), n)
+
+        # Error: negative powers on the GPU
+        if mx.is_available(mx.gpu):
+            with self.assertRaises(ValueError):
+                mx.linalg.matrix_power(a, -1, stream=mx.gpu)
+
+        # Error: negative powers need float32 or float64
+        with self.assertRaises(ValueError):
+            mx.linalg.matrix_power(a.astype(mx.complex64), -1, stream=mx.cpu)
+
+        # Error: a and n are positional-only
+        with self.assertRaises(TypeError):
+            mx.linalg.matrix_power(a, n=2)
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()
