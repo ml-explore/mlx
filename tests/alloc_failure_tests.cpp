@@ -522,3 +522,84 @@ TEST_CASE("an allocation failure in eval does not leak an active task") {
     scan_eval_for_leaked_tasks(Device::cpu);
   }
 }
+
+namespace {
+
+constinit thread_local id spin_encoder = nullptr;
+constinit thread_local int n_spin_encoders = 0;
+constinit thread_local int n_spin_encoders_without_wait = 0;
+constinit IMP original_dispatch = nullptr;
+constinit IMP original_spin_end = nullptr;
+
+void recording_dispatch(id self, SEL sel, MTL::Size grid, MTL::Size group) {
+  if (grid.width == 1 && grid.height == 1 && grid.depth == 1) {
+    spin_encoder = self;
+  }
+  reinterpret_cast<void (*)(id, SEL, MTL::Size, MTL::Size)>(original_dispatch)(
+      self, sel, grid, group);
+}
+
+void recording_spin_end(id self, SEL sel) {
+  if (self == spin_encoder) {
+    spin_encoder = nullptr;
+    ++n_spin_encoders;
+    auto waits = std::span(fence_waits.data(), n_fence_waits);
+    if (std::ranges::none_of(
+            waits, [self](const FenceWait& w) { return w.encoder == self; })) {
+      ++n_spin_encoders_without_wait;
+    }
+  }
+  reinterpret_cast<void (*)(id, SEL)>(original_spin_end)(self, sel);
+}
+
+struct RecordingSpins {
+  RecordingFences fences;
+  Method dispatch;
+  Method end;
+  RecordingSpins() {
+    auto queue = NS::TransferPtr(
+        metal::device(Device::gpu).mtl_device()->newCommandQueue());
+    auto* encoder = queue->commandBuffer()->computeCommandEncoder(
+        MTL::DispatchTypeConcurrent);
+    auto cls = object_getClass(reinterpret_cast<id>(encoder));
+    encoder->endEncoding();
+    dispatch =
+        RecordingFences::find(cls, "dispatchThreads:threadsPerThreadgroup:");
+    end = RecordingFences::find(cls, "endEncoding");
+    original_dispatch = method_setImplementation(
+        dispatch, reinterpret_cast<IMP>(&recording_dispatch));
+    original_spin_end = method_setImplementation(
+        end, reinterpret_cast<IMP>(&recording_spin_end));
+  }
+  ~RecordingSpins() {
+    method_setImplementation(dispatch, original_dispatch);
+    method_setImplementation(end, original_spin_end);
+  }
+};
+
+} // namespace
+
+TEST_CASE("a spin wait retried after a failure still waits for earlier work") {
+  auto fast = config::scoped_update({{"MLX_METAL_FAST_SYNCH", 1}});
+  RecordingSpins recording;
+  for (long n = 1;; ++n) {
+    CAPTURE(n);
+    auto x = exp(ones({256}, Device::gpu), Device::gpu);
+    auto c = exp(ones({256}, Device::cpu), Device::cpu);
+    auto y = add(x, c, Device::gpu);
+
+    fired = false;
+    countdown = n;
+    try {
+      eval(y);
+    } catch (const std::bad_alloc&) {
+    }
+    countdown = 0;
+    synchronize();
+    if (!fired) {
+      break;
+    }
+  }
+  CHECK_GT(n_spin_encoders, 0);
+  CHECK_EQ(n_spin_encoders_without_wait, 0);
+}
