@@ -3,10 +3,14 @@
 #pragma once
 
 #include <Metal/Metal.hpp>
+#include <algorithm>
+#include <cstdint>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
+#include <vector>
 
 #include "mlx/array.h"
 #include "mlx/backend/common/custom_kernel.h"
@@ -52,6 +56,16 @@ class MLX_API CommandEncoder {
 
   void add_temporary(array arr);
   void add_temporaries(std::vector<array> arrays);
+
+  // Reserve capacity for retaining `arr`'s inputs/siblings (and optional
+  // cross-stream output buffer) before eval_gpu queues work, so retention
+  // after eval_gpu cannot fail with bad_alloc.
+  void reserve_retained(const array& arr, bool needs_fence = false);
+  // Retain `arr`'s input and sibling storage until the current command buffer
+  // completes, skipping storage donated to `arr` itself.
+  void retain_inputs(const array& arr);
+  // Retain a raw MTL::Buffer until the current command buffer completes.
+  void retain_buffer(MTL::Buffer* buf);
 
   void dispatch_threadgroups(MTL::Size grid_dims, MTL::Size group_dims);
   void dispatch_threads(MTL::Size grid_dims, MTL::Size group_dims);
@@ -154,6 +168,107 @@ class MLX_API CommandEncoder {
 #ifndef NDEBUG
   std::vector<void*> registered_data_ptrs_;
 #endif
+
+  // Compact open-addressed pointer set reused across commits to deduplicate
+  // pending_retained_ without per-node heap allocations. nullptr is the empty
+  // sentinel (null array::Data pointers are never inserted).
+  class RetainedPtrSet {
+   public:
+    bool contains(const void* ptr) const noexcept {
+      if (count_ == 0) {
+        return false;
+      }
+      const size_t mask = table_.size() - 1;
+      size_t idx = hash(ptr) & mask;
+      while (true) {
+        const void* cur = table_[idx];
+        if (cur == ptr) {
+          return true;
+        }
+        if (cur == nullptr) {
+          return false;
+        }
+        idx = (idx + 1) & mask;
+      }
+    }
+
+    bool has_room(size_t extra) const noexcept {
+      if (table_.empty()) {
+        return false;
+      }
+      const size_t limit = table_.size() - (table_.size() >> 2);
+      return extra <= limit && count_ <= limit - extra;
+    }
+
+    void reserve(size_t extra) {
+      if (extra == 0 || has_room(extra)) {
+        return;
+      }
+      const size_t needed = count_ + extra;
+      size_t cap = std::max<size_t>(64, table_.size());
+      while (needed > cap - (cap >> 2)) {
+        cap *= 2;
+      }
+      std::vector<const void*> next(cap, nullptr);
+      const size_t mask = cap - 1;
+      for (const void* cur : table_) {
+        if (cur != nullptr) {
+          size_t idx = hash(cur) & mask;
+          while (next[idx] != nullptr) {
+            idx = (idx + 1) & mask;
+          }
+          next[idx] = cur;
+        }
+      }
+      table_.swap(next);
+    }
+
+    // Requires has_room(1) (ensured by reserve() beforehand).
+    bool insert_reserved(const void* ptr) noexcept {
+      const size_t mask = table_.size() - 1;
+      size_t idx = hash(ptr) & mask;
+      while (true) {
+        const void* cur = table_[idx];
+        if (cur == ptr) {
+          return false;
+        }
+        if (cur == nullptr) {
+          table_[idx] = ptr;
+          ++count_;
+          return true;
+        }
+        idx = (idx + 1) & mask;
+      }
+    }
+
+    void clear() noexcept {
+      if (table_.size() > kMaxRetainedCapacity) {
+        std::vector<const void*>{}.swap(table_);
+      } else if (count_ > 0) {
+        std::fill(table_.begin(), table_.end(), nullptr);
+      }
+      count_ = 0;
+    }
+
+   private:
+    static constexpr size_t kMaxRetainedCapacity = 4096;
+
+    static size_t hash(const void* ptr) noexcept {
+      uintptr_t k = reinterpret_cast<uintptr_t>(ptr);
+      k ^= k >> 33;
+      k *= 0xff51afd7ed558ccdULL;
+      k ^= k >> 33;
+      return static_cast<size_t>(k);
+    }
+
+    std::vector<const void*> table_;
+    size_t count_{0};
+  };
+
+  // Array storage and raw buffers retained until the next commit().
+  RetainedPtrSet pending_retained_seen_;
+  std::vector<std::shared_ptr<array::Data>> pending_retained_;
+  std::vector<NS::SharedPtr<MTL::Buffer>> pending_retained_buffers_;
 
   // A map of prior command encoder outputs to their corresponding fence.
   std::unordered_map<const void*, NS::SharedPtr<MTL::Fence>> prev_ce_outputs_;

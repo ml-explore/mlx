@@ -6,10 +6,12 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <future>
+#include <memory>
 #include <new>
 #include <span>
 #include <thread>
@@ -602,4 +604,257 @@ TEST_CASE("a spin wait retried after a failure still waits for earlier work") {
   }
   CHECK_GT(n_spin_encoders, 0);
   CHECK_EQ(n_spin_encoders_without_wait, 0);
+}
+
+namespace {
+
+constinit bool fail_completed_handler = false;
+constinit int fail_completed_handler_skip = 0;
+constinit int fail_completed_handler_repeats = 1;
+constinit bool completed_handler_failed = false;
+constinit IMP original_add_completed_handler = nullptr;
+std::atomic<uint64_t> completed_handler_calls{0};
+
+void hooked_add_completed_handler(id self, SEL sel, id block) {
+  completed_handler_calls.fetch_add(1, std::memory_order_relaxed);
+  if (fail_completed_handler) {
+    if (fail_completed_handler_skip > 0) {
+      --fail_completed_handler_skip;
+    } else {
+      if (--fail_completed_handler_repeats <= 0) {
+        fail_completed_handler = false;
+      }
+      completed_handler_failed = true;
+      throw std::bad_alloc();
+    }
+  }
+  reinterpret_cast<void (*)(id, SEL, id)>(original_add_completed_handler)(
+      self, sel, block);
+}
+
+struct HookedAddCompletedHandler {
+  Method method;
+  HookedAddCompletedHandler() {
+    auto queue = NS::TransferPtr(
+        metal::device(Device::gpu).mtl_device()->newCommandQueue());
+    auto* cbuf = queue->commandBufferWithUnretainedReferences();
+    method = class_getInstanceMethod(
+        object_getClass(reinterpret_cast<id>(cbuf)),
+        sel_registerName("addCompletedHandler:"));
+    REQUIRE(method);
+    original_add_completed_handler = method_setImplementation(
+        method, reinterpret_cast<IMP>(&hooked_add_completed_handler));
+  }
+  ~HookedAddCompletedHandler() {
+    fail_completed_handler = false;
+    fail_completed_handler_skip = 0;
+    fail_completed_handler_repeats = 1;
+    method_setImplementation(method, original_add_completed_handler);
+  }
+};
+
+} // namespace
+
+TEST_CASE("batched array retention attaches completion handlers per commit") {
+  auto old_cache_limit = set_cache_limit(0);
+  struct CacheLimitGuard {
+    size_t prev;
+    ~CacheLimitGuard() {
+      set_cache_limit(prev);
+    }
+  } cache_guard{old_cache_limit};
+  clear_cache();
+  synchronize();
+
+  // Keep all 20 ops inside a single command buffer.
+  auto ops = config::scoped_update({{"MLX_MAX_OPS_PER_BUFFER", 64}});
+  auto in = full({64, 32}, 2.0f);
+  auto w = ones({32, 64});
+  eval(in, w);
+  synchronize();
+  std::weak_ptr<array::Data> weak_in = in.data_shared_ptr();
+
+  HookedAddCompletedHandler hook;
+  completed_handler_calls.store(0, std::memory_order_relaxed);
+
+  auto x = matmul(in, w);
+  in = array(0.0f);
+  for (int i = 0; i < 19; ++i) {
+    x = add(x, array(1.0f));
+  }
+  async_eval(x);
+
+  // One handler for end_encoding() and one for commit(), not one per op.
+  CHECK_LE(completed_handler_calls.load(std::memory_order_relaxed), 4);
+  CHECK_EQ(sum(x).item<float>(), 64.0f * 64.0f * (64.0f + 19.0f));
+  synchronize();
+  CHECK(weak_in.expired());
+}
+
+TEST_CASE(
+    "batched retention deduplicates repeated inputs and retains siblings") {
+  auto old_cache_limit = set_cache_limit(0);
+  struct CacheLimitGuard {
+    size_t prev;
+    ~CacheLimitGuard() {
+      set_cache_limit(prev);
+    }
+  } cache_guard{old_cache_limit};
+  clear_cache();
+  synchronize();
+
+  // 1. Repeated aliases in one async_eval (Synchronizer inputs) collapse to a
+  //    single retained reference instead of growing linearly with alias count.
+  {
+    auto a = full({64, 64}, 2.0f);
+    auto b = full({64, 64}, 3.0f);
+    eval(a, b);
+    synchronize();
+    auto y = add(a, b);
+    std::vector<array> outputs(20000, y);
+
+    HookedAddCompletedHandler hook;
+    completed_handler_failed = false;
+    fail_completed_handler_skip = 1;
+    fail_completed_handler_repeats = 10;
+    fail_completed_handler = true;
+    CHECK_THROWS_AS(async_eval(outputs), std::bad_alloc);
+    fail_completed_handler = false;
+    fail_completed_handler_repeats = 1;
+    CHECK(completed_handler_failed);
+
+    outputs.clear();
+    // Only `y` itself and the single deduplicated entry in pending_retained_
+    // should hold y's Data (not 20,000 copies from Synchronizer's inputs).
+    CHECK_EQ(y.data_shared_ptr().use_count(), 2);
+
+    CHECK_EQ(sum(y).item<float>(), 64.0f * 64.0f * 5.0f);
+    synchronize();
+    CHECK_EQ(y.data_shared_ptr().use_count(), 1);
+  }
+
+  // 2. Unused siblings stay retained while uncommitted and are released on
+  //    synchronize().
+  {
+    auto a = full({64, 64}, 7.0f);
+    auto b = full({64, 64}, 3.0f);
+    eval(a, b);
+    synchronize();
+    auto res = divmod(a, b);
+    auto q = res[0];
+    auto r = res[1];
+    res.clear();
+
+    HookedAddCompletedHandler hook;
+    completed_handler_failed = false;
+    fail_completed_handler_skip = 1;
+    fail_completed_handler_repeats = 10;
+    fail_completed_handler = true;
+    CHECK_THROWS_AS(async_eval(q), std::bad_alloc);
+    fail_completed_handler = false;
+    fail_completed_handler_repeats = 1;
+    CHECK(completed_handler_failed);
+
+    std::weak_ptr<array::Data> weak_r = r.data_shared_ptr();
+    r = array(0.0f);
+    // The uncommitted command buffer must still retain the unused sibling `r`.
+    CHECK_FALSE(weak_r.expired());
+
+    CHECK_EQ(sum(q).item<float>(), 64.0f * 64.0f * 2.0f);
+    synchronize();
+    CHECK(weak_r.expired());
+  }
+}
+
+TEST_CASE(
+    "failed commit handler registration keeps retained inputs alive for retry") {
+  auto old_cache_limit = set_cache_limit(0);
+  struct CacheLimitGuard {
+    size_t prev;
+    ~CacheLimitGuard() {
+      set_cache_limit(prev);
+    }
+  } cache_guard{old_cache_limit};
+  clear_cache();
+  synchronize();
+
+  auto w = ones({32, 64});
+  eval(w);
+  synchronize();
+  const float expected = 64.0f * 64.0f * 32.0f * 3.0f;
+
+  {
+    HookedAddCompletedHandler hook;
+    // skip=0 fails end_encoding()'s handler; skip=1 fails commit()'s handler.
+    // Repeat failures across eval_impl's cleanup retries so the command buffer
+    // stays uncommitted until the explicit retry after async_eval returns.
+    for (int skip : {0, 1}) {
+      CAPTURE(skip);
+      auto in = full({64, 32}, 3.0f);
+      eval(in);
+      synchronize();
+      std::weak_ptr<array::Data> weak_in = in.data_shared_ptr();
+      auto out = matmul(in, w);
+      in = array(0.0f);
+      REQUIRE_FALSE(weak_in.expired());
+
+      completed_handler_failed = false;
+      fail_completed_handler_skip = skip;
+      fail_completed_handler_repeats = 10;
+      fail_completed_handler = true;
+      CHECK_THROWS_AS(async_eval(out), std::bad_alloc);
+      fail_completed_handler = false;
+      fail_completed_handler_repeats = 1;
+      CHECK(completed_handler_failed);
+
+      // The encoder must still hold the retained input buffer for the retry.
+      CHECK_FALSE(weak_in.expired());
+
+      // Flush the uncommitted work on the same stream and verify exact output.
+      CHECK_EQ(sum(out).item<float>(), expected);
+      synchronize();
+      if (skip == 1) {
+        // When only commit()'s handler failed, out's event was already
+        // encoded, so flushing the command buffer makes out available too.
+        CHECK(out.is_available());
+      }
+      CHECK(weak_in.expired());
+    }
+  }
+
+  // Also sweep every operator new site in async_eval with an input whose only
+  // owner after detach is the encoder's pending_retained_ list.
+  for (long n = 1;; ++n) {
+    CAPTURE(n);
+    auto in = full({64, 32}, 3.0f);
+    eval(in);
+    synchronize();
+    std::weak_ptr<array::Data> weak_in = in.data_shared_ptr();
+    auto out = matmul(in, w);
+    in = array(0.0f);
+    REQUIRE_FALSE(weak_in.expired());
+
+    fired = false;
+    bool threw = false;
+    countdown = n;
+    try {
+      async_eval(out);
+    } catch (const std::bad_alloc&) {
+      threw = true;
+    }
+    countdown = 0;
+    CHECK_EQ(threw, fired);
+    // If eval_impl's cleanup did not already commit and synchronize out, the
+    // encoder must still hold the retained input buffer for the retry.
+    if (threw && !out.is_available()) {
+      CHECK_FALSE(weak_in.expired());
+    }
+
+    CHECK_EQ(sum(out).item<float>(), expected);
+    synchronize();
+    CHECK(weak_in.expired());
+    if (!fired) {
+      break;
+    }
+  }
 }

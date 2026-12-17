@@ -454,6 +454,76 @@ void CommandEncoder::add_temporaries(std::vector<array> arrays) {
       std::make_move_iterator(arrays.end()));
 }
 
+void CommandEncoder::reserve_retained(const array& arr, bool needs_fence) {
+  size_t extra = arr.siblings().size();
+  const auto& inputs = arr.inputs();
+  if (inputs.size() <= 16) {
+    extra += inputs.size();
+  } else {
+    SmallUnorderedSet<const void*> unique_inputs;
+    for (const auto& in : inputs) {
+      if (const void* ptr = in.data_shared_ptr().get();
+          ptr && !pending_retained_seen_.contains(ptr)) {
+        unique_inputs.insert(ptr);
+      }
+    }
+    extra += unique_inputs.size();
+  }
+  if (extra > 0) {
+    pending_retained_seen_.reserve(extra);
+    const size_t needed = pending_retained_.size() + extra;
+    if (pending_retained_.capacity() < needed) {
+      pending_retained_.reserve(
+          std::max({size_t{64}, pending_retained_.capacity() * 2, needed}));
+    }
+  }
+  if (needs_fence &&
+      pending_retained_buffers_.capacity() ==
+          pending_retained_buffers_.size()) {
+    pending_retained_buffers_.reserve(
+        std::max<size_t>(8, pending_retained_buffers_.capacity() * 2));
+  }
+}
+
+void CommandEncoder::retain_inputs(const array& arr) {
+  const void* out_data = arr.data_shared_ptr().get();
+  auto retain = [&](const std::shared_ptr<array::Data>& p) {
+    const void* ptr = p.get();
+    if (!ptr || ptr == out_data || pending_retained_seen_.contains(ptr)) {
+      return;
+    }
+    if (!pending_retained_seen_.has_room(1)) {
+      pending_retained_seen_.reserve(1);
+    }
+    if (pending_retained_.capacity() == pending_retained_.size()) {
+      pending_retained_.reserve(
+          std::max<size_t>(64, pending_retained_.size() * 2));
+    }
+    pending_retained_seen_.insert_reserved(ptr);
+    pending_retained_.push_back(p);
+  };
+  for (const auto& in : arr.inputs()) {
+    retain(in.data_shared_ptr());
+  }
+  for (const auto& s : arr.siblings()) {
+    retain(s.data_shared_ptr());
+  }
+}
+
+void CommandEncoder::retain_buffer(MTL::Buffer* buf) {
+  if (!buf) {
+    return;
+  }
+  if (pending_retained_buffers_.size() < 16) {
+    for (const auto& existing : pending_retained_buffers_) {
+      if (existing.get() == buf) {
+        return;
+      }
+    }
+  }
+  pending_retained_buffers_.push_back(NS::RetainPtr(buf));
+}
+
 void CommandEncoder::maybeInsertBarrier() {
   if (needs_barrier_) {
     get_command_encoder()->memoryBarrier(MTL::BarrierScopeBuffers);
@@ -614,15 +684,18 @@ void CommandEncoder::commit(std::function<void()> completion) {
   }
   struct Done {
     Error* error;
+    std::vector<std::shared_ptr<array::Data>> retained;
+    std::vector<NS::SharedPtr<MTL::Buffer>> retained_buffers;
     std::vector<Event> wait_events;
     std::vector<std::tuple<Event, uint64_t>> signal_events;
     std::function<void()> completion;
   };
-  // Allocate before the events move, so a failure keeps them alive. With only
-  // done captured, std::function keeps the handler inline.
+  // Allocate before events and retained buffers move, so a failure keeps them
+  // alive. With only done captured, std::function keeps the handler inline.
   auto done = std::make_shared<Done>(&error_);
   buffer_->addCompletedHandler([done](MTL::CommandBuffer* cbuf) {
-    auto& [error, wait_events, signal_events, completion] = *done;
+    auto& [error, retained, retained_buffers, wait_events, signal_events, completion] =
+        *done;
     auto& error_ = *error;
     if (completion) {
       completion();
@@ -656,7 +729,15 @@ void CommandEncoder::commit(std::function<void()> completion) {
         event.cast<EventImpl>().signal(value);
       }
     }
+    // Release retained inputs and buffers after scheduler notification and
+    // event handling so custom external deleters cannot deadlock waiting on
+    // this task's active count.
+    retained.clear();
+    retained_buffers.clear();
   });
+  done->retained.swap(pending_retained_);
+  pending_retained_seen_.clear();
+  done->retained_buffers.swap(pending_retained_buffers_);
   done->wait_events = std::move(wait_events_);
   done->signal_events = std::move(signal_events_);
   done->completion = std::move(completion);
