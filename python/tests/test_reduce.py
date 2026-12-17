@@ -86,6 +86,18 @@ class TestReduce(mlx_tests.MLXTestCase):
                 with self.subTest(shape=shape, axis=axis, op=op):
                     self.assertTrue(mx.all(getattr(mx, op)(x_bool, axis=axis)).item())
 
+    def test_sum_prod_dtype(self):
+        x = mx.array([[1.5, 2.5], [3.5, 4.5]])
+        for op, expected in ((mx.sum, 12.0), (mx.prod, 59.0625)):
+            with self.subTest(op=op):
+                result = op(x, 1, True, dtype=mx.int32)
+                self.assertEqual(result.dtype, mx.int32)
+                self.assertTrue(mx.array_equal(result, op(x.astype(mx.int32), 1, True)))
+
+                result = op(x)
+                self.assertEqual(result.dtype, x.dtype)
+                self.assertEqual(result.item(), expected)
+
     def test_dtypes(self):
         int_dtypes = [
             "int8",
