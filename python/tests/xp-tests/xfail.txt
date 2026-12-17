@@ -25,7 +25,8 @@ array_api_tests/test_linalg.py::test_vecdot_conj
 array_api_tests/test_linalg.py::test_eigvals
 ### The test passes `dtype` to `mx.sum`, which does not support it.
 array_api_tests/test_linalg.py::test_trace
-### linalg.inv, used for n < 0, is CPU only and supports only float32/float64.
+### linalg.inv (used for n < 0) is CPU only and float32/float64 only.
+### The test calls mx.eye with complex64, which fails on the GPU.
 array_api_tests/test_linalg.py::test_matrix_power
 
 # test_has_names.py
