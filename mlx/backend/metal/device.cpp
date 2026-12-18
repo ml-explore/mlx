@@ -456,19 +456,20 @@ void CommandEncoder::add_temporaries(std::vector<array> arrays) {
 }
 
 void CommandEncoder::reserve_retained(const array& arr, bool needs_fence) {
-  const size_t extra = arr.inputs().size() + arr.siblings().size();
-  if (extra > 0) {
-    const size_t needed = pending_retained_.size() + extra;
-    if (pending_retained_.capacity() < needed) {
-      pending_retained_.reserve(
-          std::max({size_t{64}, pending_retained_.capacity() * 2, needed}));
+  // std::vector::reserve() allocates exact capacity in libc++, so grow
+  // geometrically to avoid O(N^2) reallocations past the initial capacity.
+  auto reserve_for = [](auto& vec, size_t extra, size_t min_cap) {
+    const size_t needed = vec.size() + extra;
+    if (vec.capacity() < needed) {
+      vec.reserve(std::max({min_cap, vec.capacity() * 2, needed}));
     }
+  };
+  if (const size_t extra = arr.inputs().size() + arr.siblings().size();
+      extra > 0) {
+    reserve_for(pending_retained_, extra, 64);
   }
-  if (needs_fence &&
-      pending_retained_buffers_.capacity() ==
-          pending_retained_buffers_.size()) {
-    pending_retained_buffers_.reserve(
-        std::max<size_t>(8, pending_retained_buffers_.capacity() * 2));
+  if (needs_fence) {
+    reserve_for(pending_retained_buffers_, 1, 8);
   }
 }
 
@@ -486,9 +487,10 @@ void CommandEncoder::retain_inputs(const array& arr) {
   }
 }
 
-void CommandEncoder::retain_buffer(MTL::Buffer* buf) {
-  if (buf) {
-    pending_retained_buffers_.push_back(NS::RetainPtr(buf));
+void CommandEncoder::retain_output(const array& arr) {
+  if (auto* ptr = arr.buffer().ptr(); ptr) {
+    pending_retained_buffers_.push_back(
+        NS::RetainPtr(static_cast<MTL::Buffer*>(ptr)));
   }
 }
 
@@ -667,21 +669,12 @@ void CommandEncoder::commit(std::function<void()> completion) {
     auto& error_ = *error;
     // Release MLX-owned buffers before completion() wakes wait_for_capacity(),
     // so active_memory and buffer_cache reflect the finished command buffer.
-    // Defer unowned external deleters and raw cross-stream MTL::Buffer retains
-    // until after completion() and event signaling so custom deleters cannot
-    // deadlock waiting on this task's active count.
-    bool has_unowned = false;
+    // Unowned external deleters and raw cross-stream MTL::Buffer retains are
+    // released by ~Done() after completion() and event signaling.
     for (auto& data : retained) {
-      if (data) {
-        if (data->is_owned()) {
-          data.reset();
-        } else {
-          has_unowned = true;
-        }
+      if (data->is_owned()) {
+        data.reset();
       }
-    }
-    if (!has_unowned) {
-      retained.clear();
     }
     if (completion) {
       completion();
@@ -715,10 +708,6 @@ void CommandEncoder::commit(std::function<void()> completion) {
         event.cast<EventImpl>().signal(value);
       }
     }
-    if (has_unowned) {
-      retained.clear();
-    }
-    retained_buffers.clear();
   });
   done->retained.swap(pending_retained_);
   done->retained_buffers.swap(pending_retained_buffers_);

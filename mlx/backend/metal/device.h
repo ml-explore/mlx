@@ -62,8 +62,9 @@ class MLX_API CommandEncoder {
   // Retain `arr`'s input and sibling storage until the current command buffer
   // completes, skipping storage donated to `arr` itself.
   void retain_inputs(const array& arr);
-  // Retain a raw MTL::Buffer until the current command buffer completes.
-  void retain_buffer(MTL::Buffer* buf);
+  // Retain `arr`'s raw output MTL::Buffer until the current command buffer
+  // completes (for cross-stream reads).
+  void retain_output(const array& arr);
 
   void dispatch_threadgroups(MTL::Size grid_dims, MTL::Size group_dims);
   void dispatch_threads(MTL::Size grid_dims, MTL::Size group_dims);

@@ -65,9 +65,7 @@ void eval(array& arr, bool needs_fence) {
   // Retain the raw buffer of output when it is passed to another stream, see
   // test_gpu_output_read_on_other_stream_lifetime for the test case.
   if (needs_fence) {
-    if (auto* ptr = arr.buffer().ptr(); ptr) {
-      encoder.retain_buffer(static_cast<MTL::Buffer*>(ptr));
-    }
+    encoder.retain_output(arr);
   }
 
   if (encoder.needs_commit()) {
