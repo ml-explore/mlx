@@ -5196,6 +5196,135 @@ class TestOps(mlx_tests.MLXTestCase):
                 idx = mx.argsort(a_mx)
                 self.assertTrue(np.array_equal(mx.take(a_mx, idx), np.sort(a_np)))
 
+    def test_sort_stability_and_signed_zero(self):
+        rng = np.random.default_rng(0)
+        pool = np.array(
+            [
+                np.nan,
+                -np.inf,
+                -2.0,
+                -1.0,
+                -0.0,
+                0.0,
+                1.0,
+                2.0,
+                np.inf,
+            ],
+            dtype=np.float32,
+        )
+        for dtype, uint_dt, sign_bit in [
+            (mx.float32, mx.uint32, 0x80000000),
+            (mx.float16, mx.uint16, 0x8000),
+            (mx.bfloat16, mx.uint16, 0x8000),
+        ]:
+            for size in [5, 127, 129, 1023, 2048, 3000, 32769]:
+                with self.subTest(dtype=dtype, size=size):
+                    x_f32 = rng.choice(pool, size=(2, size)).astype(np.float32)
+                    # Force interleaved -0.0, +0.0, and NaNs at the start.
+                    x_f32[:, :5] = np.array(
+                        [0.0, -0.0, np.nan, -0.0, 0.0], dtype=np.float32
+                    )
+                    x_mx = mx.array(x_f32, dtype=dtype)
+
+                    expected_idx = np.argsort(x_f32, axis=-1, kind="stable").astype(
+                        np.uint32
+                    )
+                    got_idx = np.array(mx.argsort(x_mx, axis=-1))
+                    self.assertTrue(np.array_equal(got_idx, expected_idx))
+
+                    got_vals = mx.sort(x_mx, axis=-1)
+                    expected_vals = np.take_along_axis(
+                        x_f32, expected_idx.astype(np.int64), axis=-1
+                    )
+                    self.assertTrue(
+                        mx.array_equal(
+                            got_vals,
+                            mx.array(expected_vals, dtype=dtype),
+                            equal_nan=True,
+                        )
+                    )
+                    # Check -0.0 sign-bit count is preserved.
+                    in_bits = np.array(x_mx.view(uint_dt))
+                    out_bits = np.array(got_vals.view(uint_dt))
+                    self.assertTrue(
+                        np.array_equal(
+                            np.sum(in_bits == sign_bit, axis=-1),
+                            np.sum(out_bits == sign_bit, axis=-1),
+                        )
+                    )
+
+    def test_sort_extremum_padding_and_dtypes(self):
+        rng = np.random.default_rng(1)
+        dtypes = [
+            (mx.bool_, np.bool_),
+            (mx.uint8, np.uint8),
+            (mx.int8, np.int8),
+            (mx.uint16, np.uint16),
+            (mx.int16, np.int16),
+            (mx.uint32, np.uint32),
+            (mx.int32, np.int32),
+            (mx.uint64, np.uint64),
+            (mx.int64, np.int64),
+        ]
+        for mx_dt, np_dt in dtypes:
+            for size in [5, 127, 129, 511, 1023, 2048, 3000]:
+                with self.subTest(dtype=mx_dt, size=size):
+                    if np_dt == np.bool_:
+                        pool = np.array([False, True], dtype=np.bool_)
+                    else:
+                        info = np.iinfo(np_dt)
+                        pool = np.array([info.min, 0, 1, 7, info.max], dtype=np_dt)
+                    x_np = rng.choice(pool, size=(2, size)).astype(np_dt)
+                    x_mx = mx.array(x_np, dtype=mx_dt)
+
+                    expected_vals = np.sort(x_np, axis=-1)
+                    expected_idx = np.argsort(x_np, axis=-1, kind="stable").astype(
+                        np.uint32
+                    )
+                    self.assertTrue(
+                        np.array_equal(np.array(mx.sort(x_mx, axis=-1)), expected_vals)
+                    )
+                    self.assertTrue(
+                        np.array_equal(
+                            np.array(mx.argsort(x_mx, axis=-1)), expected_idx
+                        )
+                    )
+
+    def test_sort_complex_partial_nan_padded(self):
+        rng = np.random.default_rng(2)
+        pool = np.array(
+            [
+                -1.0 + 0.0j,
+                0.0 - 1.0j,
+                0.0 + 1.0j,
+                1.0 + 0.0j,
+                complex(1.0, np.nan),
+                complex(np.nan, 2.0),
+                complex(-3.0, np.nan),
+            ],
+            dtype=np.complex64,
+        )
+        for size in [5, 127, 255, 1023, 3000]:
+            with self.subTest(size=size):
+                x_np = rng.choice(pool, size=size).astype(np.complex64)
+                x_mx = mx.array(x_np)
+
+                def key(i):
+                    v = x_np[i]
+                    if np.isnan(v.real) or np.isnan(v.imag):
+                        return (1, 0.0, 0.0, i)
+                    return (0, float(v.real), float(v.imag), i)
+
+                expected_idx = np.array(sorted(range(size), key=key), dtype=np.uint32)
+                expected_vals = x_np[expected_idx]
+
+                got_idx = np.array(mx.argsort(x_mx))
+                self.assertTrue(np.array_equal(got_idx, expected_idx))
+                got_vals = mx.sort(x_mx)
+                self.assertTrue(
+                    mx.array_equal(got_vals, mx.array(expected_vals), equal_nan=True)
+                )
+
     def test_to_from_fp8(self):
         vals = mx.array(
             [448, 256, 192, 128, 96, 64, 48, 32, 24, 16, 12, 8, 6, 4, 3, 2, 0.015625]
