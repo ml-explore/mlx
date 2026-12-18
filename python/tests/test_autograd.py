@@ -1981,6 +1981,21 @@ class TestAutograd(mlx_tests.MLXTestCase):
                     self.assertEqual(dx.dtype, dtype)
                     self.assertEqual(dx.item(), expected)
 
+    def test_tanh_second_derivative(self):
+        x = mx.array([-100.0, -0.5, 0.0, 0.5, 100.0])
+        t = np.tanh(np.array(x, dtype=np.float64))
+        expected = -2 * t * (1 - t**2)
+
+        grad_fn = mx.grad(lambda x: mx.tanh(x).sum())
+        d2 = mx.grad(lambda x: grad_fn(x).sum())(x)
+        self.assertTrue(np.allclose(d2, expected, atol=1e-6))
+
+        def jvp_fn(x):
+            return mx.jvp(mx.tanh, [x], [mx.ones_like(x)])[1][0].sum()
+
+        d2 = mx.grad(jvp_fn)(x)
+        self.assertTrue(np.allclose(d2, expected, atol=1e-6))
+
     def test_where_grad_nan_cotangent(self):
         x = mx.array([4.0, -1.0])
         grad = mx.grad(lambda x: mx.sqrt(mx.where(x > 0, x, 0.0)).sum())(x)

@@ -78,7 +78,7 @@ template <
     short tgp_size,
     short group_size,
     short bits>
-struct QuantizedBlockLoader {
+struct FpQuantizedBlockLoader {
   MLX_MTL_CONST short pack_factor = get_pack_factor<8, bits>();
   MLX_MTL_CONST short bytes_per_pack = get_bytes_per_pack();
   MLX_MTL_CONST short BCOLS_PACKED = BCOLS / pack_factor;
@@ -106,7 +106,7 @@ struct QuantizedBlockLoader {
   const device uint8_t* src;
   const device uint8_t* scales;
 
-  QuantizedBlockLoader(
+  FpQuantizedBlockLoader(
       const device uint8_t* src_,
       const device uint8_t* scales_,
       const int src_ld_,
@@ -224,7 +224,7 @@ METAL_FUNC void fp_qmm_t_impl(
   constexpr int BK_padded = (BK + 16 / sizeof(Wtype));
 
   // Instantiate Loader
-  using loader_w_t = QuantizedBlockLoader<
+  using loader_w_t = FpQuantizedBlockLoader<
       Wtype,
       BN,
       BK,
@@ -373,7 +373,7 @@ METAL_FUNC vec<Wtype, 4> dequantize_fp_x4(uint q, uint8_t s) {
   }
 }
 
-// QuantizedBlockLoader's thread mapping split into two steps: fetch() reads the
+// FpQuantizedBlockLoader's thread mapping in two steps: fetch() reads the
 // packed words and scales for one BK step into registers, store() dequantizes
 // them into threadgroup memory.
 template <
@@ -676,7 +676,7 @@ METAL_FUNC void fp_qmm_n_impl(
 
   constexpr int BN_padded = (BN + 16 / sizeof(T));
 
-  using loader_w_t = QuantizedBlockLoader<
+  using loader_w_t = FpQuantizedBlockLoader<
       T,
       BK,
       BN,
@@ -1316,7 +1316,7 @@ template <
   constexpr int BK_padded = (BK + 16 / sizeof(Wtype));
   constexpr int BN_padded = (BN + 16 / sizeof(Wtype));
 
-  using loader_w_t = QuantizedBlockLoader<
+  using loader_w_t = FpQuantizedBlockLoader<
       Wtype,
       transpose ? BN : BK,
       transpose ? BK : BN,

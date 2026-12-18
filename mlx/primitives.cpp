@@ -6095,11 +6095,12 @@ std::vector<array> Tanh::vjp(
     const std::vector<array>& primals,
     const std::vector<array>& cotangents,
     const std::vector<int>& argnums,
-    const std::vector<array>&) {
-  // The vjp conjugates the jvp's multiplier (a no-op for real inputs).
-  return {conjugate(
-      jvp(primals, {conjugate(cotangents[0], stream())}, argnums)[0],
-      stream())};
+    const std::vector<array>& outputs) {
+  auto& y = outputs[0];
+  auto one = array(1.0f, y.dtype());
+  auto dy =
+      multiply(subtract(one, y, stream()), add(one, y, stream()), stream());
+  return {multiply(cotangents[0], conjugate(dy, stream()), stream())};
 }
 
 std::vector<array> Tanh::jvp(
@@ -6108,8 +6109,12 @@ std::vector<array> Tanh::jvp(
     const std::vector<int>& argnums) {
   assert(primals.size() == 1);
   assert(argnums.size() == 1);
-  array cosh_sq = square(cosh(primals[0], stream()), stream());
-  return {divide(tangents[0], cosh_sq, stream())};
+  // 1 / cosh(x)^2 gives NaN in higher derivatives when cosh overflows
+  auto y = tanh(primals[0], stream());
+  auto one = array(1.0f, y.dtype());
+  auto dy =
+      multiply(subtract(one, y, stream()), add(one, y, stream()), stream());
+  return {multiply(tangents[0], dy, stream())};
 }
 
 std::pair<std::vector<array>, std::vector<int>> Tanh::vmap(

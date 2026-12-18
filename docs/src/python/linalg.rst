@@ -12,6 +12,7 @@ Linear Algebra
     tri_inv
     norm
     vector_norm
+    matrix_norm
     cholesky
     cholesky_inv
     cross
