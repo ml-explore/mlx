@@ -215,7 +215,16 @@ void steel_matmul_regular_axpby_nax(
     bm = 64;
     wm = 2;
   } else if (devc == 'd') {
-    if (N > M) {
+    if (K >= 8192 && std::min(M, N) >= 1024 && int64_t(M) * N >= 4096 * 4096 &&
+        a.dtype() != float32) {
+      // Faster for 16-bit types with long K and large outputs.
+      bm = 128;
+      bn = 128;
+      bk = 256;
+
+      wm = 4;
+      wn = 4;
+    } else if (N > M) {
       bm = 128;
       bn = 64;
 
