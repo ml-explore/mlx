@@ -1574,6 +1574,34 @@ class TestFast(mlx_tests.MLXTestCase):
                 )
                 self.assertTrue(mx.array_equal(out, expected))
 
+    @unittest.skipIf(not mx.is_available(mx.gpu), "No GPU available")
+    def test_custom_kernel_template_names(self):
+        custom_kernel = (
+            mx.fast.metal_kernel if mx.metal.is_available() else mx.fast.cuda_kernel
+        )
+        kernel = custom_kernel(
+            name="template_names",
+            input_names=["x"],
+            output_names=["out"],
+            source="out[0] = x[0] * A - B;",
+        )
+        x = mx.ones((1,), dtype=mx.float32)
+
+        def run(template):
+            (out,) = kernel(
+                inputs=[x],
+                template=template,
+                grid=(1, 1, 1),
+                threadgroup=(1, 1, 1),
+                output_shapes=[x.shape],
+                output_dtypes=[x.dtype],
+                stream=mx.gpu,
+            )
+            return out.item()
+
+        self.assertEqual(run([("A", 2), ("B", 1)]), 1.0)
+        self.assertEqual(run([("B", 2), ("A", 1)]), -1.0)
+
     @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
     def test_custom_function_metal_kernel_vmap_jvp(self):
         kernel = mx.fast.metal_kernel(
