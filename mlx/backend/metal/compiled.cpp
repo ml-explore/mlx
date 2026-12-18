@@ -1,5 +1,6 @@
 // Copyright © 2023-2024 Apple Inc.
 #include <fmt/format.h>
+#include <algorithm>
 #include <sstream>
 
 #include "mlx/backend/common/compiled.h"
@@ -202,15 +203,36 @@ inline void build_kernel(
         "  {0} tmp_{1} = {1}[index_{1}];\n", get_type_string(x.dtype()), xname);
   }
 
+  auto has_other_use = [&](const array& input, const array& cast) {
+    auto matches = [&](const array& x) { return x.id() == input.id(); };
+    if (std::any_of(outputs.begin(), outputs.end(), matches)) {
+      return true;
+    }
+    return std::any_of(tape.begin(), tape.end(), [&](const array& x) {
+      return x.id() != cast.id() &&
+          std::any_of(x.inputs().begin(), x.inputs().end(), matches);
+    });
+  };
+
   // Actually write the computation
   for (auto& x : tape) {
     os += fmt::format(
         "  {0} tmp_{1} = ", get_type_string(x.dtype()), namer.get_name(x));
     if (is_static_cast(x.primitive())) {
-      os += fmt::format(
-          "cast_to<{0}>(tmp_{1});\n",
-          get_type_string(x.dtype()),
-          namer.get_name(x.inputs()[0]));
+      const auto& input = x.inputs()[0];
+      const auto& name = namer.get_name(input);
+      if (is_scalar(input) && x.dtype() == bfloat16 &&
+          input.dtype() == float32 && has_other_use(input, x)) {
+        // All lanes have the same scalar bits. Broadcasting avoids a Metal
+        // compiler error when the float has other uses.
+        os += fmt::format(
+            "cast_to<bfloat16_t>(as_type<float>("
+            "simd_broadcast_first(as_type<uint32_t>(tmp_{}))));\n",
+            name);
+      } else {
+        os += fmt::format(
+            "cast_to<{0}>(tmp_{1});\n", get_type_string(x.dtype()), name);
+      }
     } else {
       os += x.primitive().name();
       os += "()(";
