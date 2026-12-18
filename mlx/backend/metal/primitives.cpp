@@ -216,6 +216,8 @@ void Cholesky::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto solve = d.get_kernel(upper_ ? "cholesky_solve_u" : "cholesky_solve_l");
   auto update_name = upper_ ? "cholesky_update_u" : "cholesky_update_l";
 #ifdef MLX_METAL_HAS_MPP
+  // MPP kernels can fail to compile on macOS VMs without Apple7 support.
+  // https://github.com/pytorch/pytorch/issues/196582
   if (d.mtl_device()->supportsFamily(MTL::GPUFamilyApple7)) {
     update_name = upper_ ? "cholesky_update_mpp_u" : "cholesky_update_mpp_l";
   }
