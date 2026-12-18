@@ -24,8 +24,6 @@ array_api_tests/test_linalg.py::test_vecdot
 array_api_tests/test_linalg.py::test_eigvals
 ### Fails on Metal: ords 2, -2 and "nuc" use SVD, which is CPU-only.
 array_api_tests/test_linalg.py::test_matrix_norm
-### The test passes `dtype` to `mx.sum`, which does not support it.
-array_api_tests/test_linalg.py::test_trace
 
 # test_has_names.py
 ## Missing Functions
@@ -84,12 +82,8 @@ array_api_tests/test_signatures.py::test_func_signature[unique_values]
 array_api_tests/test_signatures.py::test_func_signature[cumulative_sum]
 ### Missing argument `include_initial`
 array_api_tests/test_signatures.py::test_func_signature[cumulative_prod]
-### Missing argument `dtype`
-array_api_tests/test_signatures.py::test_func_signature[prod]
 ### Missing argument `correction`
 array_api_tests/test_signatures.py::test_func_signature[std]
-### Missing argument `dtype`
-array_api_tests/test_signatures.py::test_func_signature[sum]
 ### Missing argument `correction`
 array_api_tests/test_signatures.py::test_func_signature[var]
 ### Missing argument `device`
@@ -159,9 +153,9 @@ array_api_tests/test_statistical_functions.py::test_var
 array_api_tests/test_statistical_functions.py::test_cumulative_sum
 ### Missing argument `include_initial` and does not promote uint8 results to uint32
 array_api_tests/test_statistical_functions.py::test_cumulative_prod
-### Missing argument `include_initial` and does not promote uint8 results to uint32
+### Scalar booleans and 8- or 16-bit integers are not promoted.
 array_api_tests/test_statistical_functions.py::test_prod
-### Missing argument `include_initial` and does not promote uint8 results to uint32
+### Scalar booleans and 8- or 16-bit integers are not promoted.
 array_api_tests/test_statistical_functions.py::test_sum
 
 # test_manipulation_functions.py
