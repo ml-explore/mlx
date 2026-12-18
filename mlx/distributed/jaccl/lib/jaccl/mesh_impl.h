@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <cstdint>
 #include <memory>
 #include <span>
 
@@ -26,21 +27,35 @@ class MeshImpl {
         size_(size),
         connections_(conns),
         buffers_(buffers),
-        scatter_buffers_(scatter_buffers),
-        staging_mem_(
-            std::make_unique<char[]>(MESH_PIPELINE * MAX_BUFFER_SIZE)) {}
+        scatter_buffers_(scatter_buffers) {}
 
   MeshImpl() : rank_(0), size_(1) {}
 
   template <typename T, typename ReduceOp>
   void all_reduce(const T* in, T* out, int64_t size, ReduceOp reduce_op) {
-    // Fully connected all reduce with deterministic reduction order.
+    if (size <= 0) {
+      return;
+    }
+    if (size_ <= 1) {
+      if (in != out) {
+        std::copy_n(in, size, out);
+      }
+      return;
+    }
+
+    // Fully connected all reduce with deterministic rank 0 + 1 + ... + N-1
+    // reduction order.
     //
-    // We copy rank 0's data to the output buffer and then we reduce every
-    // subsequent rank in-place in the output.
+    // Out-of-place calls (in disjoint from out) read our rank's input directly
+    // from `in` without staging. Single-chunk in-place calls read our rank's
+    // input from send_buffer(sz, 0), and multi-chunk in-place calls on rank 0
+    // reduce directly into `out` once the chunk has been sent. We only allocate
+    // and populate staging_mem_ when multi-chunk aliasing inputs on rank > 0
+    // would otherwise be overwritten before reduction.
     //
-    // Our own data is copied to a staging buffer to ensure we can reduce it in
-    // the output when needed.
+    // Rank 0 and rank 1 are fused into a single pass (3-operand out-of-place
+    // reduce_op when src0, src1, and out are disjoint, or 2-operand in-place
+    // when rank_ == 0 and in == out), eliminating a separate copy into `out`.
 
     auto [sz, buffer_size] = buffer_size_from_message(size * sizeof(T));
     int64_t N = buffer_size / sizeof(T);
@@ -48,37 +63,85 @@ class MeshImpl {
     constexpr int WC_NUM = PIPELINE * MESH_MAX_PEERS * 2;
     int64_t total = static_cast<int64_t>(size);
     int num_peers = size_ - 1;
+    int64_t total_chunks = (total + N - 1) / N;
 
-    // A helper for convenient access to the staging buffer.
+    const bool aliases = (in == out) ||
+        (reinterpret_cast<uintptr_t>(in) <
+             reinterpret_cast<uintptr_t>(out + total) &&
+         reinterpret_cast<uintptr_t>(out) <
+             reinterpret_cast<uintptr_t>(in + total));
+    const bool in_place_rank0 = (in == out && rank_ == 0);
+    const bool single_chunk_in_place = (in == out && total_chunks == 1);
+    const bool need_staging =
+        aliases && !in_place_rank0 && !single_chunk_in_place;
+
+    if (need_staging && !staging_mem_) {
+      staging_mem_ = std::make_unique<char[]>(MESH_PIPELINE * MAX_BUFFER_SIZE);
+    }
+
+    // Helpers for accessing this rank's input and staging buffer.
     auto local_staging = [&](int buff) -> T* {
       return reinterpret_cast<T*>(staging_mem_.get() + buff * MAX_BUFFER_SIZE);
+    };
+    auto own_src = [&](int buff, int64_t w) -> const T* {
+      if (need_staging) {
+        return local_staging(buff);
+      }
+      if (single_chunk_in_place) {
+        return send_buffer(sz, 0).begin<T>();
+      }
+      return in + w;
     };
 
     // Counters to maintain the state of transfers
     int in_flight = 0;
     int64_t read_offset = 0;
     int completed_send_count[PIPELINE] = {0};
-    int recv_end[MESH_MAX_PEERS] = {0};
-    int reduce_chunk = 0;
+    int64_t recv_end[MESH_MAX_PEERS] = {0};
+    int64_t reduce_chunk = 0;
     int reduce_rank = 0;
 
-    // Total number of chunks
-    int64_t total_chunks = (total + N - 1) / N;
+    if (!need_staging) {
+      // Own-rank data is ready for every chunk once w < read_offset.
+      recv_end[rank_] = total_chunks;
+    }
+
+    auto advance_own_chunk = [&](int b) {
+      if (!need_staging) {
+        return;
+      }
+      int64_t next_local_chunk = reduce_chunk + PIPELINE;
+      if (next_local_chunk < total_chunks) {
+        int64_t off = next_local_chunk * N;
+        int64_t next_elems = std::min(N, total - off);
+        std::copy(in + off, in + off + next_elems, local_staging(b));
+        recv_end[rank_]++;
+      }
+    };
+
+    auto repost_peer_recv = [&](int peer, int b) {
+      int64_t next_chunk = reduce_chunk + PIPELINE;
+      if (next_chunk < total_chunks) {
+        recv_from(sz, peer, b);
+        in_flight++;
+      }
+    };
 
     // Prefill the pipeline
     int buff = 0;
     while (read_offset < total && buff < PIPELINE) {
       post_recv_all(sz, buff);
 
-      // Copy the local data to send buffer and staging buffer
       int64_t elems = std::min(N, total - read_offset);
-      std::copy(
-          in + read_offset, in + read_offset + elems, local_staging(buff));
+      if (need_staging) {
+        std::copy(
+            in + read_offset, in + read_offset + elems, local_staging(buff));
+        recv_end[rank_]++;
+      }
       std::copy(
           in + read_offset,
           in + read_offset + elems,
           send_buffer(sz, buff).begin<T>());
-      recv_end[rank_]++;
       post_send_all(sz, buff);
 
       buff++;
@@ -93,9 +156,8 @@ class MeshImpl {
       // If a send was completed mark how many completions we have received
       // for that buffer. If we have sent the buffer to all peers we can
       // reuse the send buffer so copy the next chunk of data into it and
-      // post the next send. local_staging is refilled later in the reduce
-      // loop, since the chunk in it may still be needed for the own-rank
-      // reduction step.
+      // post the next send. When staging is active, local_staging is refilled
+      // in the reduce loop once the previous own-rank chunk has been consumed.
       //
       // If a receive is completed then advance the pointer of completed
       // receives.
@@ -129,67 +191,65 @@ class MeshImpl {
         }
       }
 
-      // Process the received chunks in order.
+      // Process the received chunks in deterministic rank order.
       //
-      // Rank 0 is always copied as is. Our rank is always read from the
-      // staging area.
+      // Rank 0 and rank 1 are reduced together in a single pass, and any
+      // remaining ranks (2..size_-1) are reduced in order into `out + w`.
       while (reduce_chunk < total_chunks) {
         // w is our write location so break if it is ahead of the read location.
-        int64_t w = static_cast<int64_t>(reduce_chunk) * N;
+        int64_t w = reduce_chunk * N;
         if (w >= read_offset) {
           break;
         }
-        // We want to reduce the 'reduce_chunk' chunk but it hasn't arrived
-        // yet.
-        if (recv_end[reduce_rank] <= reduce_chunk) {
-          break;
-        }
-        int b = reduce_chunk % PIPELINE;
+        int b = static_cast<int>(reduce_chunk % PIPELINE);
         int64_t elems = std::min(N, total - w);
 
-        // Data is read from the staging area
-        if (reduce_rank == rank_) {
-          if (reduce_rank == 0) {
-            std::copy_n(local_staging(b), elems, out + w);
+        if (reduce_rank == 0) {
+          if (recv_end[0] <= reduce_chunk || recv_end[1] <= reduce_chunk) {
+            break;
+          }
+          if (in_place_rank0) {
+            reduce_op(recv_buffer(sz, b, 1).begin<T>(), out + w, elems);
+            repost_peer_recv(1, b);
           } else {
-            reduce_op(local_staging(b), out + w, elems);
+            const T* src0 =
+                (rank_ == 0) ? own_src(b, w) : recv_buffer(sz, b, 0).begin<T>();
+            const T* src1 =
+                (rank_ == 1) ? own_src(b, w) : recv_buffer(sz, b, 1).begin<T>();
+            reduce_op(src0, src1, out + w, elems);
+            if (rank_ == 0) {
+              advance_own_chunk(b);
+            } else {
+              repost_peer_recv(0, b);
+            }
+            if (rank_ == 1) {
+              advance_own_chunk(b);
+            } else {
+              repost_peer_recv(1, b);
+            }
           }
-
-          // Refill local_staging(b) for the next own-rank chunk and bump
-          // recv_end[rank_] to unblock its reduction.
-          int64_t next_local_chunk =
-              static_cast<int64_t>(reduce_chunk) + PIPELINE;
-          if (next_local_chunk < total_chunks) {
-            int64_t off = next_local_chunk * N;
-            int64_t next_elems = std::min(N, total - off);
-            std::copy(in + off, in + off + next_elems, local_staging(b));
-            recv_end[rank_]++;
+          reduce_rank = 2;
+          if (reduce_rank >= size_) {
+            reduce_rank = 0;
+            reduce_chunk++;
           }
-        }
-
-        // Data is read from the recv buffers
-        else {
-          if (reduce_rank == 0) {
-            std::copy_n(
-                recv_buffer(sz, b, reduce_rank).begin<T>(), elems, out + w);
+        } else {
+          if (recv_end[reduce_rank] <= reduce_chunk) {
+            break;
+          }
+          if (reduce_rank == rank_) {
+            reduce_op(own_src(b, w), out + w, elems);
+            advance_own_chunk(b);
           } else {
             reduce_op(
                 recv_buffer(sz, b, reduce_rank).begin<T>(), out + w, elems);
+            repost_peer_recv(reduce_rank, b);
           }
-
-          // Check if we need to post another receive
-          int64_t next_chunk = static_cast<int64_t>(reduce_chunk) + PIPELINE;
-          if (next_chunk < total_chunks) {
-            recv_from(sz, reduce_rank, b);
-            in_flight++;
+          reduce_rank++;
+          if (reduce_rank >= size_) {
+            reduce_rank = 0;
+            reduce_chunk++;
           }
-        }
-
-        // Means we processed that chunk so move to the next one
-        reduce_rank++;
-        if (reduce_rank >= size_) {
-          reduce_rank = 0;
-          reduce_chunk++;
         }
       }
     }
@@ -319,8 +379,10 @@ class MeshImpl {
     int64_t total = static_cast<int64_t>(count);
     int num_peers = size_ - 1;
 
-    // Seed the output with our own chunk.
-    std::copy_n(our_chunk, total, out);
+    // Seed the output with our own chunk (skip when already in place).
+    if (our_chunk != out) {
+      std::copy_n(our_chunk, total, out);
+    }
 
     // Counters to maintain the state of transfers
     int in_flight = 0;
