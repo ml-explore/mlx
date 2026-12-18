@@ -7,14 +7,20 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
+#include <optional>
 #include <random>
 #include <sstream>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
 #include <windows.h>
 #endif // _WIN32
+
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif // __APPLE__
 
 #include "mlx/backend/cuda/cuda.h"
 #include "mlx/io.h"
@@ -519,8 +525,155 @@ ThreadPool& thread_pool() {
   return *pool_;
 }
 
+#ifdef __APPLE__
+struct OpenFile {
+  int readers{0};
+  int64_t unread{0};
+  // Whether the file is read through the file cache, once its first read
+  // decides.
+  std::optional<bool> cached;
+};
+#endif // __APPLE__
+
+namespace {
+
+bool pread_all(int fd, size_t offset, size_t size, char* buffer) {
+  while (size != 0) {
+    auto m = pread(fd, buffer, size, offset);
+    if (m < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+    if (m == 0) {
+      return false;
+    }
+    buffer += m;
+    size -= m;
+    offset += m;
+  }
+  return true;
+}
+
+#ifdef __APPLE__
+
+// What loads may still allocate, from the system's last free memory count.
+struct LoadMemory {
+  std::mutex mtx;
+  // One send right, held for the life of the process.
+  mach_port_t host{mach_host_self()};
+  vm_statistics64_data_t stats{};
+  int64_t free_bytes{0};
+  // Bytes read since the system counted free memory.
+  int64_t landed{0};
+  // Bytes of open files not read yet, and of those read through the cache.
+  int64_t unread{0};
+  int64_t unread_cached{0};
+  // A file can have many readers, each reading some of its arrays.
+  std::unordered_map<std::string, OpenFile> files;
+};
+
+LoadMemory& load_memory() {
+  // Leak - see Scheduler singleton comment in scheduler.cpp.
+  static LoadMemory* memory = new LoadMemory;
+  return *memory;
+}
+
+// A cached read leaves a second copy of the file in the file cache. Under
+// memory pressure the system keeps those recent pages and compresses the
+// memory of other processes instead, so only cache a file that fits in the
+// memory that stays free after the rest of the load.
+bool fits_in_free_memory(LoadMemory& m, int64_t size) {
+  vm_statistics64_data_t stats{};
+  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+  if (host_statistics64(
+          m.host,
+          HOST_VM_INFO64,
+          reinterpret_cast<host_info64_t>(&stats),
+          &count) != KERN_SUCCESS) {
+    return true;
+  }
+  // Apps share a limit on how often the system counts memory. Over the limit,
+  // a call returns the last count made for any app, so the same count again
+  // is not news.
+  if (std::memcmp(&stats, &m.stats, sizeof(stats)) != 0) {
+    m.stats = stats;
+    m.free_bytes =
+        (int64_t(stats.free_count) - int64_t(stats.speculative_count)) *
+        int64_t(vm_page_size);
+    m.landed = 0;
+  }
+  return m.free_bytes - m.landed > size + m.unread + m.unread_cached;
+}
+
+// F_NOCACHE skips the file cache only for page aligned reads, so read whole
+// pages into a small aligned buffer and copy the bytes out.
+bool pread_uncached(int fd, size_t offset, size_t size, char* buffer) {
+  constexpr size_t max_staging = 1 << 22;
+  size_t start = offset / vm_page_size * vm_page_size;
+  size_t end = (offset + size + vm_page_size - 1) / vm_page_size * vm_page_size;
+  size_t staging_size = std::min(max_staging, end - start);
+  void* staging = nullptr;
+  if (posix_memalign(&staging, vm_page_size, staging_size) != 0) {
+    return false;
+  }
+  bool ok = true;
+  while (ok && size != 0) {
+    start = offset / vm_page_size * vm_page_size;
+    size_t skip = offset - start;
+    size_t n = std::min(size, staging_size - skip);
+    ok = pread_all(fd, start, skip + n, static_cast<char*>(staging));
+    if (ok) {
+      std::memcpy(buffer, static_cast<char*>(staging) + skip, n);
+    }
+    buffer += n;
+    offset += n;
+    size -= n;
+  }
+  free(staging);
+  return ok;
+}
+
+#endif // __APPLE__
+
+} // namespace
+
 ParallelFileReader::ParallelFileReader(std::string file_path)
-    : fd_(open_for_read(file_path)), label_(std::move(file_path)) {}
+    : fd_(open_for_read(file_path)), label_(std::move(file_path)) {
+#ifdef __APPLE__
+  if (fd_ >= 0) {
+    auto size = std::max<int64_t>(lseek(fd_, 0, SEEK_END), 0);
+    lseek(fd_, 0, SEEK_SET);
+    auto& m = load_memory();
+    std::lock_guard<std::mutex> lock(m.mtx);
+    file_ = &m.files[label_];
+    if (file_->readers++ == 0) {
+      file_->unread = size;
+      m.unread += size;
+    }
+  }
+#endif // __APPLE__
+}
+
+ParallelFileReader::~ParallelFileReader() {
+  if (fd_ >= 0) {
+    close(fd_);
+  }
+#ifdef __APPLE__
+  if (file_) {
+    auto& m = load_memory();
+    std::lock_guard<std::mutex> lock(m.mtx);
+    if (--file_->readers == 0) {
+      m.unread -= file_->unread;
+      if (file_->cached.value_or(false)) {
+        m.unread_cached -= file_->unread;
+      }
+      m.files.erase(label_);
+    }
+  }
+#endif // __APPLE__
+}
 
 ThreadPool& ParallelFileReader::thread_pool() {
   std::call_once(pool_once_, [this]() { pool_ = acquire_batch_pool(); });
@@ -549,23 +702,52 @@ void ParallelFileReader::read(char* data, size_t n) {
 }
 
 void ParallelFileReader::read(char* data, size_t n, size_t offset) {
-  auto readfn = [fd = fd_](size_t offset, size_t size, char* buffer) -> bool {
-    while (size != 0) {
-      auto m = pread(fd, buffer, size, offset);
-      if (m < 0) {
-        if (errno == EINTR) {
-          continue;
-        }
-        return false;
-      }
-      if (m == 0) {
-        return false;
-      }
-      buffer += m;
-      size -= m;
-      offset += m;
+#ifdef __APPLE__
+  // The first read decides for the file and all its readers.
+  std::call_once(cache_once_, [this]() {
+    if (!file_) {
+      return;
     }
+    auto& m = load_memory();
+    {
+      std::lock_guard<std::mutex> lock(m.mtx);
+      if (!file_->cached) {
+        file_->cached = fits_in_free_memory(m, file_->unread);
+        if (*file_->cached) {
+          m.unread_cached += file_->unread;
+        }
+      }
+      cached_ = *file_->cached;
+    }
+    // Without F_NOCACHE the reads go through the file cache anyway.
+    if (!cached_ && fcntl(fd_, F_NOCACHE, 1) != 0) {
+      cached_ = true;
+    }
+  });
+#endif // __APPLE__
+  auto readfn = [this](size_t offset, size_t size, char* buffer) {
+#ifdef __APPLE__
+    if (!file_) {
+      return pread_all(fd_, offset, size, buffer);
+    }
+    bool ok = cached_ ? pread_all(fd_, offset, size, buffer)
+                      : pread_uncached(fd_, offset, size, buffer);
+    if (!ok) {
+      return false;
+    }
+    auto& m = load_memory();
+    std::lock_guard<std::mutex> lock(m.mtx);
+    auto read = std::min<int64_t>(file_->unread, size);
+    file_->unread -= read;
+    m.unread -= read;
+    if (*file_->cached) {
+      m.unread_cached -= read;
+    }
+    m.landed += cached_ ? 2 * int64_t(size) : int64_t(size);
     return true;
+#else
+    return pread_all(fd_, offset, size, buffer);
+#endif // __APPLE__
   };
   // Read the whole batches in the pool and what is left in this thread.
   std::vector<std::future<bool>> futs;
