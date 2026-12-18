@@ -16,9 +16,10 @@ constant bool has_window = window_size > 0;
 
 // Visible keys [lo, hi) of the query at position pos
 METAL_FUNC int2 window_range(int pos, int N) {
-  int lo = int(max(long(0), long(pos) - long(window_size) + 1));
-  long hi = do_causal ? (long(pos) + 1) : (long(pos) + long(window_size));
-  return int2(lo, int(min(long(N), hi)));
+  int lo = int(max(int64_t(0), int64_t(pos) - int64_t(window_size) + 1));
+  int64_t hi =
+      do_causal ? (int64_t(pos) + 1) : (int64_t(pos) + int64_t(window_size));
+  return int2(lo, int(min(int64_t(N), hi)));
 }
 
 template <typename T, int D, int V = D>
@@ -309,8 +310,9 @@ template <typename T, int D, int V = D, int TK = (D + V > 512 ? 2 : 4)>
     // The earliest valid key falls in the valid window for
     // q_seq_idx = 0 -> pos = N - q_seq_len
     // This is uniform across block ids
-    const int min_valid_key =
-        int(max(long(0), long(N) - long(q_seq_len) - long(window_size) + 1));
+    const int min_valid_key = int(
+        max(int64_t(0),
+            int64_t(N) - int64_t(q_seq_len) - int64_t(window_size) + 1));
 
     // We find if we can uniformly skip over some iterations of
     // the loop over keys for all blocks
