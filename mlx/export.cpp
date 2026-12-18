@@ -4,7 +4,9 @@
 #include "mlx/compile_impl.h"
 #include "mlx/fast_primitives.h"
 #include "mlx/graph_utils.h"
+#include "mlx/ops.h"
 #include "mlx/primitives.h"
+#include "mlx/transforms.h"
 #include "mlx/transforms_impl.h"
 #include "mlx/utils.h"
 #include "mlx/version.h"
@@ -894,7 +896,13 @@ void FunctionExporter::export_function(const Args& args, const Kwargs& kwargs) {
         if (constants.insert({arr.id(), arr}).second) {
           serialize(os, arr.shape());
           serialize(os, arr.dtype());
-          os.write(arr.data<char>(), arr.nbytes());
+          if (arr.flags().row_contiguous) {
+            os.write(arr.data<char>(), arr.nbytes());
+          } else {
+            auto c = contiguous(arr);
+            eval(c);
+            os.write(c.data<char>(), c.nbytes());
+          }
         }
       } else {
         serialize(os, false);
