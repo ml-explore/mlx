@@ -89,6 +89,7 @@ instantiate_binary_types(Subtract)
 instantiate_binary_types(Power)
 instantiate_binary_types(Remainder)
 instantiate_binary_float(ArcTan2)
+instantiate_binary_float(Hypot)
 
 // NaNEqual only needed for floating point types with boolean output
 instantiate_binary_all(NaNEqual, float16, half, bool)

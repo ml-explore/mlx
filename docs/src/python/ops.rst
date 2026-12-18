@@ -98,6 +98,7 @@ Operations
    hadamard_transform
    hamming
    hanning
+   hypot
    identity
    imag
    inner
