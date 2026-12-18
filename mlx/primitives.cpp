@@ -3657,13 +3657,14 @@ std::vector<array> Power::vjp(
   std::vector<array> vjps;
   for (auto arg : argnums) {
     if (arg == 0) {
-      vjps.push_back(multiply(
-          power(
-              primals[0],
-              subtract(primals[1], array(1, primals[0].dtype()), stream()),
-              stream()),
+      // x ** 0 is constant. Use 0 as the exponent to get 0 and not inf * 0.
+      auto exp = where(
+          equal(primals[1], array(0, primals[1].dtype()), stream()),
           primals[1],
-          stream()));
+          subtract(primals[1], array(1, primals[0].dtype()), stream()),
+          stream());
+      vjps.push_back(
+          multiply(power(primals[0], exp, stream()), primals[1], stream()));
     } else {
       auto& exp = outputs[0];
       auto exp_vjp = multiply(log(primals[0], stream()), outputs[0], stream());
