@@ -146,14 +146,14 @@ template <
 
     kb_min_causal = (q_min / BK);
   } else if (has_window) {
-    long k_max = long(q_max) + long(window_size) - 1;
-    long kb_lim_l = (k_max + BK - 1) / BK;
-    kb_lim = int(min(long(params->NK), kb_lim_l));
+    int64_t k_max = int64_t(q_max) + int64_t(window_size) - 1;
+    int64_t kb_lim_64 = (k_max + BK - 1) / BK;
+    kb_lim = int(min(int64_t(params->NK), kb_lim_64));
   }
 
   if (has_window) {
     // The smallest k this block attends to is decided by the window
-    long k_min = max(long(0), long(q_min) - long(window_size) + 1);
+    int64_t k_min = max(int64_t(0), int64_t(q_min) - int64_t(window_size) + 1);
     kb_start = int(k_min / BK);
 
     // Move the K and V pointers to the first key block
@@ -162,9 +162,10 @@ template <
 
     // All queries in the block [q_min, q_max) attend to
     // keys [common_k_min, common_k_max)
-    long common_k_min = max(long(0), long(q_max) - long(window_size));
-    long common_k_max =
-        min(long(params->NK) * BK, long(q_min) + long(window_size));
+    int64_t common_k_min =
+        max(int64_t(0), int64_t(q_max) - int64_t(window_size));
+    int64_t common_k_max =
+        min(int64_t(params->NK) * BK, int64_t(q_min) + int64_t(window_size));
     kb_win_lo = int((common_k_min + BK - 1) / BK);
     kb_win_hi = int(common_k_max / BK);
   }
