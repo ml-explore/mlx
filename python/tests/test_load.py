@@ -571,6 +571,59 @@ class TestLoad(mlx_tests.MLXTestCase):
             else:
                 self.assertEqual(meta_load_dict[k], v)
 
+    @unittest.skipIf(platform.system() == "Windows", "GGUF is disabled on Windows")
+    def test_load_gguf_metadata_float64(self):
+        if not os.path.isdir(self.test_dir):
+            os.mkdir(self.test_dir)
+
+        U32, F64, ARRAY = 4, 12, 9
+
+        def string(b):
+            return struct.pack("<Q", len(b)) + b
+
+        def kv(name, type_id, payload):
+            return string(name) + struct.pack("<I", type_id) + payload
+
+        f64_array = struct.pack("<IQ3d", F64, 3, 1.5, -2.5, 3.5)
+        cases = {
+            "scalar": kv(b"a", F64, struct.pack("<d", 1.5)),
+            "array": kv(b"a", ARRAY, f64_array),
+        }
+        expected = {"scalar": mx.array(1.5), "array": mx.array([1.5, -2.5, 3.5])}
+
+        for name, first in cases.items():
+            with self.subTest(case=name):
+                path = os.path.join(self.test_dir, f"f64_meta_{name}.gguf")
+                with open(path, "wb") as f:
+                    f.write(b"GGUF" + struct.pack("<IQQ", 3, 0, 2))
+                    f.write(first)
+                    f.write(kv(b"b", U32, struct.pack("<I", 7)))
+                _, meta = mx.load(path, return_metadata=True)
+                self.assertEqual(set(meta.keys()), {"a", "b"})
+                self.assertTrue(mx.array_equal(meta["a"], expected[name]))
+                self.assertEqual(meta["b"].dtype, mx.uint32)
+                self.assertEqual(meta["b"].item(), 7)
+
+    @unittest.skipIf(platform.system() == "Windows", "GGUF is disabled on Windows")
+    def test_load_gguf_metadata_array_too_large(self):
+        if not os.path.isdir(self.test_dir):
+            os.mkdir(self.test_dir)
+
+        U8, ARRAY = 0, 9
+        n = 2**31
+        path = os.path.join(self.test_dir, "large_meta_array.gguf")
+        with open(path, "wb") as f:
+            f.write(b"GGUF" + struct.pack("<IQQ", 3, 0, 1))
+            f.write(struct.pack("<Q", 1) + b"a" + struct.pack("<I", ARRAY))
+            f.write(struct.pack("<IQ", U8, n))
+            # Sparse, so the declared elements fit in the file
+            f.truncate(f.tell() + n)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "too large"):
+                mx.load(path, return_metadata=True)
+        finally:
+            os.remove(path)
+
     def test_save_and_load_fs(self):
         if not os.path.isdir(self.test_dir):
             os.mkdir(self.test_dir)
