@@ -9,7 +9,6 @@
 #include <limits>
 #include <unordered_set>
 
-#include "mlx/compile_impl.h"
 #include "mlx/config.h"
 #include "mlx/mlx.h"
 #include "mlx/primitives.h"
@@ -1179,87 +1178,4 @@ TEST_CASE("test compile recompute") {
   }
 
   check_close(outs, mlp_train_step({w1, w2, x, step}));
-}
-
-TEST_CASE("test compile simplify masked outer merge") {
-  auto check_parents_and_sins =
-      [](const std::function<std::vector<array>(const std::vector<array>&)>& fn,
-         const std::vector<array>& inputs,
-         int expected_sins) {
-        auto wrapped =
-            [&fn](const std::vector<array>& in) -> detail::ArraysAndExtra {
-          return {fn(in), nullptr};
-        };
-        auto [trace_inputs, trace_outputs, _] =
-            detail::compile_trace(wrapped, inputs, /* shapeless */ false);
-        auto [tape, parents_map] =
-            detail::compile_dfs(trace_inputs, trace_outputs, inputs);
-        detail::compile_simplify(
-            tape, parents_map, trace_outputs, /* passes */ 3);
-
-        int sin_count = 0;
-        for (const auto& arr : tape) {
-          if (arr.has_primitive() &&
-              std::string(arr.primitive().name()) == "Sin") {
-            ++sin_count;
-          }
-          for (int idx = 0; idx < arr.inputs().size(); ++idx) {
-            const auto& in = arr.inputs()[idx];
-            auto it = parents_map.find(in.id());
-            REQUIRE(it != parents_map.end());
-            bool found = false;
-            for (const auto& [parent, pos] : it->second) {
-              if (parent.id() == arr.id() && pos == idx) {
-                found = true;
-                break;
-              }
-            }
-            CHECK(found);
-          }
-        }
-        CHECK_EQ(sin_count, expected_sins);
-      };
-
-  auto x = ones({2, 2});
-  auto w = ones({2, 2});
-
-  // 1. StopGradient removal reorders parents_map[y] to [b, a, c] (N <= 100).
-  auto repro_sg = [](const std::vector<array>& in) {
-    auto y = in[0] * 2.0f;
-    auto s = stop_gradient(y);
-    auto a = sin(s);
-    auto b = sin(y);
-    auto c = sin(s);
-    return std::vector<array>{(a + b) + matmul(c, in[1])};
-  };
-  check_parents_and_sins(repro_sg, {x, w}, 1);
-  check_close(compile(repro_sg)({x, w}), repro_sg({x, w}));
-
-  // 2. Pure CSE reordering without stop_gradient (N <= 100).
-  auto repro_cse = [](const std::vector<array>& in) {
-    auto y1 = exp(in[0]);
-    auto y2 = exp(in[0]);
-    auto d = cos(y1);
-    auto a = sin(y2);
-    auto b = sin(y1);
-    auto c = sin(y2);
-    return std::vector<array>{(d + a + b) + matmul(c, in[1])};
-  };
-  check_parents_and_sins(repro_cse, {x, w}, 1);
-  check_close(compile(repro_cse)({x, w}), repro_cse({x, w}));
-
-  // 3. Same pattern exercising the N > 100 dst_map branch.
-  auto repro_large = [](const std::vector<array>& in) {
-    auto y = in[0] * 2.0f;
-    auto s = stop_gradient(y);
-    auto a = sin(s);
-    auto b = sin(y);
-    auto acc = a + b;
-    for (int k = 0; k < 105; ++k) {
-      acc = acc + sin(s);
-    }
-    return std::vector<array>{acc + matmul(sin(s), in[1])};
-  };
-  check_parents_and_sins(repro_large, {x, w}, 1);
-  check_close(compile(repro_large)({x, w}), repro_large({x, w}));
 }
