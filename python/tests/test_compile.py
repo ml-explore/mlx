@@ -2051,6 +2051,25 @@ class TestCompile(mlx_tests.MLXTestCase):
         for a, b in zip(out, expected):
             self.assertTrue(mx.allclose(a, b, atol=1e-5))
 
+    def test_compile_simplify_masked_outer_merge(self):
+        x = mx.array([1.0, 2.0])
+
+        # n = 1 exercises the N <= 100 branch; n = 105 exercises N > 100.
+        for n in (1, 105):
+
+            def fn(x):
+                s = mx.stop_gradient(x)
+                out = mx.sin(s) + mx.sin(x)
+                for _ in range(n):
+                    out = out + mx.sin(s)
+                return out
+
+            out = mx.compile(fn)(x)
+            buf = io.StringIO()
+            mx.export_to_dot(buf, out)
+            self.assertEqual(buf.getvalue().count("Sin"), 1)
+            self.assertTrue(mx.allclose(out, fn(x)))
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()
