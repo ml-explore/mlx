@@ -810,6 +810,20 @@ class TestExportImport(mlx_tests.MLXTestCase):
                 self.assertEqual(y.shape, (B, seq_len, H))
                 self.assertTrue(mx.allclose(y, expected))
 
+    def test_export_import_non_contiguous_constants(self):
+        path = os.path.join(self.test_dir, "fn.mlxfn")
+
+        bcast = mx.broadcast_to(mx.array([42], dtype=mx.int32), (4096,))
+        rev = mx.arange(8, dtype=mx.int32)[::-1]
+        trans = mx.arange(12, dtype=mx.int32).reshape(3, 4).T
+        for name, const in (("bcast", bcast), ("rev", rev), ("trans", trans)):
+            with self.subTest(name):
+                mx.eval(const)
+                x = mx.zeros(const.shape, dtype=mx.int32)
+                mx.export_function(path, lambda x: (x + const,), x)
+                (out,) = mx.import_function(path)(x)
+                self.assertTrue(mx.array_equal(out, const))
+
     def test_export_import_metadata(self):
         path = os.path.join(self.test_dir, "fn.mlxfn")
 
