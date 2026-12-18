@@ -880,4 +880,7 @@ void init_linalg(nb::module_& parent_module) {
   parent_module.attr("matrix_norm") = m.attr("norm");
   m.attr("matrix_transpose") = parent_module.attr("matrix_transpose");
   m.attr("outer") = parent_module.attr("outer");
+  m.attr("matmul") = parent_module.attr("matmul");
+  m.attr("tensordot") = parent_module.attr("tensordot");
+  m.attr("vecdot") = parent_module.attr("vecdot");
 }
