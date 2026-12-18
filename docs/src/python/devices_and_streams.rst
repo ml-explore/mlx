@@ -22,5 +22,9 @@ Devices and Streams
    stream
    synchronize
    clear_streams
+   set_stream_budget
+   clear_stream_budget
+   reset_stream_budget
+   get_stream_usage
    device_count
    device_info

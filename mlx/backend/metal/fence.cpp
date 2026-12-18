@@ -80,6 +80,7 @@ void Fence::wait(Stream stream, const array& x, uint32_t value) {
   compute_encoder.set_bytes(value, 1);
   compute_encoder.dispatch_threads(kernel_dims, kernel_dims);
   compute_encoder.end_encoding(true);
+  compute_encoder.mark_fence_wait();
 
   compute_encoder.get_command_buffer()->addCompletedHandler(
       [fence_ = fence_](MTL::CommandBuffer* cbuf) {});

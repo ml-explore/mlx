@@ -70,4 +70,19 @@ MLX_API void synchronize(ThreadLocalStream);
 /* Destroy all streams created in current thread. */
 MLX_API void clear_streams();
 
+/**
+ * Limit the GPU time of a stream to budget_ms in each window of period_ms.
+ * A budget of 0 pauses the stream.
+ */
+MLX_API void set_stream_budget(Stream s, double budget_ms, double period_ms);
+
+/** Remove the GPU time limit of a stream. */
+MLX_API void clear_stream_budget(Stream s);
+
+/** Start a new budget window of a stream now. */
+MLX_API void reset_stream_budget(Stream s);
+
+/** Get the GPU time in milliseconds that a stream has used. */
+MLX_API double get_stream_usage(Stream s);
+
 } // namespace mlx::core
