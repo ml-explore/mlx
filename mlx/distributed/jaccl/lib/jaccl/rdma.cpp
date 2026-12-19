@@ -3,6 +3,7 @@
 #include <dlfcn.h>
 #include <unistd.h>
 #include <cerrno>
+#include <cstdlib>
 #include <iostream>
 #include <sstream>
 #include <system_error>
@@ -29,6 +30,35 @@ void* page_aligned_alloc(size_t num_bytes) {
     return nullptr;
   }
   return buf;
+}
+
+ibv_mtu normalize_mtu(int raw) {
+  if (raw >= static_cast<int>(IBV_MTU_256) &&
+      raw <= static_cast<int>(IBV_MTU_4096)) {
+    return static_cast<ibv_mtu>(raw);
+  }
+  return IBV_MTU_1024;
+}
+
+int parse_env_mtu_override() {
+  const char* env = std::getenv("JACCL_PATH_MTU");
+  if (env == nullptr || env[0] == '\0') {
+    return 0;
+  }
+  switch (std::atoi(env)) {
+    case 256:
+      return static_cast<int>(IBV_MTU_256);
+    case 512:
+      return static_cast<int>(IBV_MTU_512);
+    case 1024:
+      return static_cast<int>(IBV_MTU_1024);
+    case 2048:
+      return static_cast<int>(IBV_MTU_2048);
+    case 4096:
+      return static_cast<int>(IBV_MTU_4096);
+    default:
+      return 0;
+  }
 }
 
 } // namespace
@@ -120,7 +150,9 @@ Connection::Connection(ibv_context* ctx_)
     : ctx(ctx_),
       protection_domain(nullptr),
       completion_queue(nullptr),
-      queue_pair(nullptr) {
+      queue_pair(nullptr),
+      src{},
+      negotiated_mtu(IBV_MTU_1024) {
   src.local_id = -1;
 }
 
@@ -130,6 +162,7 @@ Connection::Connection(Connection&& c) : Connection(nullptr) {
   std::swap(completion_queue, c.completion_queue);
   std::swap(queue_pair, c.queue_pair);
   std::swap(src, c.src);
+  std::swap(negotiated_mtu, c.negotiated_mtu);
   std::swap(failure_, c.failure_);
   std::swap(empty_polls_, c.empty_polls_);
   std::swap(stall_start_, c.stall_start_);
@@ -231,7 +264,7 @@ const Destination& Connection::info() {
     return src;
   }
 
-  ibv_port_attr port_attr;
+  ibv_port_attr port_attr = {};
   ibv().query_port(ctx, 1, &port_attr);
   ibv_gid gid = {};
   bool found_gid = false;
@@ -257,12 +290,30 @@ const Destination& Connection::info() {
     throw std::runtime_error(msg.str());
   }
 
+  ibv_mtu port_mtu = normalize_mtu(static_cast<int>(port_attr.active_mtu));
+  if (int override_mtu = parse_env_mtu_override(); override_mtu != 0) {
+    port_mtu = static_cast<ibv_mtu>(override_mtu);
+  }
+
   src.local_id = port_attr.lid;
   src.queue_pair_number = queue_pair->qp_num;
   src.packet_sequence_number = 7;
+  src.active_mtu = static_cast<int>(port_mtu);
   src.global_identifier = gid;
 
   return src;
+}
+
+void Connection::queue_pair_reset() {
+  ibv_qp_attr attr = {};
+  attr.qp_state = IBV_QPS_RESET;
+
+  if (int status = ibv().modify_qp(queue_pair, &attr, IBV_QP_STATE);
+      status != 0) {
+    std::ostringstream msg;
+    msg << "[jaccl] Changing queue pair to RESET failed with errno " << status;
+    throw std::invalid_argument(msg.str());
+  }
 }
 
 void Connection::queue_pair_init() {
@@ -283,11 +334,17 @@ void Connection::queue_pair_init() {
   }
 }
 
-void Connection::queue_pair_rtr(const Destination& dst) {
+ibv_mtu Connection::negotiated_target_mtu(const Destination& dst) const {
+  ibv_mtu local_mtu = normalize_mtu(src.active_mtu);
+  ibv_mtu remote_mtu = normalize_mtu(dst.active_mtu);
+  return std::min(local_mtu, remote_mtu);
+}
+
+int Connection::queue_pair_rtr_try(const Destination& dst, ibv_mtu path_mtu) {
   ibv_qp_attr attr = {};
   memset(&attr, 0, sizeof(attr));
   attr.qp_state = IBV_QPS_RTR;
-  attr.path_mtu = IBV_MTU_1024;
+  attr.path_mtu = path_mtu;
   attr.rq_psn = dst.packet_sequence_number;
   attr.dest_qp_num = dst.queue_pair_number;
   attr.ah_attr.dlid = dst.local_id;
@@ -306,11 +363,27 @@ void Connection::queue_pair_rtr(const Destination& dst) {
   int mask = IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |
       IBV_QP_RQ_PSN;
 
-  if (int status = ibv().modify_qp(queue_pair, &attr, mask); status != 0) {
+  int status = ibv().modify_qp(queue_pair, &attr, mask);
+  if (status == 0) {
+    negotiated_mtu = path_mtu;
+  }
+  return status;
+}
+
+void Connection::queue_pair_rtr_exact(
+    const Destination& dst,
+    ibv_mtu path_mtu) {
+  int status = queue_pair_rtr_try(dst, path_mtu);
+  if (status != 0) {
     std::ostringstream msg;
-    msg << "[jaccl] Changing queue pair to RTR failed with errno " << status;
+    msg << "[jaccl] Changing queue pair to RTR with path_mtu="
+        << mtu_to_bytes(path_mtu) << " failed with errno " << status;
     throw std::invalid_argument(msg.str());
   }
+}
+
+void Connection::queue_pair_rtr(const Destination& dst) {
+  queue_pair_rtr_exact(dst, negotiated_target_mtu(dst));
 }
 
 void Connection::queue_pair_rts() {

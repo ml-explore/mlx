@@ -27,6 +27,23 @@ constexpr int MAX_RECV_WR = 32;
 constexpr int BUFFER_SIZES = 8;
 constexpr int NUM_BUFFERS = 2;
 constexpr int FRAME_SIZE = 4096;
+
+inline constexpr int mtu_to_bytes(ibv_mtu mtu) {
+  switch (mtu) {
+    case IBV_MTU_256:
+      return 256;
+    case IBV_MTU_512:
+      return 512;
+    case IBV_MTU_1024:
+      return 1024;
+    case IBV_MTU_2048:
+      return 2048;
+    case IBV_MTU_4096:
+      return 4096;
+    default:
+      return 1024;
+  }
+}
 constexpr uint64_t STALL_CHECK_POLLS = 1024;
 constexpr std::chrono::milliseconds STALL_QUERY_INTERVAL{100};
 constexpr std::chrono::milliseconds STALL_WAKE_QUERY{2};
@@ -45,8 +62,8 @@ struct is_container<
 inline std::pair<int, int64_t> buffer_size_from_message(int64_t msg) {
   if (__builtin_available(macOS 26.3, iOS 26.3, tvOS 26.3, visionOS 26.3, *)) {
     for (int k = BUFFER_SIZES - 1; k > 0; k--) {
-      if (msg >= FRAME_SIZE * (1 << k)) {
-        return {k, FRAME_SIZE * (1 << k)};
+      if (msg >= static_cast<int64_t>(FRAME_SIZE) * (1LL << k)) {
+        return {k, static_cast<int64_t>(FRAME_SIZE) * (1LL << k)};
       }
     }
   }
@@ -102,6 +119,7 @@ struct Destination {
   int local_id;
   int queue_pair_number;
   int packet_sequence_number;
+  int active_mtu;
   ibv_gid global_identifier;
 };
 
@@ -176,6 +194,11 @@ struct Connection {
   ibv_cq* completion_queue;
   ibv_qp* queue_pair;
   Destination src; // holds the local information
+  ibv_mtu negotiated_mtu{IBV_MTU_1024};
+
+  int path_mtu_bytes() const {
+    return mtu_to_bytes(negotiated_mtu);
+  }
 
   Connection(ibv_context* ctx_);
   Connection(Connection&& c);
@@ -190,7 +213,11 @@ struct Connection {
   void create_queue_pair();
 
   const Destination& info();
+  void queue_pair_reset();
   void queue_pair_init();
+  ibv_mtu negotiated_target_mtu(const Destination& dst) const;
+  int queue_pair_rtr_try(const Destination& dst, ibv_mtu path_mtu);
+  void queue_pair_rtr_exact(const Destination& dst, ibv_mtu path_mtu);
   void queue_pair_rtr(const Destination& dst);
   void queue_pair_rts();
 
@@ -214,7 +241,11 @@ struct Connection {
     if (int status =
             ibv_post_send(queue_pair, &work_request, &bad_work_request);
         status != 0) {
-      fail("Send failed with error code " + std::to_string(status));
+      std::ostringstream msg;
+      msg << "Send failed with error code " << status << " (qp "
+          << (queue_pair ? queue_pair->qp_num : 0) << ", wr_id "
+          << work_request_id << ", len " << entry.length << ")";
+      fail(msg.str());
     }
   }
 
@@ -232,7 +263,11 @@ struct Connection {
     if (int status =
             ibv_post_recv(queue_pair, &work_request, &bad_work_request);
         status != 0) {
-      fail("Recv failed with error code " + std::to_string(status));
+      std::ostringstream msg;
+      msg << "Recv failed with error code " << status << " (qp "
+          << (queue_pair ? queue_pair->qp_num : 0) << ", wr_id "
+          << work_request_id << ", len " << entry.length << ")";
+      fail(msg.str());
     }
   }
 

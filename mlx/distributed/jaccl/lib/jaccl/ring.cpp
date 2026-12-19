@@ -5,6 +5,7 @@
 #include "jaccl/types.h"
 
 #include <algorithm>
+#include <iostream>
 
 namespace jaccl {
 
@@ -83,17 +84,67 @@ void RingGroup::initialize() {
   auto all_left_infos = side_channel_.all_gather(left_info);
   auto all_right_infos = side_channel_.all_gather(right_info);
 
-  // Transition queue pairs to RTS
+  // Transition queue pairs to RTR symmetrically so UC peers never run
+  // mismatched path_mtu if one side rejects >1024B.
   int left_peer = (rank_ + size_ - 1) % size_;
+  int right_peer = (rank_ + 1) % size_;
+  int local_rtr_fallback = 0;
+  int local_rtr_fatal = 0;
   for (int i = 0; i < left_.size(); i++) {
     auto peer_info = all_right_infos[left_peer][i];
-    left_[i].queue_pair_rtr(peer_info);
-    left_[i].queue_pair_rts();
+    ibv_mtu target_mtu = left_[i].negotiated_target_mtu(peer_info);
+    int status = left_[i].queue_pair_rtr_try(peer_info, target_mtu);
+    if (status != 0) {
+      if (target_mtu > IBV_MTU_1024) {
+        local_rtr_fallback = 1;
+      } else if (local_rtr_fatal == 0) {
+        local_rtr_fatal = status;
+      }
+    }
   }
-  int right_peer = (rank_ + 1) % size_;
   for (int i = 0; i < right_.size(); i++) {
     auto peer_info = all_left_infos[right_peer][i];
-    right_[i].queue_pair_rtr(peer_info);
+    ibv_mtu target_mtu = right_[i].negotiated_target_mtu(peer_info);
+    int status = right_[i].queue_pair_rtr_try(peer_info, target_mtu);
+    if (status != 0) {
+      if (target_mtu > IBV_MTU_1024) {
+        local_rtr_fallback = 1;
+      } else if (local_rtr_fatal == 0) {
+        local_rtr_fatal = status;
+      }
+    }
+  }
+  auto all_fallback = side_channel_.all_gather(local_rtr_fallback);
+  bool any_fallback = std::any_of(
+      all_fallback.begin(), all_fallback.end(), [](int v) { return v != 0; });
+  if (any_fallback) {
+    std::cerr << IBV_TAG
+              << " Symmetric path_mtu fallback to 1024B across ring peers"
+              << std::endl;
+    for (int i = 0; i < left_.size(); i++) {
+      auto peer_info = all_right_infos[left_peer][i];
+      left_[i].queue_pair_reset();
+      left_[i].queue_pair_init();
+      left_[i].queue_pair_rtr_exact(peer_info, IBV_MTU_1024);
+    }
+    for (int i = 0; i < right_.size(); i++) {
+      auto peer_info = all_left_infos[right_peer][i];
+      right_[i].queue_pair_reset();
+      right_[i].queue_pair_init();
+      right_[i].queue_pair_rtr_exact(peer_info, IBV_MTU_1024);
+    }
+  } else if (local_rtr_fatal != 0) {
+    std::ostringstream msg;
+    msg << "[jaccl] Changing queue pair to RTR failed with errno "
+        << local_rtr_fatal;
+    throw std::invalid_argument(msg.str());
+  }
+
+  // Transition queue pairs to RTS
+  for (int i = 0; i < left_.size(); i++) {
+    left_[i].queue_pair_rts();
+  }
+  for (int i = 0; i < right_.size(); i++) {
     right_[i].queue_pair_rts();
   }
 }

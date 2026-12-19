@@ -239,6 +239,17 @@ class FakeRDMAFabric {
   std::atomic<int> dealloc_pd_while_mr_alive{};
   std::atomic<int> dereg_null_mr{};
   std::atomic<bool> fail_next_reg_mr{false};
+  std::atomic<ibv_mtu> reject_mtu_above{IBV_MTU_4096};
+
+  bool all_rtr_mtus_equal(ibv_mtu expected) {
+    std::lock_guard lock(mutex_);
+    if (rtr_mtus_.empty()) {
+      return false;
+    }
+    return std::ranges::all_of(
+        rtr_mtus_ | std::views::values,
+        [expected](ibv_mtu mtu) { return mtu == expected; });
+  }
 
  private:
   struct AllGatherSlot {
@@ -373,7 +384,15 @@ class FakeRDMAFabric {
   }
 
   static int modify_qp(ibv_qp* qp, ibv_qp_attr* attr, int attr_mask) {
+    auto* self = instance_;
     auto* fqp = fake_qp(qp);
+    if (attr_mask & IBV_QP_PATH_MTU) {
+      if (attr->path_mtu > self->reject_mtu_above.load()) {
+        return EINVAL;
+      }
+      std::lock_guard lock(self->mutex_);
+      self->rtr_mtus_[qp->qp_num] = attr->path_mtu;
+    }
     if (attr_mask & IBV_QP_STATE) {
       fqp->qp.state = attr->qp_state;
       fqp->kernel_state.store(attr->qp_state);
@@ -569,6 +588,7 @@ class FakeRDMAFabric {
   std::mutex mutex_;
   uint32_t next_qpn_{1};
   std::unordered_map<uint32_t, std::unique_ptr<FakeQP>> qps_;
+  std::unordered_map<uint32_t, ibv_mtu> rtr_mtus_;
   std::unordered_map<ibv_pd*, int> pd_qps_;
   std::unordered_map<ibv_pd*, int> pd_mrs_;
   std::atomic<UnplugMode> unplug_mode_{UnplugMode::None};
@@ -1010,5 +1030,78 @@ TEST_CASE("test jaccl mesh teardown order, failed reg_mr, and config default") {
     }
     CHECK_EQ(fabric.dereg_null_mr.load(), 0);
     CHECK_EQ(fabric.active_mrs.load(), 0);
+  }
+}
+
+TEST_CASE("test jaccl path_mtu negotiation, symmetric fallback, and wr info") {
+  // Negotiate 4096B MTU and symmetrically fall back to 1024B on Mesh and Ring.
+  for (bool ring : {false, true}) {
+    for (ibv_mtu cap : {IBV_MTU_4096, IBV_MTU_1024}) {
+      FakeRDMAFabric fabric;
+      fabric.reject_mtu_above.store(cap);
+      auto [g0, g1] = make_groups(
+          fabric,
+          {
+              {{}, {"fake_rdma_0"}},
+              {{"fake_rdma_1"}, {}},
+          },
+          ring);
+      REQUIRE(g0);
+      REQUIRE(g1);
+      CHECK(fabric.all_rtr_mtus_equal(cap));
+
+      std::vector<float> in0(1024, 1.5f), out0(1024, 0.0f);
+      std::vector<float> in1(1024, 2.5f), out1(1024, 0.0f);
+      auto n_bytes = in0.size() * sizeof(float);
+      auto [t0, t1] = both_throw(
+          [&] {
+            g0->all_sum(in0.data(), out0.data(), n_bytes, jaccl::Float32);
+          },
+          [&] {
+            g1->all_sum(in1.data(), out1.data(), n_bytes, jaccl::Float32);
+          });
+      CHECK_FALSE(t0);
+      CHECK_FALSE(t1);
+      CHECK_EQ(out0[0], 4.0f);
+      CHECK_EQ(out1[0], 4.0f);
+    }
+  }
+
+  // Verify post_recv and post_send errors include qp, wr_id, and len.
+  {
+    FakeRDMAFabric fabric;
+    auto c = make_connection("fake_rdma_0");
+    auto qpn = c.queue_pair->qp_num;
+    jaccl::SharedBuffer buf(4096);
+    buf.register_to_protection_domain(c.protection_domain);
+    fabric.unmap_mmio(c.queue_pair);
+
+    std::string recv_err;
+    try {
+      c.post_recv(buf, 42);
+    } catch (const std::runtime_error& e) {
+      recv_err = e.what();
+    }
+    CHECK(contains(recv_err, "qp " + std::to_string(qpn)));
+    CHECK(contains(recv_err, "wr_id 42"));
+    CHECK(contains(recv_err, "len 4096"));
+  }
+  {
+    FakeRDMAFabric fabric;
+    auto c = make_connection("fake_rdma_0");
+    auto qpn = c.queue_pair->qp_num;
+    jaccl::SharedBuffer buf(8192);
+    buf.register_to_protection_domain(c.protection_domain);
+    fabric.unmap_mmio(c.queue_pair);
+
+    std::string send_err;
+    try {
+      c.post_send(buf, 99);
+    } catch (const std::runtime_error& e) {
+      send_err = e.what();
+    }
+    CHECK(contains(send_err, "qp " + std::to_string(qpn)));
+    CHECK(contains(send_err, "wr_id 99"));
+    CHECK(contains(send_err, "len 8192"));
   }
 }

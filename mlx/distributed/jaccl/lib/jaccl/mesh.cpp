@@ -5,6 +5,7 @@
 #include "jaccl/types.h"
 
 #include <algorithm>
+#include <iostream>
 #include <ranges>
 
 namespace jaccl {
@@ -91,14 +92,60 @@ void MeshGroup::initialize() {
   }
   auto all_infos = side_channel_.all_gather(info);
 
-  // Transition queue pairs to RTS
+  // Transition queue pairs to RTR symmetrically so UC peers never run
+  // mismatched path_mtu if one side rejects >1024B.
+  int local_rtr_fallback = 0;
+  int local_rtr_fatal = 0;
   for (int w = 0; w < n_wires_; w++) {
     for (int peer = 0; peer < size_; peer++) {
       if (peer == rank_) {
         continue;
       }
       auto peer_info = all_infos[peer][w * size_ + rank_];
-      connections_[w][peer].queue_pair_rtr(peer_info);
+      ibv_mtu target_mtu =
+          connections_[w][peer].negotiated_target_mtu(peer_info);
+      int status =
+          connections_[w][peer].queue_pair_rtr_try(peer_info, target_mtu);
+      if (status != 0) {
+        if (target_mtu > IBV_MTU_1024) {
+          local_rtr_fallback = 1;
+        } else if (local_rtr_fatal == 0) {
+          local_rtr_fatal = status;
+        }
+      }
+    }
+  }
+  auto all_fallback = side_channel_.all_gather(local_rtr_fallback);
+  bool any_fallback = std::any_of(
+      all_fallback.begin(), all_fallback.end(), [](int v) { return v != 0; });
+  if (any_fallback) {
+    std::cerr << IBV_TAG
+              << " Symmetric path_mtu fallback to 1024B across mesh peers"
+              << std::endl;
+    for (int w = 0; w < n_wires_; w++) {
+      for (int peer = 0; peer < size_; peer++) {
+        if (peer == rank_) {
+          continue;
+        }
+        auto peer_info = all_infos[peer][w * size_ + rank_];
+        connections_[w][peer].queue_pair_reset();
+        connections_[w][peer].queue_pair_init();
+        connections_[w][peer].queue_pair_rtr_exact(peer_info, IBV_MTU_1024);
+      }
+    }
+  } else if (local_rtr_fatal != 0) {
+    std::ostringstream msg;
+    msg << "[jaccl] Changing queue pair to RTR failed with errno "
+        << local_rtr_fatal;
+    throw std::invalid_argument(msg.str());
+  }
+
+  // Transition queue pairs to RTS
+  for (int w = 0; w < n_wires_; w++) {
+    for (int peer = 0; peer < size_; peer++) {
+      if (peer == rank_) {
+        continue;
+      }
       connections_[w][peer].queue_pair_rts();
     }
   }
