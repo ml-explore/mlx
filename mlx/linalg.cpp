@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "mlx/backend/cuda/cuda.h"
+#include "mlx/backend/metal/metal.h"
 #include "mlx/linalg.h"
 #include "mlx/primitives.h"
 #include "mlx/utils.h"
@@ -258,7 +259,9 @@ array norm(
 }
 
 std::pair<array, array> qr(const array& a, StreamOrDevice s /* = {} */) {
-  check_cpu_stream(s, "[linalg::qr]");
+  if (!metal::is_available()) {
+    check_cpu_stream(s, "[linalg::qr]");
+  }
   check_float(a.dtype(), "[linalg::qr]");
 
   if (a.ndim() < 2) {

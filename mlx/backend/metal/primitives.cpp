@@ -178,12 +178,6 @@ void RandomBits::eval_gpu(const std::vector<array>& inputs, array& out) {
   compute_encoder.dispatch_threads(grid_dims, group_dims);
 }
 
-void QRF::eval_gpu(
-    const std::vector<array>& inputs,
-    std::vector<array>& outputs) {
-  throw std::runtime_error("[QRF::eval_gpu] Metal QR factorization NYI.");
-}
-
 void SVD::eval_gpu(
     const std::vector<array>& inputs,
     std::vector<array>& outputs) {
