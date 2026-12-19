@@ -345,27 +345,64 @@ class TestLinalg(mlx_tests.MLXTestCase):
         if not mx.metal.is_available():
             self.skipTest("Metal is not available")
 
-        def check(a):
-            m, n = a.shape[-2:]
-            k = min(m, n)
-            q, r = mx.linalg.qr(a, stream=mx.gpu)
-            self.assertEqual(q.shape, a.shape[:-2] + (m, k))
-            self.assertEqual(r.shape, a.shape[:-2] + (k, n))
-            q, r = np.asarray(q), np.asarray(r)
-            x = np.asarray(a, dtype=np.float64)
-            error = np.linalg.norm(q @ r - x, axis=(-2, -1))
-            self.assertTrue(np.all(error <= 2e-6 * np.linalg.norm(x, axis=(-2, -1))))
-            self.assertTrue(np.allclose(q.swapaxes(-1, -2) @ q, np.eye(k), atol=1e-5))
-            self.assertTrue(np.all(np.tril(r, -1) == 0))
+        def check(a, case, *, triangular=False):
+            with self.subTest(shape=a.shape, case=case):
+                m, n = a.shape[-2:]
+                k = min(m, n)
+                q, r = mx.linalg.qr(a, stream=mx.gpu)
+                self.assertEqual(q.shape, a.shape[:-2] + (m, k))
+                self.assertEqual(r.shape, a.shape[:-2] + (k, n))
+                self.assertTrue(q.dtype == r.dtype == mx.float32)
+
+                # Check each column in FP64 so large columns cannot hide errors.
+                x, q, r = (np.asarray(t, np.float64) for t in (a, q, r))
+                tol = 4 * np.finfo(np.float32).eps * math.sqrt(max(k, 1))
+                error = np.linalg.norm(q @ r - x, axis=-2)
+                self.assertTrue(np.all(error <= tol * np.linalg.norm(x, axis=-2)))
+                gram = q.swapaxes(-1, -2) @ q
+                np.testing.assert_allclose(gram - np.eye(k), 0, atol=2 * tol)
+                np.testing.assert_array_equal(np.tril(r, -1), 0)
+                if triangular:
+                    np.testing.assert_array_equal(abs(r), abs(x))
 
         for shape in [(3, 3), (2, 3, 31, 32), (32, 33), (65, 65), (1025, 35)]:
-            check(mx.random.normal(shape))
-        check(mx.random.normal((2, 67, 70))[:, :, ::2].swapaxes(-1, -2))
-        check(mx.ones((33, 35)))
+            check(mx.random.normal(shape), "random")
         for shape in [(0, 4, 4), (5, 0), (0, 5), (40, 33)]:
-            check(mx.zeros(shape))
+            check(mx.zeros(shape), "zeros")
         for scale in [1e-30, 1e30]:
-            check(mx.random.normal((65, 33)) * scale)
+            check(mx.random.normal((65, 33)) * scale, scale)
+        view = mx.random.normal((2, 67, 70))[:, :, ::2].swapaxes(-1, -2)
+        check(view, "strided")
+        check(mx.broadcast_to(view, (2, 2) + view.shape), "broadcast")
+        check(mx.ones((33, 35)), "rank deficient")
+
+        # Orthonormal columns spanning two panels.
+        a = np.eye(32768, 33, dtype=np.float32)
+        a[:, [0, -1]] = 0
+        a[32:, 0], a[0, -1] = 1 / np.sqrt(len(a) - 32), 1
+        check(mx.array(a), "long projection")
+        check(mx.array(np.stack([a, -a])), "batched long projection")
+
+        # Each thread adds small squared terms after a leading one.
+        for n in (1, 2):
+            x = np.full((2**20, n), 2.0**-12, dtype=np.float32)
+            x[:1024] = 1
+            check(mx.array(x), "long reduction")
+
+        # Exercise panel and blocked updates near the FP32 limits.
+        for n in (2, 33):
+            a = np.eye(n, dtype=np.float32)
+            a[-1, 0], a[0, -1], a[-1, -1] = 1, 1, 0.5
+            check(mx.array(np.ldexp(a, 127)), "large")
+            a[0, -1], a[-1, -1] = 0, 2
+            check(mx.array(np.ldexp(a, -126)), "small")
+            a[:, [0, -1]] *= [2.0**126, 2.0**-126]
+            check(mx.array(a), "mixed scales")
+
+        # A normwise check alone would miss a lost diagonal.
+        check(mx.array([[1e-40, 0.0], [0.0, -2e-40]]), "subnormal", triangular=True)
+        for d in (1e-24, 1e-38):
+            check(mx.array([[1.0, 2e38], [0.0, d]]), d, triangular=True)
 
     def test_svd_decomposition(self):
         A = mx.array([[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]], dtype=mx.float32)
