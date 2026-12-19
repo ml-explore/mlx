@@ -1012,3 +1012,109 @@ TEST_CASE("test jaccl mesh teardown order, failed reg_mr, and config default") {
     CHECK_EQ(fabric.active_mrs.load(), 0);
   }
 }
+
+TEST_CASE("test jaccl mesh zero-staging fused reduction and sum_scatter") {
+  FakeRDMAFabric fabric;
+  auto [g0, g1] = make_groups(
+      fabric,
+      {
+          {{}, {"fake_rdma_0", "fake_rdma_1"}},
+          {{"fake_rdma_2", "fake_rdma_3"}, {}},
+      },
+      false);
+  REQUIRE(g0);
+  REQUIRE(g1);
+
+  for (size_t count : {size_t{256}, size_t{16384 + 37}, size_t{262144}}) {
+    std::vector<float> init0(count), init1(count);
+    for (size_t i = 0; i < count; i++) {
+      init0[i] = 1.5f + static_cast<float>(i % 13);
+      init1[i] = -0.25f + static_cast<float>(i % 7);
+    }
+    auto n_bytes = count * sizeof(float);
+
+    // Out-of-place all_sum (in disjoint from out).
+    {
+      std::vector<float> out0(count, 0.0f), out1(count, 0.0f);
+      auto [t0, t1] = both_throw(
+          [&] {
+            g0->all_sum(init0.data(), out0.data(), n_bytes, jaccl::Float32);
+          },
+          [&] {
+            g1->all_sum(init1.data(), out1.data(), n_bytes, jaccl::Float32);
+          });
+      CHECK_FALSE(t0);
+      CHECK_FALSE(t1);
+      for (size_t i = 0; i < count; i++) {
+        float expected = init0[i] + init1[i];
+        REQUIRE(out0[i] == expected);
+        REQUIRE(out1[i] == expected);
+      }
+    }
+
+    // In-place all_sum (in == out on both rank 0 and rank 1).
+    {
+      std::vector<float> buf0 = init0, buf1 = init1;
+      auto [t0, t1] = both_throw(
+          [&] {
+            g0->all_sum(buf0.data(), buf0.data(), n_bytes, jaccl::Float32);
+          },
+          [&] {
+            g1->all_sum(buf1.data(), buf1.data(), n_bytes, jaccl::Float32);
+          });
+      CHECK_FALSE(t0);
+      CHECK_FALSE(t1);
+      for (size_t i = 0; i < count; i++) {
+        float expected = init0[i] + init1[i];
+        REQUIRE(buf0[i] == expected);
+        REQUIRE(buf1[i] == expected);
+      }
+    }
+  }
+
+  // sum_scatter: out-of-place and aliasing our_chunk == out.
+  {
+    constexpr size_t chunk = 4096;
+    std::vector<float> in0(2 * chunk), in1(2 * chunk);
+    for (size_t i = 0; i < 2 * chunk; i++) {
+      in0[i] = 2.0f + static_cast<float>(i % 11);
+      in1[i] = 0.5f + static_cast<float>(i % 5);
+    }
+    auto chunk_bytes = chunk * sizeof(float);
+
+    std::vector<float> out0(chunk, 0.0f), out1(chunk, 0.0f);
+    auto [t0, t1] = both_throw(
+        [&] {
+          g0->sum_scatter(in0.data(), out0.data(), chunk_bytes, jaccl::Float32);
+        },
+        [&] {
+          g1->sum_scatter(in1.data(), out1.data(), chunk_bytes, jaccl::Float32);
+        });
+    CHECK_FALSE(t0);
+    CHECK_FALSE(t1);
+    for (size_t i = 0; i < chunk; i++) {
+      REQUIRE(out0[i] == in0[i] + in1[i]);
+      REQUIRE(out1[i] == in0[chunk + i] + in1[chunk + i]);
+    }
+
+    std::vector<float> alias0 = in0, alias1 = in1;
+    auto [a0, a1] = both_throw(
+        [&] {
+          g0->sum_scatter(
+              alias0.data(), alias0.data(), chunk_bytes, jaccl::Float32);
+        },
+        [&] {
+          g1->sum_scatter(
+              alias1.data(),
+              alias1.data() + chunk,
+              chunk_bytes,
+              jaccl::Float32);
+        });
+    CHECK_FALSE(a0);
+    CHECK_FALSE(a1);
+    for (size_t i = 0; i < chunk; i++) {
+      REQUIRE(alias0[i] == in0[i] + in1[i]);
+      REQUIRE(alias1[chunk + i] == in0[chunk + i] + in1[chunk + i]);
+    }
+  }
+}
