@@ -237,6 +237,8 @@ void steel_matmul_regular_axpby_nax(
       wm = 2;
       wn = 4;
     }
+  } else if (K < bk && (K >= 128 || out.dtype() != float32)) {
+    bk = 64;
   }
 
   // Prepare kernel name
