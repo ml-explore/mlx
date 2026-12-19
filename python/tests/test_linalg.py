@@ -341,6 +341,32 @@ class TestLinalg(mlx_tests.MLXTestCase):
             self.assertEqual(Q.shape, Q_np.shape)
             self.assertEqual(R.shape, R_np.shape)
 
+    def test_qr_metal(self):
+        if not mx.metal.is_available():
+            self.skipTest("Metal is not available")
+
+        def check(a):
+            m, n = a.shape[-2:]
+            k = min(m, n)
+            q, r = mx.linalg.qr(a, stream=mx.gpu)
+            self.assertEqual(q.shape, a.shape[:-2] + (m, k))
+            self.assertEqual(r.shape, a.shape[:-2] + (k, n))
+            q, r = np.asarray(q), np.asarray(r)
+            x = np.asarray(a, dtype=np.float64)
+            error = np.linalg.norm(q @ r - x, axis=(-2, -1))
+            self.assertTrue(np.all(error <= 2e-6 * np.linalg.norm(x, axis=(-2, -1))))
+            self.assertTrue(np.allclose(q.swapaxes(-1, -2) @ q, np.eye(k), atol=1e-5))
+            self.assertTrue(np.all(np.tril(r, -1) == 0))
+
+        for shape in [(3, 3), (2, 3, 31, 32), (32, 33), (65, 65), (1025, 35)]:
+            check(mx.random.normal(shape))
+        check(mx.random.normal((2, 67, 70))[:, :, ::2].swapaxes(-1, -2))
+        check(mx.ones((33, 35)))
+        for shape in [(0, 4, 4), (5, 0), (0, 5), (40, 33)]:
+            check(mx.zeros(shape))
+        for scale in [1e-30, 1e30]:
+            check(mx.random.normal((65, 33)) * scale)
+
     def test_svd_decomposition(self):
         A = mx.array([[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]], dtype=mx.float32)
         U, S, Vt = mx.linalg.svd(A, compute_uv=True, stream=mx.cpu)
