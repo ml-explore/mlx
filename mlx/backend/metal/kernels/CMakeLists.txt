@@ -52,6 +52,7 @@ build_kernel(conv steel/conv/params.h)
 build_kernel(dot)
 build_kernel(gather_mm_offsets)
 build_kernel(layer_norm)
+build_kernel(qr qr.h steel/gemm/mma.h)
 build_kernel(random)
 build_kernel(rms_norm)
 build_kernel(rope)
@@ -86,8 +87,6 @@ set(STEEL_HEADERS
     steel/gemm/kernels/steel_gemm_splitk.h
     steel/utils/type_traits.h
     steel/utils/integral_constant.h)
-
-build_kernel(qr qr.h ${STEEL_HEADERS})
 
 set(STEEL_ATTN_HEADERS
     steel/defines.h
