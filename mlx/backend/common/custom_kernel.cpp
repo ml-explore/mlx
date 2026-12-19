@@ -58,10 +58,12 @@ std::string write_signature(
     const std::vector<array>& inputs,
     const std::vector<std::string>& output_names,
     const std::vector<Dtype>& output_dtypes,
+    const std::vector<std::pair<std::string, std::string>>& struct_inputs,
     const std::vector<std::pair<std::string, TemplateArg>>& template_args,
     const std::vector<std::string>& attributes,
     const std::vector<std::tuple<bool, bool, bool>>& shape_infos,
-    bool atomic_outputs) {
+    bool atomic_outputs,
+    int max_total_threads_per_threadgroup) {
   std::string kernel_source;
   kernel_source.reserve(header.size() + source.size() + 16384);
   kernel_source += header;
@@ -89,10 +91,17 @@ std::string write_signature(
     }
     kernel_source += ">\n";
   }
-  kernel_source += "[[kernel]] void ";
+  if (max_total_threads_per_threadgroup > 0) {
+    kernel_source += "[[kernel, max_total_threads_per_threadgroup(";
+    kernel_source += std::to_string(max_total_threads_per_threadgroup);
+    kernel_source += ")]] void ";
+  } else {
+    kernel_source += "[[kernel]] void ";
+  }
   kernel_source += func_name;
   kernel_source += "(\n";
 
+  std::vector<std::string> params;
   int index = 0;
   // Add inputs
   for (int i = 0; i < inputs.size(); ++i) {
@@ -102,75 +111,55 @@ std::string write_signature(
     std::string location =
         arr.size() < max_constant_array_size ? "constant" : "device";
     std::string ref = arr.ndim() == 0 ? "&" : "*";
-    kernel_source += "  const ";
-    kernel_source += location;
-    kernel_source += " ";
-    kernel_source += dtype;
-    kernel_source += ref;
-    kernel_source += " ";
-    kernel_source += name;
-    kernel_source += " [[buffer(";
-    kernel_source += std::to_string(index);
-    kernel_source += ")]],\n";
-    index++;
+    params.push_back(
+        "  const " + location + " " + dtype + ref + " " + name + " [[buffer(" +
+        std::to_string(index++) + ")]]");
     // Add input shape, strides and ndim if present in the source
     if (arr.ndim() > 0) {
       if (std::get<0>(shape_infos[i])) {
-        kernel_source +=
-            ("  const constant int* " + name + "_shape [[buffer(" +
-             std::to_string(index) + ")]],\n");
-        index++;
+        params.push_back(
+            "  const constant int* " + name + "_shape [[buffer(" +
+            std::to_string(index++) + ")]]");
       }
       if (std::get<1>(shape_infos[i])) {
-        kernel_source +=
-            ("  const constant int64_t* " + name + "_strides [[buffer(" +
-             std::to_string(index) + ")]],\n");
-        index++;
+        params.push_back(
+            "  const constant int64_t* " + name + "_strides [[buffer(" +
+            std::to_string(index++) + ")]]");
       }
       if (std::get<2>(shape_infos[i])) {
-        kernel_source +=
-            ("  const constant int& " + name + "_ndim [[buffer(" +
-             std::to_string(index) + ")]],\n");
-        index++;
+        params.push_back(
+            "  const constant int& " + name + "_ndim [[buffer(" +
+            std::to_string(index++) + ")]]");
       }
     }
   }
   // Add outputs
   for (int i = 0; i < output_names.size(); ++i) {
     const auto& name = output_names[i];
-    const auto& dtype = output_dtypes[i];
-    kernel_source += "  device ";
-    auto type_string = get_type_string(dtype);
+    auto type_string = get_type_string(output_dtypes[i]);
     if (atomic_outputs) {
-      kernel_source += "atomic<";
+      type_string = "atomic<" + type_string + ">";
     }
-    kernel_source += type_string;
-    if (atomic_outputs) {
-      kernel_source += ">";
-    }
-    kernel_source += "* ";
-    kernel_source += name;
-    kernel_source += " [[buffer(";
-    kernel_source += std::to_string(index);
-    kernel_source += ")]]";
-    if (index < inputs.size() + output_names.size() - 1 ||
-        attributes.size() > 0) {
-      kernel_source += ",\n";
-    } else {
-      kernel_source += ") {\n";
-    }
-    index++;
+    params.push_back(
+        "  device " + type_string + "* " + name + " [[buffer(" +
+        std::to_string(index++) + ")]]");
   }
-
-  index = 0;
+  // Add constant struct parameters (bound via setBytes)
+  for (const auto& [name, c_type] : struct_inputs) {
+    params.push_back(
+        "  const constant " + c_type + "* " + name + " [[buffer(" +
+        std::to_string(index++) + ")]]");
+  }
+  // Add Metal built-in attributes (including optional threadgroup_memory)
   for (const auto& attr : attributes) {
-    kernel_source += attr;
-    if (index < attributes.size() - 1) {
-      kernel_source += ",\n";
-    } else {
-      kernel_source += ") {\n";
-    }
-    index++;
+    params.push_back(attr);
+  }
+  for (size_t i = 0; i < params.size(); ++i) {
+    kernel_source += params[i];
+    kernel_source += (i + 1 < params.size()) ? ",\n" : ") {\n";
+  }
+  if (params.empty()) {
+    kernel_source += ") {\n";
   }
   kernel_source += source;
   kernel_source += "\n}\n";
@@ -239,10 +228,22 @@ CustomKernelFunction metal_kernel(
     const std::string& header /* = "" */,
     bool ensure_row_contiguous /* = true */,
     bool atomic_outputs /* = false */,
-    const CompileOptions& compile_options /* = {} */) {
+    const CompileOptions& compile_options /* = {} */,
+    int shared_memory /* = 0 */,
+    int max_total_threads_per_threadgroup /* = 0 */,
+    const std::vector<std::pair<std::string, std::string>>&
+        struct_inputs /* = {} */) {
   if (output_names.empty()) {
     throw std::invalid_argument(
         "[metal_kernel] Must specify at least one output.");
+  }
+  if (shared_memory < 0) {
+    throw std::invalid_argument(
+        "[metal_kernel] shared_memory must be >= 0.");
+  }
+  if (max_total_threads_per_threadgroup < 0) {
+    throw std::invalid_argument(
+        "[metal_kernel] max_total_threads_per_threadgroup must be >= 0.");
   }
   std::vector<std::tuple<bool, bool, bool>> shape_infos;
   for (auto& n : input_names) {
@@ -276,6 +277,10 @@ CustomKernelFunction metal_kernel(
   };
 
   std::vector<std::string> attributes;
+  if (shared_memory > 0) {
+    attributes.push_back(
+        "  threadgroup uchar* threadgroup_memory [[threadgroup(0)]]");
+  }
   for (const auto& [attr, dtype] : metal_attributes) {
     if (source.find(attr) != std::string::npos) {
       attributes.push_back("  " + dtype + " " + attr + " [[" + attr + "]]");
@@ -295,6 +300,7 @@ CustomKernelFunction metal_kernel(
                  template_args = {},
              std::optional<float> init_value = std::nullopt,
              bool verbose = false,
+             const std::vector<std::string>& struct_arguments = {},
              StreamOrDevice s_ = {}) {
     auto check_size = [](size_t actual, size_t expected, const char* name) {
       if (actual == expected) {
@@ -308,11 +314,24 @@ CustomKernelFunction metal_kernel(
     check_size(inputs.size(), input_names.size(), "inputs");
     check_size(output_shapes.size(), output_names.size(), "output_shapes");
     check_size(output_dtypes.size(), output_names.size(), "output_dtypes");
+    check_size(struct_arguments.size(), struct_inputs.size(), "structs");
+    for (size_t i = 0; i < struct_arguments.size(); ++i) {
+      if (struct_arguments[i].size() > 4096) {
+        std::ostringstream msg;
+        msg << "[metal_kernel] Struct argument `" << struct_inputs[i].first
+            << "` has size " << struct_arguments[i].size()
+            << " bytes, exceeding Metal's 4096-byte setBytes limit.";
+        throw std::invalid_argument(msg.str());
+      }
+    }
 
     auto s = resolve_metal_kernel_stream(s_);
 
     std::string kernel_name =
         "custom_kernel_" + name + template_arguments_hash(template_args);
+    if (max_total_threads_per_threadgroup > 0) {
+      kernel_name += "_mtt" + std::to_string(max_total_threads_per_threadgroup);
+    }
 
     // The generated source depends on the dtypes of the inputs and outputs
     // and on how each input is passed (see `write_signature`). Include them
@@ -340,10 +359,12 @@ CustomKernelFunction metal_kernel(
           inputs,
           output_names,
           output_dtypes,
+          struct_inputs,
           template_args,
           attributes,
           shape_infos,
-          atomic_outputs);
+          atomic_outputs,
+          max_total_threads_per_threadgroup);
 
       if (!template_args.empty()) {
         std::string template_def = kernel_name + write_template(template_args);
@@ -380,8 +401,9 @@ CustomKernelFunction metal_kernel(
             init_value,
             std::vector<ScalarArg>{},
             false,
-            0,
-            compile_options.serialize()),
+            shared_memory,
+            compile_options.serialize(),
+            struct_arguments),
         std::move(inputs));
   };
 }

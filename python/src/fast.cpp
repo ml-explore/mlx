@@ -33,6 +33,7 @@ struct PyCustomKernelFunction {
           template_args_ = std::nullopt,
       std::optional<float> init_value = std::nullopt,
       bool verbose = false,
+      const std::optional<std::vector<nb::object>>& structs_ = std::nullopt,
       mx::StreamOrDevice s = {}) const {
     std::vector<mx::array> inputs;
     for (const auto& value : inputs_) {
@@ -59,6 +60,24 @@ struct PyCustomKernelFunction {
         }
       }
     }
+    std::vector<std::string> struct_args;
+    if (structs_) {
+      struct_args.reserve(structs_->size());
+      for (const auto& obj : structs_.value()) {
+        Py_buffer view;
+        if (PyObject_GetBuffer(obj.ptr(), &view, PyBUF_SIMPLE) != 0) {
+          PyErr_Clear();
+          std::ostringstream msg;
+          msg << tag_
+              << " Invalid struct argument. Must support the buffer protocol (e.g. `bytes`, `bytearray`, `memoryview`, or `ctypes.Structure`).";
+          throw std::invalid_argument(msg.str());
+        }
+        struct_args.emplace_back(
+            static_cast<const char*>(view.buf),
+            static_cast<size_t>(view.len));
+        PyBuffer_Release(&view);
+      }
+    }
     return kernel_(
         inputs,
         output_shapes,
@@ -68,6 +87,7 @@ struct PyCustomKernelFunction {
         template_args,
         init_value,
         verbose,
+        struct_args,
         s);
   }
 
@@ -437,7 +457,11 @@ void init_fast(nb::module_& parent_module) {
          const std::string& header,
          bool ensure_row_contiguous,
          bool atomic_outputs,
-         const nb::object& compile_options) {
+         const nb::object& compile_options,
+         int shared_memory,
+         int max_total_threads_per_threadgroup,
+         const std::optional<std::vector<std::pair<std::string, std::string>>>&
+             struct_inputs) {
         auto kernel = mx::fast::metal_kernel(
             name,
             input_names,
@@ -446,7 +470,11 @@ void init_fast(nb::module_& parent_module) {
             header,
             ensure_row_contiguous,
             atomic_outputs,
-            parse_compile_options(compile_options));
+            parse_compile_options(compile_options),
+            shared_memory,
+            max_total_threads_per_threadgroup,
+            struct_inputs.value_or(
+                std::vector<std::pair<std::string, std::string>>{}));
         return nb::cpp_function(
             PyCustomKernelFunction(std::move(kernel), "[metal_kernel]"),
             nb::kw_only(),
@@ -458,9 +486,10 @@ void init_fast(nb::module_& parent_module) {
             "template"_a = nb::none(),
             "init_value"_a = nb::none(),
             "verbose"_a = false,
+            "structs"_a = nb::none(),
             "stream"_a = nb::none(),
             nb::sig(
-                "def __call__(self, *, inputs: list[scalar | array], output_shapes: list[Sequence[int]], output_dtypes: list[Dtype], grid: tuple[int, int, int], threadgroup: tuple[int, int, int], template: list[tuple[str, bool | int | Dtype]] | None = None, init_value: float | None = None, verbose: bool = false, stream: StreamOrDevice = None)"),
+                "def __call__(self, *, inputs: list[scalar | array], output_shapes: list[Sequence[int]], output_dtypes: list[Dtype], grid: tuple[int, int, int], threadgroup: tuple[int, int, int], template: list[tuple[str, bool | int | Dtype]] | None = None, init_value: float | None = None, verbose: bool = false, structs: list[Any] | None = None, stream: StreamOrDevice = None)"),
             R"pbdoc(
             Run the kernel.
 
@@ -469,9 +498,9 @@ void init_fast(nb::module_& parent_module) {
               output_shapes (List[Sequence[int]]): The list of shapes for each output in ``output_names``.
               output_dtypes (List[Dtype]): The list of data types for each output in ``output_names``.
               grid (tuple[int, int, int]): 3-tuple specifying the grid to launch the kernel with.
-                This will be passed to ``MTLComputeCommandEncoder::dispatchThreads``.
+                Passed to ``dispatchThreadgroups`` when evenly divisible by ``threadgroup``,
+                else ``dispatchThreads``.
               threadgroup (tuple[int, int, int]): 3-tuple specifying the threadgroup size to use.
-                This will be passed to ``MTLComputeCommandEncoder::dispatchThreads``.
               template (List[Tuple[str, Union[bool, int, Dtype]]], optional): Template arguments.
                   These will be added as template arguments to the kernel definition. Default: ``None``.
               init_value (float, optional): Optional value to use to initialize all of the output arrays.
@@ -479,6 +508,10 @@ void init_fast(nb::module_& parent_module) {
               verbose (bool, optional): Whether to print the full generated source code of the kernel
                   when it is run. Default: ``False``.
               stream (mx.stream, optional): Stream to run the kernel on. Default: ``None``.
+              structs (List[Buffer], optional): Constant struct arguments matching ``struct_inputs``.
+                  Each entry may be any Python buffer-protocol object (e.g. ``bytes``,
+                  ``bytearray``, ``memoryview``, or ``ctypes.Structure``) up to 4096 bytes,
+                  bound via ``MTLComputeCommandEncoder::setBytes``. Default: ``None``.
 
             Returns:
               List[array]: The list of output arrays.)pbdoc");
@@ -491,6 +524,9 @@ void init_fast(nb::module_& parent_module) {
       "ensure_row_contiguous"_a = true,
       "atomic_outputs"_a = false,
       "compile_options"_a = nb::none(),
+      "shared_memory"_a = 0,
+      "max_total_threads_per_threadgroup"_a = 0,
+      "struct_inputs"_a = nb::none(),
       R"pbdoc(
       A jit-compiled custom Metal kernel defined from a source string.
 
@@ -517,6 +553,15 @@ void init_fast(nb::module_& parent_module) {
            * ``"math_mode"``: The Metal math mode: ``"safe"``, ``"relaxed"``,
              or ``"fast"``. ``"safe"`` preserves IEEE behavior for special
              values such as ``exp(-inf) == 0``. Default: ``"safe"``.
+        max_total_threads_per_threadgroup (int, optional): Optional Metal
+           ``[[max_total_threads_per_threadgroup(N)]]`` kernel attribute hint
+           (improves register allocation on register-heavy kernels). Default: ``0`` (omitted).
+        struct_inputs (List[Tuple[str, str]], optional): Constant C struct parameters
+           as ``(param_name, c_type_name)`` pairs, emitted as
+           ``const constant <c_type_name>* <param_name> [[buffer(i)]]`` and bound via
+           ``setBytes`` (1 buffer slot per struct, zero array allocations). Default: ``None``.
+        shared_memory (int, optional): Dynamic threadgroup memory size in bytes.
+           Bound as ``threadgroup uchar* threadgroup_memory [[threadgroup(0)]]``. Default: ``0``.
 
       Returns:
         Callable ``metal_kernel``.
@@ -582,9 +627,10 @@ void init_fast(nb::module_& parent_module) {
             "template"_a = nb::none(),
             "init_value"_a = nb::none(),
             "verbose"_a = false,
+            "structs"_a = nb::none(),
             "stream"_a = nb::none(),
             nb::sig(
-                "def __call__(self, *, inputs: list[scalar | array], output_shapes: list[Sequence[int]], output_dtypes: list[Dtype], grid: tuple[int, int, int], threadgroup: tuple[int, int, int], template: list[tuple[str, bool | int | Dtype]] | None = None, init_value: float | None = None, verbose: bool = false, stream: StreamOrDevice = None)"),
+                "def __call__(self, *, inputs: list[scalar | array], output_shapes: list[Sequence[int]], output_dtypes: list[Dtype], grid: tuple[int, int, int], threadgroup: tuple[int, int, int], template: list[tuple[str, bool | int | Dtype]] | None = None, init_value: float | None = None, verbose: bool = false, structs: list[Any] | None = None, stream: StreamOrDevice = None)"),
             R"pbdoc(
             Run the kernel.
 

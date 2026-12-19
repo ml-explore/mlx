@@ -15,7 +15,6 @@ void CustomKernel::eval_gpu(
     std::vector<array>& outputs) {
   // silence some warnings
   (void)is_precompiled_;
-  (void)shared_memory_;
 
   auto& s = stream();
 
@@ -80,6 +79,13 @@ void CustomKernel::eval_gpu(
     compute_encoder.set_output_array(out, index);
     index++;
   }
+  for (const auto& bytes : struct_arguments_) {
+    compute_encoder.set_bytes(bytes.data(), bytes.size(), index);
+    index++;
+  }
+  if (shared_memory_ > 0) {
+    compute_encoder.set_threadgroup_memory_length(shared_memory_, 0);
+  }
 
   const auto [tx, ty, tz] = threadgroup_;
   auto tg_size = tx * ty * tz;
@@ -95,8 +101,14 @@ void CustomKernel::eval_gpu(
   const auto [gx, gy, gz] = grid_;
   MTL::Size group_dims =
       MTL::Size(std::min(tx, gx), std::min(ty, gy), std::min(tz, gz));
-  MTL::Size grid_dims = MTL::Size(gx, gy, gz);
-  compute_encoder.dispatch_threads(grid_dims, group_dims);
+  if (tx > 0 && ty > 0 && tz > 0 && gx >= tx && gy >= ty && gz >= tz &&
+      gx % tx == 0 && gy % ty == 0 && gz % tz == 0) {
+    MTL::Size grid_dims = MTL::Size(gx / tx, gy / ty, gz / tz);
+    compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
+  } else {
+    MTL::Size grid_dims = MTL::Size(gx, gy, gz);
+    compute_encoder.dispatch_threads(grid_dims, group_dims);
+  }
 
   compute_encoder.add_temporaries(std::move(copies));
 }

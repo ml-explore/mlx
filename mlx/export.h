@@ -29,7 +29,8 @@ using StateT = std::variant<
     std::vector<std::tuple<bool, bool, bool>>,
     std::vector<std::variant<bool, int, float>>,
     std::optional<float>,
-    std::string>;
+    std::string,
+    std::vector<std::string>>;
 
 using ExportCallbackInput = std::unordered_map<
     std::string,
