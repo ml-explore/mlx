@@ -409,7 +409,7 @@ class TestLinalg(mlx_tests.MLXTestCase):
             )
             self.assertEqual(S_f64.dtype, mx.float64)
 
-        # Test complex64 - use CPU stream since complex64 is not supported on GPU
+        # Test complex64 on CPU
         with mx.stream(mx.cpu):
             A_c64 = mx.array(
                 [[1.0 + 1j, 2.0 + 2j], [3.0 + 3j, 4.0 + 4j]], dtype=mx.complex64
@@ -427,6 +427,104 @@ class TestLinalg(mlx_tests.MLXTestCase):
             self.assertEqual(S_c64.dtype, mx.float32)
             self.assertEqual(U_c64.dtype, mx.complex64)
             self.assertEqual(Vt_c64.dtype, mx.complex64)
+
+    def test_svd_metal(self):
+        if not mx.metal.is_available():
+            self.skipTest("requires Metal")
+
+        rng = np.random.default_rng(42)
+        for dtype in (np.float32, np.complex64):
+
+            def rand(*shape):
+                x = rng.standard_normal(shape)
+                if dtype == np.complex64:
+                    x = x + 1j * rng.standard_normal(shape)
+                return mx.array(x.astype(dtype))
+
+            x = rand(2, 3, 7, 5)
+            large = rand(2, 97, 96)
+            for a in [
+                rand(1, 1),
+                x,
+                x.swapaxes(-1, -2),
+                mx.broadcast_to(x[0, 0], (4, 7, 5)),
+                mx.ones((5, 4), dtype=x.dtype),
+                mx.zeros((2, 0, 5), dtype=x.dtype),
+                mx.zeros((0, 3, 3), dtype=x.dtype),
+                rand(64, 64),
+                large,
+                large.swapaxes(-1, -2),
+                mx.eye(96).astype(x.dtype)[:, ::2],
+                mx.zeros((96, 96), dtype=x.dtype),
+            ]:
+                with self.subTest(shape=a.shape, dtype=dtype):
+                    m, n = a.shape[-2:]
+                    k = min(m, n)
+                    u, s, vh = mx.linalg.svd(a, stream=mx.gpu)
+                    vals = mx.linalg.svd(a, compute_uv=False, stream=mx.gpu)
+                    expected = np.linalg.svd(np.asarray(a), compute_uv=False)
+                    for v in (s, vals):
+                        self.assertEqual(v.dtype, mx.float32)
+                        np.testing.assert_allclose(v, expected, rtol=1e-5, atol=1e-5)
+                    u, s, vh = map(np.asarray, (u, s, vh))
+                    out = (u[..., :k] * s[..., None, :]) @ vh[..., :k, :]
+                    np.testing.assert_allclose(out, a, rtol=1e-5, atol=1e-5)
+                    for q, dim in [(u, m), (vh, n)]:
+                        self.assertEqual(q.shape, a.shape[:-2] + (dim, dim))
+                        self.assertEqual(q.dtype, dtype)
+                        gram = q.conj().swapaxes(-1, -2) @ q
+                        self.assertTrue(np.allclose(gram, np.eye(dim), atol=1e-5))
+
+    def test_svd_metal_bidiagonal(self):
+        if not mx.metal.is_available():
+            self.skipTest("requires Metal")
+
+        rng = np.random.default_rng(42)
+        x = rng.standard_normal((257, 257), dtype=np.float32)
+        cases = {
+            "dense": rng.standard_normal((1, 512, 512), dtype=np.float32),
+            "rank_one": x[:, :1] @ x[:1, :],
+            "scaled": x * np.geomspace(1e-35, 1, len(x), dtype=np.float32)[:, None],
+            "sparse": x * (x > 2.75),
+            "repeated": np.diag(np.arange(191, dtype=np.float32) % 3),
+        }
+        for name, a in cases.items():
+            with self.subTest(case=name):
+                u, s, vh = mx.linalg.svd(mx.array(a), stream=mx.gpu)
+                u, s, vh = (np.asarray(t, dtype=float) for t in (u, s, vh))
+                expected = np.linalg.svd(a.astype(float), compute_uv=False)
+                self.assertTrue(np.all(np.diff(s) <= 0) and np.all(s >= 0))
+                np.testing.assert_allclose(s, expected, atol=5e-6 * expected.max())
+                diff = (u * s[..., None, :]) @ vh - a
+                self.assertLess(np.linalg.norm(diff), 5e-6 * np.linalg.norm(a))
+                for q in (u, vh):
+                    gram = q.swapaxes(-2, -1) @ q
+                    self.assertLess(np.max(np.abs(gram - np.eye(a.shape[-1]))), 1e-5)
+
+        x[0, 0] = np.inf
+        for out in mx.linalg.svd(mx.array(x), stream=mx.gpu):
+            self.assertTrue(np.isnan(np.asarray(out)).all())
+
+    def test_svd_metal_numerics(self):
+        if not mx.metal.is_available():
+            self.skipTest("requires Metal")
+
+        mixed = mx.array([[[1.0]], [[float("inf")]], [[float("nan")]]])
+        vals = mx.linalg.svd(mixed, compute_uv=False, stream=mx.gpu)
+        np.testing.assert_array_equal(vals, [[1.0], [np.nan], [np.nan]])
+
+        for scale in (1e-38, 1e38):
+            a = np.array([[1, 1], [1, -1]], dtype=np.float32) * scale
+            u, s, vh = map(np.asarray, mx.linalg.svd(mx.array(a), stream=mx.gpu))
+            np.testing.assert_allclose((u * (s / scale)) @ vh, a / scale, rtol=1e-6)
+
+        d = mx.array([1.0, 1e-30])
+        vals = mx.linalg.svd(mx.diag(d), compute_uv=False, stream=mx.gpu)
+        np.testing.assert_allclose(vals, d, rtol=1e-6)
+
+        a = np.linspace(-1, 1, 65536, dtype=np.float32)[:, None]
+        vals = mx.linalg.svd(mx.array(a), compute_uv=False, stream=mx.gpu)
+        np.testing.assert_allclose(vals, [np.linalg.norm(a.astype(float))], rtol=1e-6)
 
     def test_inverse(self):
         A = mx.array([[1, 2, 3], [6, -5, 4], [-9, 8, 7]], dtype=mx.float32)

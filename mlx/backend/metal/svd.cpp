@@ -1,0 +1,288 @@
+// Copyright © 2026 Apple Inc.
+
+#include "mlx/backend/metal/kernels/svd.h"
+#include "mlx/backend/gpu/copy.h"
+#include "mlx/backend/metal/device.h"
+#include "mlx/backend/metal/utils.h"
+#include "mlx/primitives.h"
+
+namespace mlx::core {
+
+using namespace mlx::svd;
+
+namespace {
+
+array temporary(
+    metal::CommandEncoder& enc,
+    Shape shape,
+    Dtype dtype = float32) {
+  array tmp(std::move(shape), dtype, nullptr, {});
+  tmp.set_data(allocator::malloc(tmp.nbytes()));
+  enc.add_temporary(tmp);
+  return tmp;
+}
+
+void svd_bidiagonal(
+    const array& a,
+    std::vector<array>& outputs,
+    int size,
+    metal::Device& d,
+    metal::CommandEncoder& enc) {
+  const int n = ceildiv(size, panel_size) * panel_size;
+  const std::array<int, 2> dims{n, size};
+  const MTL::Size per_column{size_t(n), 1, 1};
+  const MTL::Size simd{simd_width, 1, 1};
+  auto exponent = temporary(enc, {1}, int32);
+  // Reuse the reduction workspace for the left and right merge coefficients.
+  auto work = temporary(enc, {2, n, n});
+  enc.set_compute_pipeline_state(d.get_kernel("svd_exponent"));
+  enc.set_input_array(a, 0);
+  enc.set_output_array(exponent, 1);
+  enc.set_bytes(size * size, 2);
+  enc.dispatch_threadgroups({1, 1, 1}, {simd_width * simd_width, 1, 1});
+
+  auto basis = temporary(enc, {2, n, n});
+  enc.set_compute_pipeline_state(d.get_kernel("svd_prepare"));
+  enc.set_input_array(a, 0);
+  enc.set_input_array(exponent, 1);
+  enc.set_output_array(work, 2);
+  enc.set_output_array(basis, 3);
+  enc.set_bytes(dims, 4);
+  enc.dispatch_threads(
+      {size_t(n), size_t(n), 1}, {simd_width, fragment_size, 1});
+
+  // Reduce to upper bidiagonal form with alternating left and right reflectors.
+  auto bands = temporary(enc, {2, n});
+  auto columns = d.get_kernel("svd_columns");
+  auto rows = d.get_kernel("svd_rows");
+  for (int t = 0; t < 2 * (n - 1); ++t) {
+    const bool row = t % 2;
+    const int j = t / 2 + 1;
+    enc.set_compute_pipeline_state(row ? rows : columns);
+    enc.set_output_array(work, 0);
+    enc.set_output_array(basis, 1);
+    enc.set_output_array(bands, 2);
+    enc.set_bytes(std::array<int, 2>{n, t}, 3);
+    const size_t threads =
+        simd_width * ceildiv(n - (t + 1) / 2, simd_width * entries_per_thread);
+    const size_t groups = row ? n / 4 - j / 4 : n - j;
+    enc.dispatch_threadgroups({groups, 1, 1}, {threads, 1, 1});
+  }
+
+  // Merge pairs of adjacent bidiagonal blocks, doubling their width each time.
+  auto combine = d.get_kernel("svd_combine");
+  auto combine_panels = combine;
+  auto update_name = "svd_update";
+#ifdef MLX_METAL_HAS_MPP
+  // Some virtual GPUs cannot compile MPP kernels.
+  if (d.mtl_device()->supportsFamily(MTL::GPUFamilyApple7)) {
+    combine_panels = d.get_kernel("svd_combine_mpp");
+    update_name = "svd_update_mpp";
+  }
+#endif
+  auto poles = temporary(enc, {n, int(sizeof(Pole) / sizeof(float))});
+  auto x = temporary(enc, {2, n, n});
+  auto y = temporary(enc, {2, n, n});
+  auto& coeff = work;
+  for (int h = 2; h / 2 < n; h *= 2) {
+    std::array<int, 2> args{n, h};
+    enc.set_compute_pipeline_state(d.get_kernel("svd_poles"));
+    enc.set_input_array(bands, 0);
+    enc.set_input_array(x, 1, size_t(n) * n * sizeof(float));
+    enc.set_output_array(poles, 2);
+    enc.set_bytes(args, 3);
+    enc.dispatch_threads(per_column, simd);
+    for (auto name : {"svd_roots", "svd_weights"}) {
+      enc.set_compute_pipeline_state(d.get_kernel(name));
+      enc.set_output_array(poles, 0);
+      enc.set_bytes(args, 1);
+      enc.dispatch_threadgroups(per_column, simd);
+    }
+    enc.set_compute_pipeline_state(d.get_kernel("svd_merge"));
+    enc.set_input_array(poles, 0);
+    enc.set_output_array(h == 2 ? x : coeff, 1);
+    enc.set_input_array(bands, 2);
+    enc.set_bytes(args, 3);
+    enc.dispatch_threadgroups(per_column, simd);
+    if (h > 2) {
+      int tile = h >= 2 * panel_size ? panel_size : std::min(fragment_size, h);
+      enc.set_compute_pipeline_state(
+          tile == panel_size ? combine_panels : combine);
+      enc.set_input_array(x, 0);
+      enc.set_input_array(coeff, 1);
+      enc.set_output_array(y, 2);
+      enc.set_bytes(args, 3);
+      enc.dispatch_threadgroups({size_t(h / tile), size_t(n / tile), 2}, simd);
+      std::swap(x, y);
+    }
+  }
+
+  // Apply panels to both sets of singular vectors in reverse order.
+  auto& proj = work;
+  auto project = d.get_kernel("svd_project");
+  auto solve = d.get_kernel("svd_solve");
+  auto update = d.get_kernel(update_name);
+  for (int k = n - panel_size; k >= 0; k -= panel_size) {
+    std::array<int, 2> args{n, k};
+    enc.set_compute_pipeline_state(project);
+    enc.set_input_array(x, 0);
+    enc.set_input_array(basis, 1);
+    enc.set_output_array(proj, 2);
+    enc.set_bytes(args, 3);
+    enc.dispatch_threadgroups(
+        {size_t((n + panel_size) / fragment_size), 2, 1},
+        {panel_threads, 1, 1});
+    enc.set_compute_pipeline_state(solve);
+    enc.set_output_array(proj, 0);
+    enc.set_bytes(n, 1);
+    enc.dispatch_threadgroups({size_t(n), 2, 1}, simd);
+    enc.set_compute_pipeline_state(update);
+    enc.set_output_array(x, 0);
+    enc.set_input_array(basis, 1);
+    enc.set_input_array(proj, 2);
+    enc.set_bytes(args, 3);
+    enc.dispatch_threadgroups(
+        {size_t((n - k) / panel_size), size_t(n / panel_size), 2}, simd);
+  }
+  enc.set_compute_pipeline_state(d.get_kernel("svd_result"));
+  enc.set_input_array(x, 0);
+  enc.set_input_array(poles, 1);
+  for (int i = 0; i < 3; ++i) {
+    enc.set_output_array(outputs[i], i + 2);
+  }
+  enc.set_input_array(exponent, 5);
+  enc.set_bytes(dims, 6);
+  enc.dispatch_threadgroups(per_column, simd);
+}
+} // namespace
+
+void SVD::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  for (auto& out : outputs) {
+    out.set_data(allocator::malloc(out.nbytes()));
+  }
+  auto a = inputs[0];
+  if (a.size() == 0) {
+    return;
+  }
+
+  auto& s = stream();
+  auto& d = metal::device(s.device);
+  auto& enc = metal::get_command_encoder(s);
+  if (!a.flags().row_contiguous) {
+    a = contiguous_copy_gpu(a, s);
+    enc.add_temporary(a);
+  }
+
+  const auto [n, m] = std::minmax({a.shape(-2), a.shape(-1)});
+  const Params params{m, n, a.shape(-2) < a.shape(-1)};
+  auto& values = outputs[compute_uv_ ? 1 : 0];
+  const size_t batch = values.size() / n;
+  if (compute_uv_ && a.dtype() == float32 && batch == 1 && m == n &&
+      n > max_columns && n <= max_order) {
+    svd_bidiagonal(a, outputs, n, d, enc);
+    return;
+  }
+  const std::string suffix = (compute_uv_ ? "_" : "_vals_") + type_to_name(a);
+  auto bind_outputs = [&](int idx) {
+    enc.set_output_array(values, idx);
+    if (compute_uv_) {
+      enc.set_output_array(outputs[params.wide ? 2 : 0], idx + 1);
+      enc.set_output_array(outputs[params.wide ? 0 : 2], idx + 2);
+    }
+  };
+
+  // Keep a small matrix and, if possible, both factors in threadgroup memory.
+  const size_t pairs = (size_t(n) + 1) / 2;
+  auto kernel = d.get_kernel("svd" + suffix);
+  const size_t capacity = (d.mtl_device()->maxThreadgroupMemoryLength() -
+                           kernel->staticThreadgroupMemoryLength()) &
+      ~size_t(15);
+  size_t bytes = size_t(m) * (compute_uv_ ? m : n) * a.itemsize();
+  if (bytes <= capacity && (compute_uv_ ? m : n) <= max_columns) {
+    const size_t v_bytes = size_t(n) * n * a.itemsize();
+    const bool stage_v = compute_uv_ && bytes + v_bytes <= capacity;
+    if (stage_v) {
+      bytes += v_bytes;
+    }
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_input_array(a, 0);
+    enc.set_bytes(params, 1);
+    enc.set_bytes(stage_v, 2);
+    bind_outputs(3);
+    enc.set_threadgroup_memory_length((bytes + 15) & ~size_t(15), 0);
+    size_t threads =
+        std::min(pairs * simd_width, kernel->maxTotalThreadsPerThreadgroup());
+    const auto grid = get_2d_grid_dims(values.shape(), values.strides(), n);
+    enc.dispatch_threadgroups({1, grid.width, grid.height}, {threads, 1, 1});
+    return;
+  }
+
+  auto work = temporary(enc, a.shape(), a.dtype());
+  auto state_shape = values.shape();
+  state_shape.back() = sizeof(State) / sizeof(uint32_t);
+  auto state = temporary(enc, state_shape, uint32);
+  auto norms = temporary(enc, values.shape(), float32);
+  std::optional<array> v, order;
+  if (compute_uv_) {
+    v = temporary(enc, outputs[params.wide ? 0 : 2].shape(), a.dtype());
+    order = temporary(enc, values.shape(), uint32);
+  }
+
+  auto bind_work = [&](const std::string& name) {
+    auto kernel = d.get_kernel(name + suffix);
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_bytes(params, 0);
+    enc.set_output_array(state, 1);
+    enc.set_output_array(work, 2);
+    if (compute_uv_) {
+      enc.set_output_array(*v, 3);
+    }
+    return MTL::Size(kernel->maxTotalThreadsPerThreadgroup(), 1, 1);
+  };
+  const MTL::Size per_matrix{1, batch, 1};
+  auto init_threads = bind_work("svd_init");
+  enc.set_input_array(a, 4);
+  enc.dispatch_threadgroups(per_matrix, init_threads);
+
+  // A dispatch boundary separates rounds so columns can change owners.
+  if (n > 1) {
+    bind_work("svd_rotate");
+    for (int sweep = 0; sweep < max_sweeps; ++sweep) {
+      enc.set_bytes(sweep, 4);
+      for (int round = 0; round < int(2 * pairs - 1); ++round) {
+        enc.set_bytes(round, 5);
+        enc.dispatch_threadgroups({pairs, batch, 1}, {simd_width, 1, 1});
+        enc.barrier();
+      }
+    }
+  }
+
+  auto sort_threads = bind_work("svd_sort");
+  enc.set_output_array(norms, 4);
+  if (compute_uv_) {
+    enc.set_output_array(*order, 5);
+  }
+  bind_outputs(6);
+  enc.dispatch_threadgroups(per_matrix, sort_threads);
+  if (!compute_uv_) {
+    return;
+  }
+
+  auto& left = outputs[params.wide ? 2 : 0];
+  enc.set_compute_pipeline_state(
+      d.get_kernel("svd_complete_" + type_to_name(a)));
+  enc.set_bytes(params, 0);
+  enc.set_input_array(state, 1);
+  enc.set_input_array(work, 2);
+  enc.set_input_array(*order, 3);
+  enc.set_output_array(left, 4);
+  for (int k = 0; k <= n; ++k) {
+    enc.set_bytes(k, 5);
+    enc.dispatch_threadgroups({size_t(m), batch, 1}, {simd_width, 1, 1});
+    enc.barrier();
+  }
+}
+
+} // namespace mlx::core
