@@ -2680,6 +2680,44 @@ class TestFastSDPAReturnLSE(mlx_tests.MLXTestCase):
         for g in mx.grad(loss, argnums=(0, 1, 2))(q, k, v):
             self.assertTrue(mx.all(mx.isfinite(g)).item())
 
+    def test_sdpa_grad_vector_queries(self):
+        # Under grad, plain SDPA with qL <= 8 asks for the lse, which the
+        # vector kernels do not write, so it must take the unfused path.
+        mx.random.seed(0)
+        for dtype, (H, Hk), qL, mask, use_sinks in product(
+            [mx.float32, mx.float16],
+            [(4, 4), (4, 2)],
+            [1, 4, 8],
+            [None, "causal"],
+            [False, True],
+        ):
+            with self.subTest(
+                dtype=dtype, heads=(H, Hk), qL=qL, mask=mask, sinks=use_sinks
+            ):
+                q = mx.random.normal((2, H, qL, 64)).astype(dtype)
+                k = mx.random.normal((2, Hk, 64, 64)).astype(dtype)
+                v = mx.random.normal((2, Hk, 64, 64)).astype(dtype)
+                sinks = mx.random.normal((H,)).astype(dtype) if use_sinks else None
+                cot = mx.random.normal((2, H, qL, 64)).astype(dtype)
+
+                def fast(q, k, v):
+                    return mx.fast.scaled_dot_product_attention(
+                        q, k, v, scale=0.125, mask=mask, sinks=sinks
+                    )
+
+                def ref(q, k, v):
+                    s32 = None if sinks is None else sinks.astype(mx.float32)
+                    return mlx_ref_attn(q, k, v, 0.125, mask, s32)
+
+                _, g_fast = mx.vjp(fast, [q, k, v], [cot])
+                f32 = [x.astype(mx.float32) for x in (q, k, v)]
+                _, g_ref = mx.vjp(ref, f32, [cot.astype(mx.float32)])
+                tol = 1e-4 if dtype == mx.float32 else 5e-2
+                for gf, gr in zip(g_fast, g_ref):
+                    self.assertTrue(
+                        mx.allclose(gf.astype(mx.float32), gr, atol=tol, rtol=tol)
+                    )
+
     def test_sdpa_return_lse_merge_chunks(self):
         mx.random.seed(0)
         for dtype in [mx.float32, mx.float16, mx.bfloat16]:
