@@ -1012,3 +1012,56 @@ TEST_CASE("test jaccl mesh teardown order, failed reg_mr, and config default") {
     CHECK_EQ(fabric.active_mrs.load(), 0);
   }
 }
+
+TEST_CASE("test jaccl spin wire pool hot dispatch, park wakeup, and 64k mesh") {
+  jaccl::ThreadPool pool(4);
+  std::array<std::atomic<int>, 4> counts{};
+
+  // Hot back-to-back rounds exercise the spin path.
+  for (int round = 0; round < 200; round++) {
+    jaccl::dispatch_wires(&pool, 4, [&counts](int w) {
+      counts[w].fetch_add(1, std::memory_order_relaxed);
+    });
+  }
+  for (int w = 0; w < 4; w++) {
+    CHECK_EQ(counts[w].load(), 200);
+  }
+
+  // Sleep past the 500 us spin window so workers park, then resume cleanly.
+  std::this_thread::sleep_for(std::chrono::milliseconds(3));
+  for (int round = 0; round < 50; round++) {
+    jaccl::dispatch_wires(&pool, 4, [&counts](int w) {
+      counts[w].fetch_add(1, std::memory_order_relaxed);
+    });
+  }
+  for (int w = 0; w < 4; w++) {
+    CHECK_EQ(counts[w].load(), 250);
+  }
+
+  // Multi-wire mesh all_sum at 64 KiB and 128 KiB (lowered threshold).
+  FakeRDMAFabric fabric;
+  auto [g0, g1] = make_groups(
+      fabric,
+      {
+          {{}, {"fake_rdma_0", "fake_rdma_1", "fake_rdma_2", "fake_rdma_3"}},
+          {{"fake_rdma_4", "fake_rdma_5", "fake_rdma_6", "fake_rdma_7"}, {}},
+      },
+      false);
+  REQUIRE(g0);
+  REQUIRE(g1);
+
+  for (size_t count : {size_t{16384}, size_t{32768}}) {
+    std::vector<float> in0(count, 1.25f), in1(count, 2.75f);
+    std::vector<float> out0(count, 0.0f), out1(count, 0.0f);
+    auto n_bytes = count * sizeof(float);
+    auto [t0, t1] = both_throw(
+        [&] { g0->all_sum(in0.data(), out0.data(), n_bytes, jaccl::Float32); },
+        [&] { g1->all_sum(in1.data(), out1.data(), n_bytes, jaccl::Float32); });
+    CHECK_FALSE(t0);
+    CHECK_FALSE(t1);
+    CHECK_EQ(out0.front(), 4.0f);
+    CHECK_EQ(out0.back(), 4.0f);
+    CHECK_EQ(out1.front(), 4.0f);
+    CHECK_EQ(out1.back(), 4.0f);
+  }
+}
