@@ -2561,7 +2561,7 @@ std::vector<array> Full::vjp(
     const std::vector<array>&) {
   assert(primals.size() == 1);
   assert(argnums.size() == 1);
-  return {multiply(cotangents[0], primals[0], stream())};
+  return cotangents;
 }
 
 std::vector<array> Full::jvp(
