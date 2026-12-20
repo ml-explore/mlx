@@ -229,4 +229,88 @@ void init_stream(nb::module_& m) {
            then the default stream of the default device is used.
            Default: ``None``.
       )pbdoc");
+  m.def(
+      "set_stream_budget",
+      &mx::set_stream_budget,
+      "stream"_a,
+      "budget_ms"_a,
+      "period_ms"_a,
+      R"pbdoc(
+      Limit the GPU time of a stream.
+
+      The stream can use ``budget_ms`` of GPU time in each window of
+      ``period_ms`` for load balancing between different streams. If the
+      stream exhausts budget, thread will sleep until budget refreshes.
+
+      While the thread sleeps, :func:`eval` and :func:`async_eval` do not
+      return, and work on other streams in the same thread also waits,
+      including streams that don't have a limit. To keep other work running,
+      use a separate thread for each stream that has a budget. A budget of 0
+      pauses the stream until a different thread changes or clears the budget.
+
+      If a stream waits on other streams more than once per command buffer,
+      its GPU time becomes just an estimate. Because this estimate can be
+      significantly lower than the actual time, the system may not enforce
+      the budget limit strictly enough, and the stream usage may end up exceeding
+      its budget limit.
+
+      .. note::
+
+        This is an experimental API and may change in future versions.
+
+      Args:
+        stream (Stream): The GPU stream to limit.
+        budget_ms (float): The GPU time in each window, in milliseconds. It
+          must not be more than ``period_ms``.
+        period_ms (float): The length of a window, in milliseconds.
+      )pbdoc");
+  m.def(
+      "clear_stream_budget",
+      &mx::clear_stream_budget,
+      "stream"_a,
+      R"pbdoc(
+      Remove the GPU time limit of a stream.
+
+      .. note::
+
+        This is an experimental API and may change in future versions.
+
+      Args:
+        stream (Stream): The GPU stream.
+      )pbdoc");
+  m.def(
+      "reset_stream_budget",
+      &mx::reset_stream_budget,
+      "stream"_a,
+      R"pbdoc(
+      Start a new budget window of a stream now.
+
+      .. note::
+
+        This is an experimental API and may change in future versions.
+
+      Args:
+        stream (Stream): The GPU stream.
+      )pbdoc");
+  m.def(
+      "get_stream_usage",
+      &mx::get_stream_usage,
+      "stream"_a,
+      R"pbdoc(
+      Get the GPU time that a stream has used, in milliseconds.
+
+      The usage is the total time since the stream was made, with or without a
+      budget. The usage is updated after the GPU finishes the work, so it can
+      be lower than the real value just after :func:`eval` returns.
+
+      .. note::
+
+        This is an experimental API and may change in future versions.
+
+      Args:
+        stream (Stream): The GPU stream.
+
+      Returns:
+        float: The GPU time in milliseconds.
+      )pbdoc");
 }

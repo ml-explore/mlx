@@ -120,4 +120,30 @@ void clear_streams() {
   }
 }
 
+void set_stream_budget(Stream, double, double) {
+  throw std::runtime_error(
+      "[set_stream_budget] The stream budget is not supported on the CUDA backend.");
+}
+
+void clear_stream_budget(Stream) {
+  throw std::runtime_error(
+      "[clear_stream_budget] The stream budget is not supported on the CUDA backend.");
+}
+
+void reset_stream_budget(Stream) {
+  throw std::runtime_error(
+      "[reset_stream_budget] The stream budget is not supported on the CUDA backend.");
+}
+
+double get_stream_usage(Stream) {
+  throw std::runtime_error(
+      "[get_stream_usage] The stream usage is not supported on the CUDA backend.");
+}
+
+bool check_budget(Stream) {
+  return true;
+}
+
+void wait_for_budget(Stream) {}
+
 } // namespace mlx::core::gpu
