@@ -1493,7 +1493,8 @@ class TestFast(mlx_tests.MLXTestCase):
     def test_custom_metal_kernel_max_threads_and_shared_memory(self):
         # Dynamic threadgroup memory reduction + max_total_threads_per_threadgroup(64)
         source = """
-            threadgroup float* buf = reinterpret_cast<threadgroup float*>(threadgroup_memory);
+            auto* buf = reinterpret_cast<threadgroup float*>(
+                threadgroup_memory);
             uint lid = thread_position_in_threadgroup.x;
             uint gid = threadgroup_position_in_grid.x;
             uint n = threads_per_threadgroup.x;

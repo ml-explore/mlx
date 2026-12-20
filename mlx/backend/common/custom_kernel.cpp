@@ -238,8 +238,7 @@ CustomKernelFunction metal_kernel(
         "[metal_kernel] Must specify at least one output.");
   }
   if (shared_memory < 0) {
-    throw std::invalid_argument(
-        "[metal_kernel] shared_memory must be >= 0.");
+    throw std::invalid_argument("[metal_kernel] shared_memory must be >= 0.");
   }
   if (max_total_threads_per_threadgroup < 0) {
     throw std::invalid_argument(

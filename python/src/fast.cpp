@@ -73,8 +73,7 @@ struct PyCustomKernelFunction {
           throw std::invalid_argument(msg.str());
         }
         struct_args.emplace_back(
-            static_cast<const char*>(view.buf),
-            static_cast<size_t>(view.len));
+            static_cast<const char*>(view.buf), static_cast<size_t>(view.len));
         PyBuffer_Release(&view);
       }
     }
