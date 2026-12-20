@@ -713,8 +713,8 @@ int visible_keys(int N, int qL, int window_size, bool do_causal) {
   if (window_size <= 0) {
     return N;
   }
-  int span = do_causal ? window_size : 2 * window_size;
-  return std::min(N, span + qL - 1);
+  int64_t span = do_causal ? int64_t(window_size) : 2 * int64_t(window_size);
+  return std::min<int64_t>(N, span + qL - 1);
 }
 
 bool sdpa_vector(
@@ -1281,6 +1281,12 @@ std::tuple<bool, std::string> has_fused_kernel(
       return {false, msg.str()};
     }
   } else {
+    if (output_logsumexp) {
+      return {
+          false,
+          "the vector attention kernels do not produce the logsumexp needed by "
+          "the backward pass."};
+    }
     const bool supported_head_dim =
         (query_head_dim == value_head_dim &&
          (query_head_dim == 64 || query_head_dim == 96 ||
@@ -2083,11 +2089,6 @@ void ScaledDotProductAttentionVJP::eval_gpu(
     std::vector<array>& outputs) {
   auto& s = stream();
   auto& d = metal::device(s.device);
-
-  if (has_sinks_) {
-    throw std::runtime_error(
-        "[ScaledDotProductAttentionVJP] NYI: attention sinks");
-  }
 
   // Return 0s if q or k is empty
   if (inputs[0].size() == 0 || inputs[1].size() == 0) {

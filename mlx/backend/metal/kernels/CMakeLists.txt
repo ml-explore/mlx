@@ -92,6 +92,11 @@ set(STEEL_HEADERS
     steel/utils/type_traits.h
     steel/utils/integral_constant.h)
 
+build_kernel(cholesky ${STEEL_HEADERS})
+if(MLX_METAL_HAS_MPP)
+  build_kernel(cholesky_mpp)
+endif()
+
 set(STEEL_ATTN_HEADERS
     steel/defines.h
     steel/utils.h

@@ -578,12 +578,13 @@ class TestLinalg(mlx_tests.MLXTestCase):
         for M, L in zip(AB, Ls):
             self.assertTrue(mx.allclose(L @ L.T, M, rtol=1e-5, atol=1e-7))
 
-        if mx.cuda.is_available():
+        if mx.is_available(mx.gpu):
             # The matrix above is singular, so its factor is undefined past the
-            # rank boundary and the GPU need not match the CPU there. Use
-            # positive definite inputs, sized to hit both cuSOLVER paths.
+            # rank boundary. Compare the GPU and CPU on positive definite inputs.
             mx.random.seed(7)
-            for batch, n in [((), 3), ((2,), 2048), ((16,), 8)]:
+            # Use a partial final panel on Metal and keep the large cuSOLVER case.
+            n_large = 513 if mx.metal.is_available() else 2048
+            for batch, n in [((), 3), ((2,), n_large), ((2, 3), 65), ((16,), 8)]:
                 x = mx.random.normal(batch + (n, n))
                 A = x @ mx.swapaxes(x, -1, -2) + n * mx.eye(n)
                 for upper in [False, True]:
@@ -594,9 +595,10 @@ class TestLinalg(mlx_tests.MLXTestCase):
                     self.assertTrue(mx.all(tri == 0))
 
             # Empty and non contiguous inputs
-            self.assertEqual(
-                mx.linalg.cholesky(mx.zeros((0, 0)), stream=mx.gpu).shape, (0, 0)
-            )
+            for shape in [(0, 0), (0, 3, 3), (2, 0, 0)]:
+                G = mx.linalg.cholesky(mx.zeros(shape), stream=mx.gpu)
+                mx.eval(G)
+                self.assertEqual(G.shape, shape)
             At = mx.swapaxes(A, -1, -2)
             self.assertTrue(
                 mx.allclose(
