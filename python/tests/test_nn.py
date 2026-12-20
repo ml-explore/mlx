@@ -1120,6 +1120,10 @@ class TestLayers(mlx_tests.MLXTestCase):
         cotan = mx.full(x.shape, 4000.0, dtype=mx.float16)
         _, (dx,) = mx.vjp(nn.gelu_approx, [x], [cotan])
         self.assertTrue(mx.allclose(dx, cotan * expected, rtol=1e-2))
+        # The half precision negative tail does not collapse to zero
+        for dtype in [mx.float16, mx.bfloat16]:
+            y = nn.gelu(mx.array([-4.0, -4.5, -5.0], dtype=dtype))
+            self.assertTrue(mx.all(y < 0).item())
 
     def test_sin_pe(self):
         m = nn.SinusoidalPositionalEncoding(16, min_freq=0.01)
