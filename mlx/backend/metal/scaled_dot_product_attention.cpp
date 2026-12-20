@@ -2084,11 +2084,6 @@ void ScaledDotProductAttentionVJP::eval_gpu(
   auto& s = stream();
   auto& d = metal::device(s.device);
 
-  if (has_sinks_) {
-    throw std::runtime_error(
-        "[ScaledDotProductAttentionVJP] NYI: attention sinks");
-  }
-
   // Return 0s if q or k is empty
   if (inputs[0].size() == 0 || inputs[1].size() == 0) {
     array zero(0, outputs[0].dtype());

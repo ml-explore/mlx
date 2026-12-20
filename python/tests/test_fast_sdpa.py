@@ -2271,6 +2271,33 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                 out = nested(fast_attn)
                 self.assertTrue(mx.allclose(ref, out, atol=5e-2, rtol=5e-2))
 
+        # Gradients of q, k and v with constant sinks use the fused backward
+        for mask in (None, "causal"):
+            with self.subTest(constant_sinks_mask=mask):
+                ref_mask = make_causal_mask(128, 128) if mask else None
+
+                def ref_qkv(q, k, v):
+                    with mx.stream(mx.cpu):
+                        return mlx_ref_attn(
+                            q.astype(mx.float32),
+                            k.astype(mx.float32),
+                            v.astype(mx.float32),
+                            scale=scale,
+                            mask=ref_mask,
+                            sinks=sinks.astype(mx.float32),
+                        )
+
+                def fast_qkv(q, k, v):
+                    return mx.fast.scaled_dot_product_attention(
+                        q, k, v, scale=scale, mask=mask, sinks=sinks
+                    )
+
+                cotan = mx.random.normal(q.shape, mx.float16)
+                _, ref = mx.vjp(ref_qkv, [q, k, v], [cotan])
+                _, out = mx.vjp(fast_qkv, [q, k, v], [cotan])
+                for r, o in zip(ref, out):
+                    self.assertTrue(mx.allclose(r, o, atol=1e-2, rtol=1e-2))
+
     def test_sdpa_vector_broadcast_kv(self):
         D = 64
         q = mx.random.normal((1, 8, 1, D), mx.float16)
