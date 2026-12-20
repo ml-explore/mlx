@@ -3,6 +3,8 @@
 // Bidiagonal reduction and divide-and-conquer SVD for large matrices.
 
 #include "mlx/backend/metal/kernels/svd.h"
+#include "mlx/backend/metal/kernels/utils.h"
+#include "mlx/backend/metal/kernels/steel/gemm/mma.h"
 
 using namespace metal;
 using namespace mlx::svd;
@@ -13,12 +15,9 @@ kernel void svd_exponent(
     constant uint& size,
     uint batch [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
-    uint lane [[thread_index_in_simdgroup]],
-    uint group [[simdgroup_index_in_threadgroup]],
-    uint groups [[simdgroups_per_threadgroup]]) {
+    uint threads [[threads_per_threadgroup]]) {
   threadgroup float partial[simd_width];
-  int e = matrix_exponent(
-      in + batch * size, size, partial, tid, lane, group, groups);
+  int e = matrix_exponent(in + batch * size, size, partial, tid, threads);
   if (tid == 0) {
     exponent[batch] = e;
   }
@@ -36,8 +35,7 @@ kernel void svd_prepare(
   in += pos.z * dims.z * dims.w;
   exponent += pos.z;
   a += pos.z * reduction_size(m, n);
-  bool wide = dims.z < dims.w;
-  uint2 src = wide ? pos.yx : pos.xy;
+  uint2 src = dims.z < dims.w ? pos.yx : pos.xy;
   float x = 0;
   if (src.x < dims.w && src.y < dims.z && *exponent != INT_MAX) {
     x = scale_input(in[src.y * dims.w + src.x], *exponent) * band_scale;
@@ -86,8 +84,7 @@ kernel void svd_transform(
   auto pivots = reinterpret_cast<device float*>(a) + n * pitch;
   auto pivot = pivots + (row ? m : 0);
   auto next = reinterpret_cast<device T*>(pivots + (row ? 0 : m));
-  // Defer each right update until the next column step to avoid a strided
-  // write.
+  // Defer the strided right update until the next column step.
   auto update = pivots + m + n;
   float right = row ? 0 : right_basis[k * n + col];
   a += row ? col : col * pitch;
@@ -221,9 +218,13 @@ kernel void svd_poles(
   z = abs(z) < tol ? 0.f : z;
   // Keep the distances to nearby poles representable in a small block.
   float factor = ldexp(1.f, -ilogb(clamp(scale, 1.f / lift, 1.f)));
-  f[j].d = z != 0 && d < tol ? 0.f : d * factor;
+  d = z != 0 && d < tol ? 0.f : d;
+  // A deflated pole keeps its value with zero shift and coupling.
+  f[j].d = f[j].base = d * factor;
   f[j].z = z * factor;
   f[j].scale = factor;
+  f[j].sigma = d;
+  f[j].adjusted = f[j].delta = 0;
 }
 
 // Each SIMD group finds one root of 1 + Σ zᵢ² / (dᵢ² - λ) = 0.
@@ -233,12 +234,12 @@ kernel void svd_roots(
     constant uint2& args,
     uint2 pos [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
-  uint gid = pos.x;
-  uint j = gid % args.y, h = min(args.y, args.x - (gid - j));
+  uint j = pos.x % args.y, start = pos.x - j;
+  uint h = min(args.y, args.x - start);
   if (h <= args.y / 2) {
     return;
   }
-  f += pos.y * args.x + gid - j;
+  f += pos.y * args.x + start;
   float d = f[j].d;
   float next = INFINITY, weight = 0, total = 0;
   uint first = j;
@@ -261,36 +262,26 @@ kernel void svd_roots(
     f[j].weight = weight;
   }
   if (j != first || weight == 0) {
-    if (lane == 0) {
-      f[j].base = d;
-      f[j].delta = 0;
-      f[j].sigma = d / f[j].scale;
-    }
     return;
   }
   float base = d, sign = 1, hi = total;
   if (isfinite(next)) {
     hi = square_diff(next, d) * 0.5f;
-    float sum = 0;
+    float sum = 0, next_weight = 0;
     for (uint i = lane; i < h; i += simd_width) {
       float z = f[i].z;
       if (z != 0) {
         sum += z * z / (square_diff(f[i].d, d) - hi);
       }
+      if (f[i].d == next) {
+        next_weight += z * z;
+      }
     }
     if (1 + simd_sum(sum) < 0) {
       base = next;
+      weight = simd_sum(next_weight);
       sign = -1;
     }
-  }
-  if (base != d) {
-    weight = 0;
-    for (uint i = lane; i < h; i += simd_width) {
-      if (f[i].d == base) {
-        weight += f[i].z * f[i].z;
-      }
-    }
-    weight = simd_sum(weight);
   }
   // Positive FP32 bit patterns are ordered. Bisect all 31 magnitude bits.
   uint left = 0, right = as_type<uint>(hi);
@@ -304,8 +295,7 @@ kernel void svd_roots(
         sum += z * z / (square_diff(f[i].d, base) - sign * x);
       }
     }
-    bool low = sign * x * (1 + simd_sum(sum)) < weight;
-    if (low) {
+    if (sign * x * (1 + simd_sum(sum)) < weight) {
       left = mid;
     } else {
       right = mid;
@@ -326,17 +316,14 @@ kernel void svd_weights(
     constant uint2& args,
     uint2 pos [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
-  uint gid = pos.x;
-  uint j = gid % args.y, h = min(args.y, args.x - (gid - j));
+  uint j = pos.x % args.y, start = pos.x - j;
+  uint h = min(args.y, args.x - start);
   if (h <= args.y / 2) {
     return;
   }
-  f += pos.y * args.x + gid - j;
+  f += pos.y * args.x + start;
   float d = f[j].d;
   if (f[j].weight == 0) {
-    if (lane == 0) {
-      f[j].adjusted = 0;
-    }
     return;
   }
   // Track the binary exponent separately to avoid underflow in the product.
@@ -368,21 +355,21 @@ kernel void svd_weights(
 
 kernel void svd_merge(
     device const Pole* f,
-    device float* coeff,
     device const float* b,
+    device float* coeff,
     constant uint2& args,
     uint2 pos [[threadgroup_position_in_grid]],
     uint2 grid [[threadgroups_per_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
-  uint gid = pos.x;
-  uint n = args.x, j = gid % args.y, h = min(args.y, n - (gid - j)),
-       k = args.y / 2 - 1;
+  uint n = args.x, k = args.y / 2 - 1;
+  uint j = pos.x % args.y, start = pos.x - j;
+  uint h = min(args.y, n - start);
   if (h <= args.y / 2) {
     return;
   }
-  f += pos.y * n + gid - j;
+  f += pos.y * n + start;
   b += pos.y * 2 * n;
-  auto u = coeff + (pos.y * n + gid) * n + (gid - j);
+  auto u = coeff + (pos.y * n + pos.x) * n + start;
   auto v = u + grid.y * n * n;
   uint owner = f[j].first;
   float w = f[j].weight;
@@ -433,99 +420,37 @@ kernel void svd_merge(
   for (uint i = lane; i < h; i += simd_width) {
     u[i] *= scale.x;
     v[i] *= scale.y *
-        (h == 2 && i + gid - j == n - 1 ? copysign(1.f, b[2 * n - 2]) : 1.f);
+        (h == 2 && i + start == n - 1 ? copysign(1.f, b[2 * n - 2]) : 1.f);
   }
 }
 
 using Mat = simdgroup_float8x8;
 constexpr constant int fragments = panel_size / fragment_size;
 
-// Compute a tile of A B. The panel update also adds the old tile.
-template <int Blocks, bool Add>
-inline void multiply_tile(
-    device const float* a,
-    device const float* b,
-    device float* out,
-    uint lda,
-    uint n,
-    uint depth) {
-  Mat acc[Blocks][Blocks];
-  for (int i = 0; i < Blocks; i++) {
-    for (int j = 0; j < Blocks; j++) {
-      if constexpr (Add) {
-        simdgroup_load(acc[i][j], out + i * 8 * n + j * 8, n);
-      } else {
-        acc[i][j] = Mat(0.f);
-      }
-    }
-  }
-  for (uint k = 0; k < depth; k += 8) {
-    Mat y[Blocks];
-    for (int j = 0; j < Blocks; j++) {
-      simdgroup_load(y[j], b + k * n + j * 8, n);
-    }
-    for (int i = 0; i < Blocks; i++) {
-      Mat x;
-      simdgroup_load(x, a + i * 8 * lda + k, lda);
-      for (int j = 0; j < Blocks; j++) {
-        simdgroup_multiply_accumulate(acc[i][j], x, y[j], acc[i][j]);
-      }
-    }
-  }
-  for (int i = 0; i < Blocks; i++) {
-    for (int j = 0; j < Blocks; j++) {
-      simdgroup_store(acc[i][j], out + i * 8 * n + j * 8, n);
-    }
-  }
-}
+using namespace mlx::steel;
 
-// Multiply by the block-diagonal child bases. The final block can be short.
-kernel void svd_combine(
-    device const float* in,
-    device const float* coeff,
-    device float* out,
-    constant uint2& args,
-    uint3 gid [[threadgroup_position_in_grid]],
-    uint lane [[thread_index_in_simdgroup]]) {
-  uint n = args.x, h = args.y;
-  in += gid.z * n * n;
-  coeff += gid.z * n * n;
-  out += gid.z * n * n;
-  if (h <= fragment_size) {
-    for (uint j = lane; j < h * h; j += simd_width) {
-      uint c = gid.y * h + j / h, r = gid.y * h + j % h;
-      uint s = r / (h / 2) * (h / 2);
-      float sum = 0;
-      for (uint k = s; k < s + h / 2; k++) {
-        sum += in[k * n + r] * coeff[c * n + k];
-      }
-      out[c * n + r] = sum;
+struct SimdProduct {
+  template <bool Add>
+  static void multiply(device float* a, device float* b, device float* out,
+                       uint n, uint depth, uint lane) {
+    auto xy = BaseMMAFrag<float, 8, 8>::get_coord(lane);
+    uint off = xy.y * n + xy.x, lda = Add ? panel_size : n;
+    MMATile<float, fragments, fragments> c;
+    if constexpr (Add) {
+      c.load<float, 1, 1>(out + off, n);
     }
-    return;
-  }
-  uint tile = h >= 2 * panel_size ? panel_size : fragment_size;
-  uint col = gid.y * tile, base = col / h * h, row = base + gid.x * tile;
-  if (row >= n) {
-    return;
-  }
-  if (base + h / 2 >= n) {
-    for (uint i = lane; i < tile * tile; i += simd_width) {
-      uint pos = (col + i / tile) * n + row + i % tile;
-      out[pos] = in[pos];
+    for (uint k = 0; k < depth; k += fragment_size) {
+      MMATile<float, fragments, 1> x;
+      MMATile<float, 1, fragments> y;
+      x.load<float, 1, 1>(a + xy.y * lda + xy.x + k, lda);
+      y.load<float, 1, 1>(b + k * n + off, n);
+      tile_matmad(c, x, y, c);
     }
-    return;
+    c.store<float, 1, 1>(out + off, n);
   }
-  uint start = row / (h / 2) * (h / 2);
-  uint depth = min(h / 2, n - start);
-  coeff += col * n + start;
-  in += start * n + row;
-  out += col * n + row;
-  if (tile == panel_size) {
-    multiply_tile<fragments, false>(coeff, in, out, n, n, depth);
-  } else {
-    multiply_tile<1, false>(coeff, in, out, n, n, depth);
-  }
-}
+};
+instantiate_kernel("svd_combine", mlx::svd::svd_matmul, SimdProduct, false)
+instantiate_kernel("svd_update", mlx::svd::svd_matmul, SimdProduct, true)
 
 // Apply the saved reflectors in reverse panels using the compact WY form.
 // Project both the vectors X and the panel Y onto Y.
@@ -588,21 +513,6 @@ kernel void svd_solve(
   proj[gid.x * panel_size + lane] = -fma(t, correction, t);
 }
 
-kernel void svd_update(
-    device float* x,
-    device const float* basis,
-    device const float* proj,
-    constant uint* args,
-    uint3 gid [[threadgroup_position_in_grid]]) {
-  uint n = args[0], k = args[1];
-  uint r = gid.x * panel_size + k, c = gid.y * panel_size;
-  x += (gid.z * n + c) * n + r;
-  proj += (gid.z * (n + panel_size) + c) * panel_size;
-  basis += (gid.z * args[2] + k) * n + r;
-
-  multiply_tile<fragments, true>(proj, basis, x, panel_size, n, panel_size);
-}
-
 kernel void svd_extend(
     device const float* x,
     device float* left,
@@ -614,20 +524,12 @@ kernel void svd_extend(
       : float(pos.x == pos.y);
 }
 
-inline float inverse_norm(device const float* x, uint n, uint lane) {
-  float sum = 0;
-  for (uint i = lane; i < n; i += simd_width) {
-    sum += x[i] * x[i];
-  }
-  return precise::rsqrt(simd_sum(sum));
-}
-
 template <bool ComputeUV>
 kernel void svd_result(
     device const Pole* f,
     device const int* exponent,
-    constant uint4& dims,
     device float* s,
+    constant uint4& dims,
     device const float* left,
     device const float* right,
     device float* u,
@@ -639,40 +541,34 @@ kernel void svd_result(
   uint j = gid.x;
   f += gid.y * n;
   s += gid.y * cols;
-  if constexpr (ComputeUV) {
-    left += gid.y * m * m;
-    right += gid.y * n * n;
-    u += gid.y * rows * rows;
-    vt += gid.y * cols * cols;
-  }
   bool wide = dims.z < dims.w;
   bool valid = exponent[gid.y] != INT_MAX;
   uint pos = j;
-  // The zero padding leaves the remaining basis vectors in place.
   if (j < cols) {
-    uint rank = 0;
-    for (uint i = lane; i < cols; i += simd_width) {
-      rank += f[i].sigma > f[j].sigma || (f[i].sigma == f[j].sigma && i < j);
-    }
-    pos = simd_sum(rank);
+    pos = position(f, cols, j, lane);
     if (lane == 0) {
-      s[pos] =
-          valid ? restore_scale(f[j].sigma / band_scale, exponent[gid.y]) : NAN;
-    }
-    if constexpr (ComputeUV) {
-      float scale = inverse_norm(right + j * n, cols, lane);
-      for (uint i = lane; i < cols; i += simd_width) {
-        vt[wide ? i * cols + pos : pos * cols + i] =
-            valid ? right[j * n + i] * scale : NAN;
-      }
+      s[pos] = valid ? restore_scale(f[j].sigma / band_scale, exponent[gid.y]) : NAN;
     }
   }
   if constexpr (ComputeUV) {
-    float scale = inverse_norm(left + j * m, rows, lane);
-    for (uint i = lane; i < rows; i += simd_width) {
-      u[wide ? pos * rows + i : i * rows + pos] =
-          valid ? left[j * m + i] * scale : NAN;
+    // Trim the padding and normalize each output column.
+    auto store = [&](device const float* x, device float* y,
+                     uint pitch, uint dim, bool transpose) {
+      x += (gid.y * pitch + j) * pitch;
+      y += gid.y * dim * dim;
+      float sum = 0;
+      for (uint i = lane; i < dim; i += simd_width) {
+        sum += x[i] * x[i];
+      }
+      float scale = precise::rsqrt(simd_sum(sum));
+      for (uint i = lane; i < dim; i += simd_width) {
+        y[transpose ? pos * dim + i : i * dim + pos] = valid ? x[i] * scale : NAN;
+      }
+    };
+    if (j < cols) {
+      store(right, vt, n, cols, !wide);
     }
+    store(left, u, m, rows, wide);
   }
 }
 instantiate_kernel("svd_result", svd_result, true);

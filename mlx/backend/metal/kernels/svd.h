@@ -30,21 +30,19 @@ inline int reduction_size(int m, int n) {
 
 // A pole of the secular equation and its associated root, base² + delta.
 struct Pole {
-  float d;
-  float z;
-  float weight;
-  float scale;
+  float d, z, weight, scale;
   unsigned first;
-  float base;
-  float delta;
-  float adjusted;
-  float sigma;
+  float base, delta, adjusted, sigma;
 };
 
 struct Params {
-  int m;
-  int n;
+  int m, n;
   bool wide;
+};
+
+struct Column {
+  float sigma;
+  unsigned index;
 };
 
 struct State {
@@ -89,10 +87,8 @@ inline int matrix_exponent(
     size_t count,
     threadgroup float* partial,
     uint tid,
-    uint lane,
-    uint group,
-    uint groups) {
-  const uint threads = groups * simd_width;
+    uint threads) {
+  const uint lane = tid % simd_width;
   float largest = 0;
   for (size_t i = tid; i < count; i += threads) {
     float x = in[i];
@@ -100,15 +96,83 @@ inline int matrix_exponent(
   }
   largest = simd_max(largest);
   if (lane == 0) {
-    partial[group] = largest;
+    partial[tid / simd_width] = largest;
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  largest = simd_max(lane < groups ? partial[lane] : 0.0f);
+  largest = simd_max(lane < threads / simd_width ? partial[lane] : 0.0f);
   if (!isfinite(largest)) {
     return INT_MAX;
   }
 
   return (largest == 0 ? -126 : ilogb(largest)) - input_shift;
+}
+
+// Sort by descending norm, breaking ties by the original column index.
+template <typename Columns>
+inline uint position(Columns cols, uint n, uint j, uint lane) {
+  uint rank = 0;
+  for (uint i = lane; i < n; i += simd_width) {
+    rank += cols[i].sigma > cols[j].sigma ||
+        (cols[i].sigma == cols[j].sigma && i < j);
+  }
+  return simd_sum(rank);
+}
+
+// Both backends use the same block layout for the child bases and WY panels.
+template <typename Product, bool Update>
+kernel void svd_matmul(
+    device float* a,
+    device float* b,
+    device float* out,
+    constant uint* args,
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  uint n = args[0], h = args[1];
+  if constexpr (Update) {
+    uint row = gid.x * panel_size + h, col = gid.y * panel_size;
+    a += (gid.z * (n + panel_size) + col) * panel_size;
+    b += (gid.z * args[2] + h) * n + row;
+    out += (gid.z * n + col) * n + row;
+    Product::template multiply<true>(a, b, out, n, panel_size, lane);
+    return;
+  }
+
+  uint offset = gid.z * n * n;
+  a += offset;
+  b += offset;
+  out += offset;
+  if (h <= panel_size) {
+    for (uint j = lane; j < h * h; j += simd_width) {
+      uint c = gid.y * h + j / h, r = gid.y * h + j % h;
+      uint start = r / (h / 2) * (h / 2);
+      float sum = 0;
+      for (uint k = start; k < start + h / 2; k++) {
+        sum += a[c * n + k] * b[k * n + r];
+      }
+      out[c * n + r] = sum;
+    }
+    return;
+  }
+  uint col = gid.y * panel_size, base = col / h * h;
+  uint row = base + gid.x * panel_size;
+  if (row >= n) {
+    return;
+  }
+  out += col * n + row;
+  if (base + h / 2 >= n) {
+    // A short final block has no sibling.
+    b += col * n + row;
+    for (uint i = lane; i < panel_size * panel_size; i += simd_width) {
+      uint pos = (i / panel_size) * n + i % panel_size;
+      out[pos] = b[pos];
+    }
+    return;
+  }
+  uint start = row / (h / 2) * (h / 2);
+  a += col * n + start;
+  b += start * n + row;
+  uint depth = min(h / 2, n - start);
+  Product::template multiply<false>(a, b, out, n, depth, lane);
 }
 #endif
 
