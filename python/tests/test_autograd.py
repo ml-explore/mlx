@@ -393,6 +393,18 @@ class TestAutograd(mlx_tests.MLXTestCase):
         with self.assertRaises(ValueError):
             mx.grad(fun)(mx.ones((2, 2)))
 
+    def test_full_grad(self):
+        grad = mx.grad(lambda x: mx.full((2, 3), x).sum())(mx.array(5.0))
+        self.assertEqual(grad.item(), 6.0)
+
+        x = mx.array([1.0, 2.0, 4.0])
+        cotan = mx.array([3.0, 5.0, 7.0])
+        for fun in (lambda x: mx.full((3,), x), lambda x: mx.full_like(cotan, x)):
+            _, (dout,) = mx.vjp(fun, [x], [cotan])
+            self.assertEqual(dout.tolist(), cotan.tolist())
+            _, (dout,) = mx.jvp(fun, [x], [cotan])
+            self.assertEqual(dout.tolist(), cotan.tolist())
+
     def test_grad_trees(self):
         def fun(x, y):
             return x * y
