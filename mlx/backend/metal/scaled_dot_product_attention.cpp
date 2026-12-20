@@ -1771,7 +1771,17 @@ bool ScaledDotProductAttention::use_fallback(
     return false;
   }
   if (!has_fused) {
-    return true;
+    // On GPUs without NAX, use blocked attention to limit peak memory.
+    return !use_blocked_d512(
+        q,
+        k,
+        v,
+        has_arr_mask,
+        do_causal,
+        has_sinks,
+        window_size,
+        output_logsumexp,
+        s);
   }
 
   // The logsumexp only comes out of the fused forward
@@ -1820,7 +1830,7 @@ bool ScaledDotProductAttention::use_fallback(
   }
 
   // Head dim 512 with vector attention.
-  if (query_head_dim == 512 && query_sequence_length == 1) {
+  if (query_head_dim == 512 && query_sequence_length <= 8) {
     int min_key_sequence_length = config::get("MLX_SDPA_D512_MIN_KL", -1);
     if (min_key_sequence_length == 0) { // passing 0 to always use fused
       return false;
@@ -1828,35 +1838,18 @@ bool ScaledDotProductAttention::use_fallback(
     if (min_key_sequence_length < 0) {
       min_key_sequence_length = is_half ? 512 : 1024;
     }
-    if (key_sequence_length >= min_key_sequence_length) {
-      if (is_half) {
-        if (4 <= gqa_factor && gqa_factor <= 8) {
-          return false;
-        }
-        if (9 <= gqa_factor && gqa_factor <= 20 &&
-            int64_t(q.shape(0)) * num_kv_heads > 1) {
-          return false;
-        }
-      } else {
-        if (gqa_factor == 8 && !has_arr_mask) {
-          return false;
-        }
-      }
+    if (query_sequence_length != 1 ||
+        key_sequence_length < min_key_sequence_length) {
+      return true;
     }
-  }
-
-  // Use sdpa_full_self_attention_blocked to reduce peak memory.
-  if (use_blocked_d512(
-          q,
-          k,
-          v,
-          has_arr_mask,
-          do_causal,
-          has_sinks,
-          window_size,
-          output_logsumexp,
-          s)) {
-    return false;
+    if (!is_half) {
+      return gqa_factor != 8 || has_arr_mask;
+    }
+    // Masked decode benefits from fusion at short context lengths.
+    const bool short_masked = has_arr_mask && key_sequence_length < 1536;
+    return gqa_factor < 4 || gqa_factor > 20 ||
+        (gqa_factor > 8 && int64_t(q.shape(0)) * num_kv_heads <= 1 &&
+         !short_masked);
   }
 
   // Unfused path is faster for following shapes.
