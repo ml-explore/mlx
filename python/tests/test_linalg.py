@@ -577,6 +577,22 @@ class TestLinalg(mlx_tests.MLXTestCase):
             np.fill_diagonal(a, 1)
             check(mx.array(a))
 
+        # Small reflector updates accumulate in the last column.
+        c = 2.0**-12
+        a = np.eye(513, 512, k=-1, dtype=np.float32)
+        a -= np.triu(np.full_like(a, c * c))
+        a[0, ::2] = 0
+        a[-1] = c
+        a[:-1, -1], a[-1, -1] = -32 * c, 32
+        with self.subTest(shape=a.shape):
+            check(mx.array(a))
+
+        # Small Jacobi rotations must preserve the norm of the first vector.
+        a = np.diag(np.linspace(0.999, 1.001, 256, dtype=np.complex64))
+        a[0, 0], a[1:, 0] = 1.1, 5e-5
+        with self.subTest(shape=a.shape, dtype=a.dtype):
+            check(mx.array(a))
+
         # Close singular values stress the product used to recover the vectors.
         a = np.eye(1024) + 1e-3 * np.eye(1024, k=1)
         _, _, vh = mx.linalg.svd(mx.array(a), stream=mx.gpu)

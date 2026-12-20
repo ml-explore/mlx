@@ -51,7 +51,7 @@ inline float4 products(Ptr p, Ptr q, uint m, uint lane, float sx, float sy) {
 template <typename T, bool UV, typename Ptr>
 inline bool jacobi_pair(
     Ptr a, device T* v, Params params,
-    uint k, uint round, uint lane, bool first_sweep) {
+    uint k, uint round, uint lane, bool first_sweep, device float* pending) {
   const uint m = params.m, n = params.n;
   // Hold column zero fixed and cycle the remaining columns.
   uint cycle = n + (n & 1) - 1;
@@ -76,24 +76,37 @@ inline bool jacobi_pair(
   }
   float off = abs(pq);
   float xnorm = precise::sqrt(gram.x), ynorm = precise::sqrt(gram.y);
+  // A stored column x represents (1 - pending) * x.
+  float2 prior = 0;
+  if (pending) {
+    if (lane == 0) {
+      prior = float2(pending[col_p], pending[col_q]);
+    }
+    prior = simd_broadcast_first(prior);
+  }
+  float2 scale = 1 - prior;
   // Small correlations can add across columns on the first sweep.
   // Later sweeps must tolerate roundoff in the dot products.
   float tol = first_sweep ? eps * rsqrt(float(n)) : 4 * eps;
-  if (xnorm < min_norm * sx || ynorm < min_norm * sy ||
+  if (xnorm * scale.x < min_norm * sx || ynorm * scale.y < min_norm * sy ||
       off <= tol * xnorm * ynorm) {
     return false;
   }
+  sx /= scale.x;
+  sy /= scale.y;
   float delta = (gram.y * (sx / sy) - gram.x * (sy / sx)) * 0.5f;
   float c = 1;
   T s;
-  if (off < abs(delta) * (FLT_MIN / eps)) {
+  bool tiny = off < abs(delta) * (FLT_MIN / eps);
+  if (tiny) {
     // A tiny sine can flush to zero before it multiplies the larger column.
     T scaled = pq * T((0.5f * lift) / delta);
+    T step = scaled * T(delta > 0 ? scale.y / scale.x : scale.x / scale.y);
     for (uint i = lane; i < m; i += simd_width) {
       if (delta > 0) {
-        p[i] = p[i] - conj(scaled) * (q[i] * T(1 / lift));
+        p[i] = p[i] - conj(step) * (q[i] * T(1 / lift));
       } else {
-        q[i] = q[i] + scaled * (p[i] * T(1 / lift));
+        q[i] = q[i] + step * (p[i] * T(1 / lift));
       }
     }
     s = scaled * T(1 / lift);
@@ -101,10 +114,37 @@ inline bool jacobi_pair(
     float t = copysign(off, delta) / (abs(delta) + ::hypot(delta, off));
     c = precise::rsqrt(1 + t * t);
     s = pq * T(c * t / off);
-    rotate_columns(p, q, m, c, s, lane);
+  }
+
+  float2 loss = 0, cross = 1;
+  if (pending) {
+    // Accumulate 1 - c * (1 - prior) even when c rounds to one.
+    loss = float(conj(s) * s) / (1 + c) + c * prior;
+    float2 next = select(float2(0), loss, loss < sqrt(eps));
+    if (lane == 0) {
+      pending[col_p] = next.x;
+      pending[col_q] = next.y;
+    }
+    cross = scale.yx / (1 - next);
+    loss -= next;
+  }
+  auto rotate = [&](auto x, auto y, uint rows) {
+    if (!pending) {
+      rotate_columns(x, y, rows, c, s, lane);
+      return;
+    }
+    T sp = conj(s) * T(cross.x), sq = s * T(cross.y);
+    for (uint i = lane; i < rows; i += simd_width) {
+      T a = x[i], b = y[i];
+      x[i] = a - (sp * b + T(loss.x) * a);
+      y[i] = b + (sq * a - T(loss.y) * b);
+    }
+  };
+  if (!tiny) {
+    rotate(p, q, m);
   }
   if constexpr (UV) {
-    rotate_columns(v + col_p * n, v + col_q * n, n, c, s, lane);
+    rotate(v + col_p * n, v + col_q * n, n);
   }
   return true;
 }
@@ -160,6 +200,7 @@ template <typename T, bool UV>
 kernel void svd_rotate(
     constant Params& params, device State* state,
     device T* a, device T* left, constant uint& sweep, constant uint& round,
+    device float* values,
     uint2 gid [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
   size_t b = gid.y, n = params.n;
@@ -174,7 +215,9 @@ kernel void svd_rotate(
     left += b * params.m * params.m;
   }
   a += b * params.m * n;
-  if (jacobi_pair<T, UV>(a, left, params, gid.x, round, lane, sweep == 0) &&
+  auto pending = n > max_columns ? values + b * n : nullptr;
+  if (jacobi_pair<T, UV>(
+          a, left, params, gid.x, round, lane, sweep == 0, pending) &&
       lane == 0 && last == sweep) {
     atomic_store_explicit(&status.last_sweep, sweep + 1, memory_order_relaxed);
   }
@@ -228,6 +271,8 @@ kernel void svd_jacobi(
     right += b * n * n;
   }
   values += b * n;
+  // Long sweeps use the values output for the deferred column scales.
+  auto pending = !Local && n > max_columns ? values : nullptr;
 
   int exponent;
   bool converged = false;
@@ -251,6 +296,11 @@ kernel void svd_jacobi(
       }
     }
     if constexpr (!Local) {
+      if (pending) {
+        for (uint j = tid; j < n; j += threads) {
+          pending[j] = 0;
+        }
+      }
       if (tid == 0) {
         state[b].exponent = exponent;
         atomic_store_explicit(&state[b].last_sweep, 0u, memory_order_relaxed);
@@ -273,7 +323,7 @@ kernel void svd_jacobi(
       for (uint round = 0; round < even - 1; ++round) {
         for (uint k = group; k < even / 2; k += groups) {
           changed |= jacobi_pair<T, UV>(
-              a, left, params, k, round, lane, first_sweep);
+              a, left, params, k, round, lane, first_sweep, pending);
         }
         threadgroup_barrier(fence);
       }
@@ -311,10 +361,18 @@ kernel void svd_jacobi(
     if (norm < small_norm) {
       norm = precise::sqrt(products<T>(p, p, m, lane, lift, lift).x) / lift;
     }
+    float scale = pending ? 1 - pending[j] : 1;
+    float sigma = norm * scale;
     if (lane == 0) {
-      cols[j].sigma = norm < min_norm ? 0 : norm;
+      cols[j].sigma = sigma < min_norm ? 0 : sigma;
     }
-    if (UV && norm >= min_norm) {
+    if (UV && pending) {
+      auto v = left + size_t(j) * n;
+      for (uint i = lane; i < n; i += simd_width) {
+        v[i] = v[i] * T(scale);
+      }
+    }
+    if (UV && sigma >= min_norm) {
       for (uint i = lane; i < m; i += simd_width) {
         p[i] = p[i] * T(1 / norm);
       }

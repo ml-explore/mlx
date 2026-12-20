@@ -138,14 +138,31 @@ kernel void svd_transform(
   }
   float norm = beta == 0 ? 0 : precise::rsqrt(beta * (beta - alpha));
   dot = fma(dots[simd_width], alpha - beta, dot) * norm;
-  auto v = (row ? right_basis : basis + pos.y * m * n) + k * len;
+  auto left_basis = basis + pos.y * m * n;
+  auto v = (row ? right_basis : left_basis) + k * len;
+  bool compensate = false;
+  bool carry = false;
+  if constexpr (!row) {
+    // A small projection times a small reflector entry can round away.
+    compensate = abs(dot) <= sqrt(eps) * band_scale * (1 << input_shift);
+    // Alternate flags in the column padding to track consecutive updates.
+    carry = compensate && k > 0 && a[m + ((k - 1) & 1)] != 0;
+  }
   for (uint i = 0; i < count; i++) {
     uint r = k + tid + i * threads;
     if (r < len) {
       float p = Reload ? pivot[r] * factor : b[i];
       float y = (r == k ? alpha - beta : p) * norm;
-      T value = fma(-dot, y, Reload ? load(r) : x[i]);
+      T old = Reload ? load(r) : x[i];
+      T value = fma(-dot, y, old);
       if constexpr (!row) {
+        if (compensate) {
+          // Keep the rounding error in the space for a future reflector.
+          device float& error = left_basis[col * m + r];
+          float delta = fma(-dot, y, carry ? error : 0.f);
+          value = old + delta;
+          error = (old - value) + delta;
+        }
         a[r] = value;
       }
       if (i == 0) {
@@ -160,6 +177,9 @@ kernel void svd_transform(
     next[col] = first;
     if constexpr (row) {
       reinterpret_cast<device T*>(update)[col] = dot;
+    } else if (col > k) {
+      a[m + (k & 1)] = float(compensate);
+      left_basis[col * m + k] = 0;
     }
     if (pos.x == 0) {
       bands[t] = beta / factor;
