@@ -247,7 +247,9 @@ array norm(
 }
 
 std::pair<array, array> qr(const array& a, StreamOrDevice s /* = {} */) {
-  check_cpu_stream(s, "[linalg::qr]");
+  if (!metal::is_available()) {
+    check_cpu_stream(s, "[linalg::qr]");
+  }
   check_float(a.dtype(), "[linalg::qr]");
 
   if (a.ndim() < 2) {

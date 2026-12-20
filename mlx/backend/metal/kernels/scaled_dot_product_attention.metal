@@ -93,6 +93,9 @@ instantiate_sdpa_vector_tk1(float16_t, 256)
 instantiate_sdpa_vector_tk1(bfloat16_t, 256)
 instantiate_sdpa_vector_tk1(float, 192)
 instantiate_sdpa_vector_tk1(float, 256)
+instantiate_sdpa_vector_tk1(float16_t, 512)
+instantiate_sdpa_vector_tk1(bfloat16_t, 512)
+instantiate_sdpa_vector_tk1(float, 512)
 
 #define instantiate_sdpa_split_reduce(type, value_dim) \
   instantiate_kernel(                                  \
