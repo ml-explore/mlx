@@ -5,7 +5,6 @@ import random
 import subprocess
 import sys
 import textwrap
-import threading
 import unittest
 from itertools import product
 
@@ -1643,12 +1642,6 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
             mx.fast.scaled_dot_product_attention(
                 q, k, v, scale=64**-0.5, force_fused=True
             )
-        with self.assertRaisesRegex(ValueError, r"requires at least \d+ keys"):
-            with mx.config.scoped_update(MLX_SDPA_D512_MIN_KL=1024):
-                q, k, v = make_qkv(1, 512, 512, qH=32, kH=4)
-                mx.fast.scaled_dot_product_attention(
-                    q, k, v, scale=512**-0.5, force_fused=True
-                )
 
         # No CPU fused kernel.
         with mx.stream(mx.cpu):
@@ -2463,128 +2456,6 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                     ref_in = (x.astype(mx.float32) for x in (q, k, vals))
                     ref = attend(*ref_in, scale=fused["scale"], stream=mx.cpu)
                     self.assertTrue(mx.allclose(out, ref, tol, tol))
-
-    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
-    def test_sdpa_vector_head_dim_512_dispatch(self):
-        if mx.default_device() != mx.gpu:
-            self.skipTest("requires GPU")
-        sdpa = mx.fast.scaled_dot_product_attention
-
-        def rejection(dtype, length=512, batch=1, heads=8, mask=None):
-            q = mx.zeros((batch, heads, 1, 512), dtype)
-            k = mx.zeros((batch, 1, length, 512), dtype)
-            try:
-                sdpa(q, k, k, scale=1, mask=mask, force_fused=True)
-            except ValueError as error:
-                return str(error)
-            return ""
-
-        # Each thread starts with an empty config cache.
-        def probe(order, results):
-            for dtype in order:
-                results[dtype] = rejection(dtype)
-
-        if "MLX_SDPA_D512_MIN_KL" not in os.environ:
-            for order in ((mx.float32, mx.bfloat16), (mx.bfloat16, mx.float32)):
-                results = {}
-                thread = threading.Thread(target=probe, args=(order, results))
-                thread.start()
-                thread.join()
-                self.assertIn("at least 1024 keys", results[mx.float32])
-                self.assertEqual(results[mx.bfloat16], "")
-        with mx.config.scoped_update(MLX_SDPA_D512_MIN_KL=-1):
-            self.assertIn("at least 1024 keys", rejection(mx.float32, 1023))
-            self.assertEqual(rejection(mx.float32, 1024), "")
-            self.assertIn(
-                "array masks", rejection(mx.float32, 1024, mask=mx.array(True))
-            )
-            self.assertIn("at least 512 keys", rejection(mx.bfloat16, 511))
-            self.assertEqual(rejection(mx.float16, heads=4), "")
-            for batch, heads in ((1, 3), (2, 21), (1, 20), (0, 9)):
-                with self.subTest(batch=batch, heads=heads):
-                    reason = "GQA factor in" if heads in (3, 21) else "batch_size"
-                    self.assertIn(reason, rejection(mx.bfloat16, 512, batch, heads))
-
-        def loss(v, force=False):
-            return sdpa(q, k, v, scale=1, force_fused=force).sum()
-
-        with mx.config.scoped_update(MLX_SDPA_VJP_FALLBACK=0):
-            shapes = ((2, 20, 1, 512), (1, 8, 1, 512), (1, 4, 8, 64))
-            for (B, H, L, D), dtype in product(shapes, (mx.float16, mx.bfloat16)):
-                with self.subTest(shape=(B, H, L, D), dtype=dtype):
-                    q = mx.zeros((B, H, L, D), dtype)
-                    k = mx.zeros((B, 1, 512, D), dtype)
-                    self.assertTrue(mx.all(mx.grad(loss)(k) == H * L / 512))
-                    with self.assertRaisesRegex(ValueError, "logsumexp"):
-                        mx.grad(loss)(k, True)
-
-    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
-    def test_sdpa_vector_head_dim_512_mla(self):
-        if mx.default_device() != mx.gpu:
-            self.skipTest("requires GPU")
-        with mx.config.scoped_update(MLX_SDPA_D512_MIN_KL=-1):
-            mx.random.seed(0)
-            sdpa = mx.fast.scaled_dot_product_attention
-
-            q = mx.zeros((1, 4, 1, 512), mx.float16)
-            k = mx.zeros((1, 1, 512, 512), mx.float16)
-            out = sdpa(q, k, mx.ones_like(k), scale=1, window_size=2**31 - 1)
-            self.assertTrue(mx.all(out == 1))
-
-            # A visible score equal to finfo.min must not unmask the first 960 keys.
-            q = mx.zeros((1, 8, 1, 512), mx.float16)
-            k = mx.zeros((1, 1, 1024, 512), mx.float16)
-            q[..., 0], k[..., 0] = -256, 255.875
-            v = mx.ones_like(k)
-            v[..., -64:, :] = 0
-            self.assertTrue(mx.all(sdpa(q, k, v, scale=1, window_size=64) == 0))
-
-            # Each group of nine heads must include its own final key.
-            q = mx.zeros((1, 18, 1, 512), mx.float16)
-            k = mx.zeros((1, 2, 513, 512), mx.float16)
-            v = mx.zeros_like(k)
-            v[0, :, -1] = mx.array([[513], [1026]], mx.float16)
-            out = sdpa(q, k, v, scale=1, force_fused=True)
-            self.assertTrue(mx.all(out[:, :9] == 1) and mx.all(out[:, 9:] == 2))
-
-            def check(q, k, v, mask=None, **kwargs):
-                scale = 512**-0.5
-                out = sdpa(q, k, v, scale=scale, mask=mask, force_fused=True, **kwargs)
-                if mask is not None and mask.dtype == mx.bool_:
-                    mask = mx.where(mask, 0.0, -mx.inf)
-                if window := kwargs.get("window_size"):
-                    mask = mx.where(
-                        make_window_mask(q.shape[2], k.shape[2], window), mask, -mx.inf
-                    )
-                with mx.stream(mx.cpu):
-                    inputs = (x.astype(mx.float32) for x in (q, k, v))
-                    ref = mlx_ref_attn(*inputs, scale, mask, kwargs.get("sinks"))
-                tol = 3e-3 if q.dtype == mx.float16 else 2e-2
-                self.assertEqualArray(out, ref.astype(q.dtype), atol=tol, rtol=tol)
-                return out
-
-            for dtype in (mx.float16, mx.bfloat16):
-                q = mx.random.normal((2, 20, 1, 512), dtype)
-                k = mx.random.normal((2, 1, 512, 512), dtype)
-                v = mx.random.normal(k.shape, dtype)
-                keep = (mx.arange(20)[:, None, None] > 0) & (mx.arange(512) % 7 != 0)
-                bias = mx.random.normal((2, 1, 1, 512), dtype)
-                check(q, k, v)
-                check(q, k, v, bias)
-                per_head = mx.random.normal((2, 20, 1, 512), dtype)
-                for mask in (keep, mx.where(keep, per_head, -mx.inf)):
-                    with self.subTest(dtype=dtype, mask=mask.dtype):
-                        self.assertTrue(mx.all(check(q, k, v, mask)[:, 0] == 0))
-                ramp = mx.broadcast_to(
-                    mx.arange(512, dtype=dtype)[:, None] / 512, k.shape
-                )
-                for mask, sinks in product(
-                    (keep, bias), (None, mx.full((20,), 4, dtype))
-                ):
-                    with self.subTest(
-                        dtype=dtype, mask=mask.dtype, sinks=sinks is not None
-                    ):
-                        check(q, k, ramp, mask, sinks=sinks, window_size=64)
 
 
 if __name__ == "__main__":

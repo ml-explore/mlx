@@ -241,11 +241,14 @@ template <typename T, int D, int V = D, int TK = (D + V > 512 ? 2 : 4)>
   constexpr int BD = 32;
   constexpr int qk_per_thread = D / BD;
   constexpr int v_per_thread = V / BD;
-  constexpr bool cache_q = !(TK == 1 && D >= 512);
+
+  // For low-end GPUs with head dim 512 read from global memory directly to
+  // save registers.
+  constexpr bool prefetch = !(TK == 1 && D >= 512);
 
   typedef float U;
 
-  thread U q[cache_q ? qk_per_thread : 1];
+  thread U q[prefetch ? qk_per_thread : 1];
   thread U o[v_per_thread] = {0};
 
   // Adjust positions
@@ -284,7 +287,7 @@ template <typename T, int D, int V = D, int TK = (D + V > 512 ? 2 : 4)>
   maxs += int64_t(o_offset) * blocks + block_idx;
 
   // Read the query
-  if constexpr (cache_q) {
+  if constexpr (prefetch) {
     for (int i = 0; i < qk_per_thread; i++) {
       q[i] = static_cast<U>(scale) * queries[i];
     }
@@ -343,7 +346,7 @@ template <typename T, int D, int V = D, int TK = (D + V > 512 ? 2 : 4)>
   }
 
   // For each key
-  if constexpr (cache_q) {
+  if constexpr (prefetch) {
     for (; i + (TK - 1) * blocks < N; i += blocks * TK) {
       // Prefetch: issue all TK K/V loads first so the HW can overlap them.
       T k_reg[TK][qk_per_thread];
@@ -409,7 +412,7 @@ template <typename T, int D, int V = D, int TK = (D + V > 512 ? 2 : 4)>
     }
   }
 
-  // Process remaining keys one at a time (all keys when !cache_q)
+  // Process remaining keys one at a time (all keys when !prefetch)
   for (; i < N; i += blocks) {
     bool use_key = true;
     if (has_window) {
@@ -426,12 +429,11 @@ template <typename T, int D, int V = D, int TK = (D + V > 512 ? 2 : 4)>
     if (use_key) {
       // Compute the i-th score
       U score = 0;
-      if constexpr (cache_q) {
+      if constexpr (prefetch) {
         for (int j = 0; j < qk_per_thread; j++) {
           score += q[j] * keys[j];
         }
       } else {
-        // Reload Q to avoid keeping the entire query slice in registers.
 #pragma clang loop unroll_count(4)
         for (int j = 0; j < qk_per_thread; j++) {
           score += (static_cast<U>(scale) * static_cast<U>(queries[j])) *
