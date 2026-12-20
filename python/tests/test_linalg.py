@@ -485,6 +485,8 @@ class TestLinalg(mlx_tests.MLXTestCase):
             "dense": rng.standard_normal((2, 512, 512), dtype=np.float32),
             "tall": rng.standard_normal((513, 128), dtype=np.float32),
             "wide": rng.standard_normal((127, 511), dtype=np.float32),
+            "lower_bidiagonal": np.eye(257, 256, dtype=np.float32)
+            + 1.25 * np.eye(257, 256, k=-1, dtype=np.float32),
             "padded": x[:253, :255],
             "rank_deficient": x[:, :4] @ x[:4, :131],
             "rank_one": x[:, :1] @ x[:1, :],
@@ -524,6 +526,18 @@ class TestLinalg(mlx_tests.MLXTestCase):
         _, _, vh = mx.linalg.svd(mx.array(a), stream=mx.gpu)
         norms = np.sum(np.square(np.asarray(vh), dtype=float), axis=0)
         np.testing.assert_allclose(norms, 1, rtol=0, atol=1e-5)
+
+    def test_svd_metal_long_reflectors(self):
+        if not mx.metal.is_available():
+            self.skipTest("requires Metal")
+
+        rng = np.random.default_rng(42)
+        for m in (4097, 8193):
+            a = rng.standard_normal((2, m, 91), dtype=np.float32)
+            expected = np.linalg.svd(a.astype(float), compute_uv=False)
+            for x in (a, a.swapaxes(-2, -1)):
+                vals = mx.linalg.svd(mx.array(x), compute_uv=False, stream=mx.gpu)
+                np.testing.assert_allclose(vals, expected, rtol=5e-6)
 
     def test_svd_metal_jacobi_convergence(self):
         if not mx.metal.is_available():
@@ -576,6 +590,27 @@ class TestLinalg(mlx_tests.MLXTestCase):
         a = np.array([[1, 1e-35], [0, 1e-35j]], dtype=np.complex64)
         u, s, vh = map(np.asarray, mx.linalg.svd(mx.array(a), stream=mx.gpu))
         np.testing.assert_allclose((u * s) @ vh, a, rtol=1e-6)
+
+        # Check small singular values on both sides of the algorithm switch.
+        for n in (2, 89, 90):
+            a = np.eye(n, dtype=np.float32)
+            a[0, 0] = 2.0**120
+            b = np.eye(n, dtype=np.float32)
+            b[0, :2] = [1e-8, 1]
+            x = mx.array(np.stack([a, b]))
+            expected = [1, 1e-8 / np.sqrt(2)]
+            _, s, _ = mx.linalg.svd(x, stream=mx.gpu)
+            vals = mx.linalg.svd(x, compute_uv=False, stream=mx.gpu)
+            norm = mx.linalg.norm(x, ord=-2, axis=(-2, -1), stream=mx.gpu)
+            for v in (s[:, -1], vals[:, -1], norm):
+                np.testing.assert_allclose(v, expected, rtol=1e-6, atol=0)
+
+        a = np.zeros((2**18, 2), dtype=np.float32)
+        a[0, 0] = 1
+        a[1:, 1] = 1e-30
+        vals = mx.linalg.svd(mx.array(a), compute_uv=False, stream=mx.gpu)
+        expected = np.linalg.norm(a.astype(float), axis=0)
+        np.testing.assert_allclose(vals, expected, rtol=1e-6, atol=0)
 
         a = np.linspace(-1, 1, 65536, dtype=np.float32)[:, None]
         vals = mx.linalg.svd(mx.array(a), compute_uv=False, stream=mx.gpu)

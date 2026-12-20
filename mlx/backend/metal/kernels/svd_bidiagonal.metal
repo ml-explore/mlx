@@ -57,7 +57,7 @@ kernel void svd_prepare(
 
 // Form H = I - vvᵀ. Each group handles one column or four adjacent rows
 // and saves the leading entries for the next step.
-template <typename T>
+template <typename T, bool Reload>
 kernel void svd_transform(
     device T* a,
     device float* basis,
@@ -91,7 +91,16 @@ kernel void svd_transform(
   auto update = pivots + m + n;
   float right = row ? 0 : right_basis[k * n + col];
   a += row ? col : col * pitch;
-  T x[entries], dot;
+  auto load = [&](uint r) {
+    T value = a[r * stride];
+    if constexpr (!row) {
+      value = fma(-update[r], right, value);
+    }
+    return value;
+  };
+  // Long reflectors need a second read after the reduction.
+  uint count = Reload ? (len - k + threads - 1) / threads : entries;
+  T x[entries], dot, first;
   float b[entries], sum;
   threadgroup float norms[simd_width];
   // Reserve the last slot for the leading entry, which depends on beta.
@@ -101,17 +110,21 @@ kernel void svd_transform(
   for (;;) {
     sum = 0;
     dot = 0;
-    for (uint i = 0; i < entries; i++) {
+    for (uint i = 0; i < count; i++) {
       uint r = k + tid + i * threads;
       if (r < len) {
-        x[i] = a[r * stride];
-        if constexpr (!row) {
-          x[i] = fma(-update[r], right, x[i]);
+        T value = load(r);
+        float p = pivot[r] * factor;
+        if constexpr (!Reload) {
+          x[i] = value;
+          b[i] = p;
         }
-        b[i] = pivot[r] * factor;
-        sum += b[i] * b[i];
+        sum += p * p;
+        if (i == 0) {
+          first = value;
+        }
         if (r != k) {
-          dot += x[i] * b[i];
+          dot += value * p;
         }
       }
     }
@@ -122,7 +135,7 @@ kernel void svd_transform(
       dots[tid / simd_width] = dot;
     }
     if (tid == 0) {
-      dots[simd_width] = x[0];
+      dots[simd_width] = first;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     sum = simd_sum(lane < threads / simd_width ? norms[lane] : 0.f);
@@ -131,7 +144,7 @@ kernel void svd_transform(
       break;
     }
     // Recompute both products before normalizing a small reflector.
-    factor = lift;
+    factor = 0x1p80f;
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
   float alpha = pivot[k] * factor;
@@ -142,13 +155,17 @@ kernel void svd_transform(
   float norm = beta == 0 ? 0 : precise::rsqrt(beta * (beta - alpha));
   dot = fma(dots[simd_width], alpha - beta, dot) * norm;
   auto v = (row ? right_basis : left_basis) + k * len;
-  for (uint i = 0; i < entries; i++) {
+  for (uint i = 0; i < count; i++) {
     uint r = k + tid + i * threads;
     if (r < len) {
-      float y = (r == k ? alpha - beta : b[i]) * norm;
-      x[i] = fma(-dot, y, x[i]);
+      float p = Reload ? pivot[r] * factor : b[i];
+      float y = (r == k ? alpha - beta : p) * norm;
+      T value = fma(-dot, y, Reload ? load(r) : x[i]);
       if constexpr (!row) {
-        a[r] = x[i];
+        a[r] = value;
+      }
+      if (i == 0) {
+        first = value;
       }
       if (gid == 0) {
         v[r] = y;
@@ -156,7 +173,7 @@ kernel void svd_transform(
     }
   }
   if (tid == 0) {
-    next[col] = x[0];
+    next[col] = first;
     if constexpr (row) {
       reinterpret_cast<device T*>(update)[col] = dot;
     }
@@ -165,8 +182,10 @@ kernel void svd_transform(
     }
   }
 }
-instantiate_kernel("svd_columns", svd_transform, float);
-instantiate_kernel("svd_rows", svd_transform, float4);
+instantiate_kernel("svd_columns", svd_transform, float, false);
+instantiate_kernel("svd_rows", svd_transform, float4, false);
+instantiate_kernel("svd_columns_long", svd_transform, float, true);
+instantiate_kernel("svd_rows_long", svd_transform, float4, true);
 
 // Split the bidiagonal at row k. In the child singular bases the matrix is
 // diag(d) + eₖ zᵀ, with d[k] = 0. Its Gram matrix is diag(d²) + zzᵀ.
@@ -369,6 +388,18 @@ kernel void svd_merge(
   float w = f[j].weight;
   float norm = copysign(precise::sqrt(w), f[owner].z);
   bool live = owner == j && w > 0;
+  // Avoid subtracting nearly equal terms on the reflector diagonal.
+  float diagonal = 1;
+  if (owner != j && w > 0 && f[j].z != 0) {
+    float rest = 0;
+    for (uint i = lane; i < h; i += simd_width) {
+      if (i != j && f[i].d == f[j].d) {
+        rest += f[i].z * f[i].z;
+      }
+    }
+    diagonal = (simd_sum(rest) + norm * f[owner].z) /
+        (norm * (norm + f[owner].z));
+  }
   float2 scale = 0;
   for (uint i = lane; i < h; i += simd_width) {
     float2 a;
@@ -380,9 +411,9 @@ kernel void svd_merge(
       a.y = live ? t : float(i == j);
     } else {
       // Isolate one active direction per repeated pole with a reflector.
-      float y = float(i == j);
-      if (w > 0 && f[i].d == f[j].d) {
-        y -= (f[i].z + (i == owner ? norm : 0)) * f[j].z /
+      float y = i == j ? diagonal : 0;
+      if (i != j && w > 0 && f[i].d == f[j].d) {
+        y = -(f[i].z + (i == owner ? norm : 0)) * f[j].z /
             (norm * (norm + f[owner].z));
       }
       a = float2(f[j].d == 0 ? float(i == j) : y, y);
@@ -512,8 +543,9 @@ kernel void svd_project(
   proj += gid.y * (n + panel_size) * panel_size;
   auto z = col < n ? x + col * n : basis + (col - n) * n;
   Mat sum[fragments];
-  for (int j = 0; j < fragments; j++) {
-    sum[j] = Mat(0.f);
+  for (uint j = 0; j < fragments; j++) {
+    // Subtract 2I in the group that holds the leading reflector entries.
+    sum[j] = Mat(sg == j && col == n + j * fragment_size ? -2.f : 0.f);
   }
   for (uint r = fragment_size * sg; r < n - k;
        r += fragment_size * (panel_threads / simd_width)) {
@@ -537,7 +569,7 @@ kernel void svd_project(
   proj[col * panel_size + tid] = s;
 }
 
-// Solve (I + strictly_upper(YᵀY)) T = -YᵀX with one SIMD group per column.
+// Solve the upper triangular system with one SIMD group per column.
 kernel void svd_solve(
     device float* proj,
     constant uint& n,
@@ -545,13 +577,15 @@ kernel void svd_solve(
     uint lane [[thread_index_in_simdgroup]]) {
   proj += gid.y * (n + panel_size) * panel_size;
   float t = proj[gid.x * panel_size + lane];
+  // For a nonzero reflector, 2 / (2 + error) ≈ 1 - error / 2.
+  float correction = -0.5f * proj[(n + lane) * panel_size + lane];
   for (uint j = panel_size - 1; j > 0; j--) {
-    float z = simd_shuffle(t, j);
+    float z = simd_shuffle(fma(t, correction, t), j);
     if (lane < j) {
       t = fma(-z, proj[(n + j) * panel_size + lane], t);
     }
   }
-  proj[gid.x * panel_size + lane] = -t;
+  proj[gid.x * panel_size + lane] = -fma(t, correction, t);
 }
 
 kernel void svd_update(
@@ -578,6 +612,14 @@ kernel void svd_extend(
   left[(pos.z * m + pos.y) * m + pos.x] = all(pos.xy < n)
       ? x[(pos.z * n + pos.y) * n + pos.x]
       : float(pos.x == pos.y);
+}
+
+inline float inverse_norm(device const float* x, uint n, uint lane) {
+  float sum = 0;
+  for (uint i = lane; i < n; i += simd_width) {
+    sum += x[i] * x[i];
+  }
+  return precise::rsqrt(simd_sum(sum));
 }
 
 template <bool ComputeUV>
@@ -618,15 +660,18 @@ kernel void svd_result(
           valid ? restore_scale(f[j].sigma / band_scale, exponent[gid.y]) : NAN;
     }
     if constexpr (ComputeUV) {
+      float scale = inverse_norm(right + j * n, cols, lane);
       for (uint i = lane; i < cols; i += simd_width) {
         vt[wide ? i * cols + pos : pos * cols + i] =
-            valid ? right[j * n + i] : NAN;
+            valid ? right[j * n + i] * scale : NAN;
       }
     }
   }
   if constexpr (ComputeUV) {
+    float scale = inverse_norm(left + j * m, rows, lane);
     for (uint i = lane; i < rows; i += simd_width) {
-      u[wide ? pos * rows + i : i * rows + pos] = valid ? left[j * m + i] : NAN;
+      u[wide ? pos * rows + i : i * rows + pos] =
+          valid ? left[j * m + i] * scale : NAN;
     }
   }
 }

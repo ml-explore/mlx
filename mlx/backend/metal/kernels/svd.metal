@@ -162,12 +162,18 @@ inline bool jacobi_pair(
   float sx = pp < small_norm * small_norm ? lift : 1;
   float sy = qq < small_norm * small_norm ? lift : 1;
   if (sx != 1 || sy != 1) {
-    // Scale each small column before computing its norm and dot product.
+    // Leave room for the scale ratio in the diagonal difference.
+    if (pp > 0x1p72f) {
+      sx = 0x1p-32f;
+    }
+    if (qq > 0x1p72f) {
+      sy = 0x1p-32f;
+    }
     column_products(p, q, m, lane, sx, sy, pp, qq, pq);
   }
   float off = magnitude(pq);
   float xnorm = precise::sqrt(pp), ynorm = precise::sqrt(qq);
-  if (xnorm <= min_norm * sx || ynorm <= min_norm * sy ||
+  if (xnorm < min_norm * sx || ynorm < min_norm * sy ||
       off <= 4 * eps * xnorm * ynorm) {
     return false;
   }
@@ -194,27 +200,28 @@ inline bool jacobi_pair(
   return true;
 }
 
-template <typename T, bool ComputeUV, typename Ptr>
-inline float column_norm(Ptr a, uint m, uint lane) {
+template <typename T, typename Ptr>
+inline float column_norm_scaled(Ptr a, uint m, uint lane, float scale) {
   Accumulator<float> acc;
   for (uint start = 0; start < m; start += block_rows) {
     float part = 0;
     for (uint i = start + lane; i < min(m, start + block_rows);
          i += simd_width) {
-      part += abs2(a[i]);
+      part += abs2(a[i] * T(scale));
     }
     acc.add(part);
   }
-  float norm = precise::sqrt(simd_sum(acc.sum));
+  return precise::sqrt(simd_sum(acc.sum)) / scale;
+}
+
+template <typename T, bool ComputeUV, typename Ptr>
+inline float column_norm(Ptr a, uint m, uint lane) {
+  float norm = column_norm_scaled<T>(a, m, lane, 1);
   // Small entries can underflow even if the largest square is nonzero.
   if (norm < small_norm) {
-    float scaled = 0;
-    for (uint i = lane; i < m; i += simd_width) {
-      scaled += abs2(a[i] * T(lift));
-    }
-    norm = precise::sqrt(simd_sum(scaled)) / lift;
+    norm = column_norm_scaled<T>(a, m, lane, lift);
   }
-  if (norm <= min_norm) {
+  if (norm < min_norm) {
     return 0;
   }
   if constexpr (ComputeUV) {

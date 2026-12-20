@@ -33,9 +33,11 @@ void svd_bidiagonal(
   const int m = ceildiv(params.m, panel_size) * panel_size;
   const int n = ceildiv(params.n, panel_size) * panel_size;
   const std::array<int, 4> dims{m, n, a.shape(-2), a.shape(-1)};
-  // Bound the scratch space by the largest supported single decomposition.
+  // Keep at least one matrix per chunk, even if it exceeds the scratch budget.
+  constexpr int chunk_elements = 4096 * 4096;
   const int elements = m * (compute_uv ? m : n);
-  const int chunk = std::min<size_t>(batch, max_order * max_order / elements);
+  const int chunk =
+      std::min<size_t>(batch, std::max(1, chunk_elements / elements));
   auto exponent = temporary(enc, {chunk}, int32);
   auto work =
       temporary(enc, {chunk, std::max(reduction_size(m, n), 2 * n * n)});
@@ -73,17 +75,30 @@ void svd_bidiagonal(
     // Alternate left and right reflectors to form the bidiagonal matrix.
     auto columns = d.get_kernel("svd_columns");
     auto rows = d.get_kernel("svd_rows");
+    constexpr int max_threads = simd_width * simd_width;
+    auto long_columns = m > max_threads * column_entries
+        ? d.get_kernel("svd_columns_long")
+        : columns;
+    auto long_rows =
+        n > max_threads * row_entries ? d.get_kernel("svd_rows_long") : rows;
     for (int t = 0; t < 2 * n - 1; ++t) {
       const bool row = t % 2;
       const int j = t / 2 + 1;
-      enc.set_compute_pipeline_state(row ? rows : columns);
+      const int length = (row ? n : m) - (t + 1) / 2;
+      const int entries = row ? row_entries : column_entries;
+      const bool reload = length > max_threads * entries;
+      auto kernel = row ? rows : columns;
+      if (reload) {
+        kernel = row ? long_rows : long_columns;
+      }
+      enc.set_compute_pipeline_state(kernel);
       enc.set_output_array(work, 0);
       enc.set_output_array(basis, 1);
       enc.set_output_array(bands, 2);
       enc.set_bytes(std::array{m, n, t}, 3);
-      const int length = (row ? n : m) - (t + 1) / 2;
-      const int entries = row ? row_entries : column_entries;
-      const size_t threads = simd_width * ceildiv(length, simd_width * entries);
+      const size_t threads = reload
+          ? max_threads
+          : simd_width * ceildiv(length, simd_width * entries);
       const size_t groups = row ? m / 4 - j / 4 : std::max(1, n - j);
       enc.dispatch_threadgroups({groups, size, 1}, {threads, 1, 1});
     }
@@ -247,7 +262,11 @@ void SVD::eval_gpu(
   const Params params{m, n, a.shape(-2) < a.shape(-1)};
   auto& values = outputs[compute_uv_ ? 1 : 0];
   const size_t batch = values.size() / n;
-  if (a.dtype() == float32 && n >= max_columns && m <= max_order) {
+  // Two padded factors must fit in the reduction kernels' 32-bit indices.
+  const int64_t padded = int64_t(m) + panel_size - 1;
+  const int64_t extent = compute_uv_ ? padded : int64_t(n) + panel_size - 1;
+  if (a.dtype() == float32 && n >= max_columns &&
+      padded * extent <= INT_MAX / 2) {
     svd_bidiagonal(a, outputs, params, batch, d, enc);
     return;
   }

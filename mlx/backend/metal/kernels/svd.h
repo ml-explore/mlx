@@ -20,8 +20,6 @@ static MTL_CONST constexpr int panel_size = simd_width;
 // Row updates load float4 values. Column updates load scalars.
 static MTL_CONST constexpr int row_entries = 4;
 static MTL_CONST constexpr int column_entries = 8;
-static MTL_CONST constexpr int max_order =
-    row_entries * simd_width * simd_width;
 static MTL_CONST constexpr int fragment_size = 8;
 // One thread per element of a projected 8 x 32 tile.
 static MTL_CONST constexpr int panel_threads = panel_size * fragment_size;
@@ -63,9 +61,10 @@ struct State {
 using namespace metal;
 constexpr constant float eps = numeric_limits<float>::epsilon();
 // Keep small rotations above underflow and leave room for the sum of squares.
-constexpr constant int input_shift = 20;
-constexpr constant float band_scale = 0x1p24f;
-constexpr constant float min_norm = 0x1p-100f;
+constexpr constant int input_shift = 30;
+constexpr constant float band_scale = 0x1p14f;
+// Leave room for corrections near the Metal flush-to-zero limit.
+constexpr constant float min_norm = 8 * FLT_MIN / eps;
 constexpr constant float small_norm = 0x1p-32f;
 constexpr constant float lift = 0x1p52f;
 
