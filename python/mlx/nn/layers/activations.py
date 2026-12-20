@@ -173,6 +173,7 @@ def gelu(x) -> mx.array:
     t = x.astype(mx.float32)
     return (t * (1 + mx.erf(t / math.sqrt(2))) / 2).astype(x.dtype)
 
+
 @partial(mx.compile, shapeless=True)
 def gelu_approx(x):
     r"""An approximation to Gaussian Error Linear Unit.
