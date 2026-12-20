@@ -44,10 +44,8 @@ void QRF::eval_gpu(
   q.copy_shared_buffer(swapaxes_in_eval(qt, -1, -2));
 
   auto workspace = [&](int cols, int rows) {
-    array t({static_cast<int>(capacity), cols, rows}, float32, nullptr, {});
-    t.set_data(allocator::malloc(t.nbytes()));
-    enc.add_temporary(t);
-    return t;
+    return scratch_alloc(
+        {static_cast<int>(capacity), cols, rows}, float32, enc);
   };
   auto tau = workspace(1, k);
   auto scales = workspace(1, n);

@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <charconv>
 #include <type_traits>
+#include <utility>
 
 #include "mlx/array.h"
 #include "mlx/backend/metal/device.h"
@@ -14,6 +15,14 @@ namespace mlx::core {
 
 MLX_API std::string type_to_name(const Dtype& t);
 MLX_API std::string type_to_name(const array& a);
+
+inline array
+scratch_alloc(Shape shape, Dtype dtype, metal::CommandEncoder& enc) {
+  array a(std::move(shape), dtype, nullptr, {});
+  a.set_data(allocator::malloc(a.nbytes()));
+  enc.add_temporary(a);
+  return a;
+}
 
 // Compute the grid and block dimensions, check backend/common/utils.h for docs.
 MTL::Size get_block_dims(int dim0, int dim1, int dim2, int pow2 = 10);

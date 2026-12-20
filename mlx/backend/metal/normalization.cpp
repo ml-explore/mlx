@@ -157,13 +157,9 @@ void RMSNormVJP::eval_gpu(
 
   // Allocate the gradient accumulator gw and a temporary to store the
   // gradients before they are accumulated.
-  array gw_temp = (has_w)
-      ? array({n_groups, x.shape().back()}, gw.dtype(), nullptr, {})
+  auto gw_temp = has_w
+      ? scratch_alloc({n_groups, x.shape().back()}, gw.dtype(), compute_encoder)
       : w;
-  if (has_w) {
-    gw_temp.set_data(allocator::malloc(gw_temp.nbytes()));
-    compute_encoder.add_temporary(gw_temp);
-  }
   gw.set_data(allocator::malloc(gw.nbytes()));
 
   const int simd_size = 32;

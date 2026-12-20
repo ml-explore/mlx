@@ -71,13 +71,6 @@ array ensure_row_contiguous(const array& x, metal::Device& d, const Stream& s) {
   }
 }
 
-array scratch_alloc(Shape shape, Dtype dt, const Stream& s) {
-  array a(std::move(shape), dt, nullptr, {});
-  a.set_data(allocator::malloc(a.nbytes()));
-  metal::get_command_encoder(s).add_temporary(a);
-  return a;
-}
-
 } // namespace
 
 bool GatedDeltaUpdate::use_fallback(
@@ -158,7 +151,7 @@ void GatedDeltaUpdate::eval_gpu(
       {&has_mask, MTL::DataType::DataTypeBool, 203},
   };
 
-  array dummy = scratch_alloc({1}, float32, s);
+  array dummy = scratch_alloc({1}, float32, compute_encoder);
 
   switch (C) {
     case 16: {
@@ -340,11 +333,16 @@ void GatedDeltaUpdateVJP::eval_gpu(
   // The kernels accumulate their gradients as fp32, so we may need a cast.
   const bool stage_fp32 = (q.dtype() != float32);
 
-  auto dq_acc = stage_fp32 ? scratch_alloc(dq.shape(), float32, s) : dq;
-  auto dk_acc = stage_fp32 ? scratch_alloc(dk.shape(), float32, s) : dk;
-  auto dv_acc = stage_fp32 ? scratch_alloc(dv.shape(), float32, s) : dv;
-  auto dg_acc = stage_fp32 ? scratch_alloc(dg.shape(), float32, s) : dg;
-  auto db_acc = stage_fp32 ? scratch_alloc(db.shape(), float32, s) : db;
+  auto dq_acc =
+      stage_fp32 ? scratch_alloc(dq.shape(), float32, compute_encoder) : dq;
+  auto dk_acc =
+      stage_fp32 ? scratch_alloc(dk.shape(), float32, compute_encoder) : dk;
+  auto dv_acc =
+      stage_fp32 ? scratch_alloc(dv.shape(), float32, compute_encoder) : dv;
+  auto dg_acc =
+      stage_fp32 ? scratch_alloc(dg.shape(), float32, compute_encoder) : dg;
+  auto db_acc =
+      stage_fp32 ? scratch_alloc(db.shape(), float32, compute_encoder) : db;
 
   array zero(0, float32);
   array zero_h(0, dh.dtype());
@@ -357,13 +355,20 @@ void GatedDeltaUpdateVJP::eval_gpu(
   fill_gpu(zero, db_acc, s);
   fill_gpu(zero_h, dh, s);
 
-  array state_cache = scratch_alloc({B, Hv, n_states, Dv, Dk}, float32, s);
+  array state_cache =
+      scratch_alloc({B, Hv, n_states, Dv, Dk}, float32, compute_encoder);
   array seg_states = scratch_alloc(
-      chunked ? Shape({B, Hv, ckpt, Dv, Dk}) : Shape({1}), float32, s);
+      chunked ? Shape({B, Hv, ckpt, Dv, Dk}) : Shape({1}),
+      float32,
+      compute_encoder);
   array chunk_mats = scratch_alloc(
-      chunked ? Shape({B, Hv, n_chunks, 3, 16, 16}) : Shape({1}), float32, s);
+      chunked ? Shape({B, Hv, n_chunks, 3, 16, 16}) : Shape({1}),
+      float32,
+      compute_encoder);
   array chunk_delta = scratch_alloc(
-      chunked ? Shape({B, Hv, n_chunks, 16, Dv}) : Shape({1}), float32, s);
+      chunked ? Shape({B, Hv, n_chunks, 16, Dv}) : Shape({1}),
+      float32,
+      compute_encoder);
 
   if (chunked) {
     fill_gpu(zero, state_cache, s);
@@ -371,8 +376,8 @@ void GatedDeltaUpdateVJP::eval_gpu(
     fill_gpu(zero, chunk_delta, s);
   }
 
-  array y_scratch = scratch_alloc({B, T, Hv, Dv}, q.dtype(), s);
-  array hf_scratch = scratch_alloc({B, Hv, Dv, Dk}, float32, s);
+  array y_scratch = scratch_alloc({B, T, Hv, Dv}, q.dtype(), compute_encoder);
+  array hf_scratch = scratch_alloc({B, Hv, Dv, Dk}, float32, compute_encoder);
 
   std::string suffix =
       fmt::format("{}_{}_{}_{}_{}", get_type_string(q.dtype()), Dk, Dv, Hk, Hv);
