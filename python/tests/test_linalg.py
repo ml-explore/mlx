@@ -483,6 +483,10 @@ class TestLinalg(mlx_tests.MLXTestCase):
         x = rng.standard_normal((257, 257), dtype=np.float32)
         cases = {
             "dense": rng.standard_normal((1, 512, 512), dtype=np.float32),
+            "tall": rng.standard_normal((513, 128), dtype=np.float32),
+            "wide": rng.standard_normal((127, 511), dtype=np.float32),
+            "padded": x[:253, :255],
+            "rank_deficient": x[:, :4] @ x[:4, :131],
             "rank_one": x[:, :1] @ x[:1, :],
             "scaled": x * np.geomspace(1e-35, 1, len(x), dtype=np.float32)[:, None],
             "sparse": x * (x > 2.75),
@@ -490,16 +494,21 @@ class TestLinalg(mlx_tests.MLXTestCase):
         }
         for name, a in cases.items():
             with self.subTest(case=name):
-                u, s, vh = mx.linalg.svd(mx.array(a), stream=mx.gpu)
+                arr = mx.array(a)
+                u, s, vh = mx.linalg.svd(arr, stream=mx.gpu)
+                vals = mx.linalg.svd(arr, compute_uv=False, stream=mx.gpu)
                 u, s, vh = (np.asarray(t, dtype=float) for t in (u, s, vh))
                 expected = np.linalg.svd(a.astype(float), compute_uv=False)
                 self.assertTrue(np.all(np.diff(s) <= 0) and np.all(s >= 0))
                 np.testing.assert_allclose(s, expected, atol=5e-6 * expected.max())
-                diff = (u * s[..., None, :]) @ vh - a
+                np.testing.assert_allclose(vals, expected, atol=5e-6 * expected.max())
+                k = min(a.shape[-2:])
+                diff = (u[..., :k] * s[..., None, :]) @ vh[..., :k, :] - a
                 self.assertLess(np.linalg.norm(diff), 5e-6 * np.linalg.norm(a))
-                for q in (u, vh):
+                for q, dim in zip((u, vh), a.shape[-2:]):
+                    self.assertEqual(q.shape, a.shape[:-2] + (dim, dim))
                     gram = q.swapaxes(-2, -1) @ q
-                    self.assertLess(np.max(np.abs(gram - np.eye(a.shape[-1]))), 1e-5)
+                    self.assertLess(np.max(np.abs(gram - np.eye(dim))), 1e-5)
 
         x[0, 0] = np.inf
         for out in mx.linalg.svd(mx.array(x), stream=mx.gpu):

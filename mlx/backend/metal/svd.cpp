@@ -25,23 +25,26 @@ array temporary(
 void svd_bidiagonal(
     const array& a,
     std::vector<array>& outputs,
-    int size,
+    const Params& params,
     metal::Device& d,
     metal::CommandEncoder& enc) {
-  const int n = ceildiv(size, panel_size) * panel_size;
-  const std::array<int, 2> dims{n, size};
+  const bool compute_uv = outputs.size() == 3;
+  const int m = ceildiv(params.m, panel_size) * panel_size;
+  const int n = ceildiv(params.n, panel_size) * panel_size;
+  const std::array<int, 4> dims{m, n, a.shape(-2), a.shape(-1)};
   const MTL::Size per_column{size_t(n), 1, 1};
   const MTL::Size simd{simd_width, 1, 1};
   auto exponent = temporary(enc, {1}, int32);
   // Reuse the reduction workspace for the left and right merge coefficients.
-  auto work = temporary(enc, {2, n, n});
+  const int reduction_size = n * (m + simd_width) + 2 * m + n;
+  auto work = temporary(enc, {std::max(reduction_size, 2 * n * n)});
   enc.set_compute_pipeline_state(d.get_kernel("svd_exponent"));
   enc.set_input_array(a, 0);
   enc.set_output_array(exponent, 1);
-  enc.set_bytes(size * size, 2);
+  enc.set_bytes(params.m * params.n, 2);
   enc.dispatch_threadgroups({1, 1, 1}, {simd_width * simd_width, 1, 1});
 
-  auto basis = temporary(enc, {2, n, n});
+  auto basis = temporary(enc, {m + n, n});
   enc.set_compute_pipeline_state(d.get_kernel("svd_prepare"));
   enc.set_input_array(a, 0);
   enc.set_input_array(exponent, 1);
@@ -49,23 +52,24 @@ void svd_bidiagonal(
   enc.set_output_array(basis, 3);
   enc.set_bytes(dims, 4);
   enc.dispatch_threads(
-      {size_t(n), size_t(n), 1}, {simd_width, fragment_size, 1});
+      {size_t(n), size_t(m), 1}, {simd_width, fragment_size, 1});
 
   // Reduce to upper bidiagonal form with alternating left and right reflectors.
   auto bands = temporary(enc, {2, n});
   auto columns = d.get_kernel("svd_columns");
   auto rows = d.get_kernel("svd_rows");
-  for (int t = 0; t < 2 * (n - 1); ++t) {
+  for (int t = 0; t < 2 * n - 1; ++t) {
     const bool row = t % 2;
     const int j = t / 2 + 1;
     enc.set_compute_pipeline_state(row ? rows : columns);
     enc.set_output_array(work, 0);
     enc.set_output_array(basis, 1);
     enc.set_output_array(bands, 2);
-    enc.set_bytes(std::array<int, 2>{n, t}, 3);
-    const size_t threads =
-        simd_width * ceildiv(n - (t + 1) / 2, simd_width * entries_per_thread);
-    const size_t groups = row ? n / 4 - j / 4 : n - j;
+    enc.set_bytes(std::array{m, n, t}, 3);
+    const int length = (row ? n : m) - (t + 1) / 2;
+    const int entries = row ? row_entries : column_entries;
+    const size_t threads = simd_width * ceildiv(length, simd_width * entries);
+    const size_t groups = row ? m / 4 - j / 4 : std::max(1, n - j);
     enc.dispatch_threadgroups({groups, 1, 1}, {threads, 1, 1});
   }
 
@@ -83,21 +87,27 @@ void svd_bidiagonal(
   auto poles = temporary(enc, {n, int(sizeof(Pole) / sizeof(float))});
   auto x = temporary(enc, {2, n, n});
   auto y = temporary(enc, {2, n, n});
+  const size_t right_offset = size_t(n) * n * sizeof(float);
   auto& coeff = work;
   for (int h = 2; h / 2 < n; h *= 2) {
     std::array<int, 2> args{n, h};
     enc.set_compute_pipeline_state(d.get_kernel("svd_poles"));
     enc.set_input_array(bands, 0);
-    enc.set_input_array(x, 1, size_t(n) * n * sizeof(float));
+    enc.set_input_array(x, 1, right_offset);
     enc.set_output_array(poles, 2);
     enc.set_bytes(args, 3);
     enc.dispatch_threads(per_column, simd);
-    for (auto name : {"svd_roots", "svd_weights"}) {
-      enc.set_compute_pipeline_state(d.get_kernel(name));
-      enc.set_output_array(poles, 0);
-      enc.set_bytes(args, 1);
-      enc.dispatch_threadgroups(per_column, simd);
+    enc.set_compute_pipeline_state(d.get_kernel("svd_roots"));
+    enc.set_output_array(poles, 0);
+    enc.set_bytes(args, 1);
+    enc.dispatch_threadgroups(per_column, simd);
+    if (!compute_uv && h >= n) {
+      break;
     }
+    enc.set_compute_pipeline_state(d.get_kernel("svd_weights"));
+    enc.set_output_array(poles, 0);
+    enc.set_bytes(args, 1);
+    enc.dispatch_threadgroups(per_column, simd);
     enc.set_compute_pipeline_state(d.get_kernel("svd_merge"));
     enc.set_input_array(poles, 0);
     enc.set_output_array(h == 2 ? x : coeff, 1);
@@ -117,42 +127,79 @@ void svd_bidiagonal(
     }
   }
 
+  if (!compute_uv) {
+    enc.set_compute_pipeline_state(d.get_kernel("svd_values"));
+    enc.set_input_array(poles, 0);
+    enc.set_input_array(exponent, 1);
+    enc.set_bytes(dims, 2);
+    enc.set_output_array(outputs[0], 3);
+    enc.dispatch_threadgroups({size_t(params.n), 1, 1}, simd);
+    return;
+  }
+
+  // Extend the left singular vectors of the bidiagonal block with an identity.
+  auto left = x;
+  if (m != n) {
+    left = temporary(enc, {m, m});
+    enc.set_compute_pipeline_state(d.get_kernel("svd_extend"));
+    enc.set_input_array(x, 0);
+    enc.set_output_array(left, 1);
+    enc.set_bytes(dims, 2);
+    enc.dispatch_threads(
+        {size_t(m), size_t(m), 1}, {simd_width, fragment_size, 1});
+  }
+
   // Apply panels to both sets of singular vectors in reverse order.
   auto& proj = work;
   auto project = d.get_kernel("svd_project");
   auto solve = d.get_kernel("svd_solve");
   auto update = d.get_kernel(update_name);
-  for (int k = n - panel_size; k >= 0; k -= panel_size) {
-    std::array<int, 2> args{n, k};
-    enc.set_compute_pipeline_state(project);
-    enc.set_input_array(x, 0);
-    enc.set_input_array(basis, 1);
-    enc.set_output_array(proj, 2);
-    enc.set_bytes(args, 3);
-    enc.dispatch_threadgroups(
-        {size_t((n + panel_size) / fragment_size), 2, 1},
-        {panel_threads, 1, 1});
-    enc.set_compute_pipeline_state(solve);
-    enc.set_output_array(proj, 0);
-    enc.set_bytes(n, 1);
-    enc.dispatch_threadgroups({size_t(n), 2, 1}, simd);
-    enc.set_compute_pipeline_state(update);
-    enc.set_output_array(x, 0);
-    enc.set_input_array(basis, 1);
-    enc.set_input_array(proj, 2);
-    enc.set_bytes(args, 3);
-    enc.dispatch_threadgroups(
-        {size_t((n - k) / panel_size), size_t(n / panel_size), 2}, simd);
+  // Equal sizes share one dispatch for both factors.
+  const size_t count = m == n ? 2 : 1;
+  auto apply = [&](bool right) {
+    auto& vectors = right ? x : left;
+    const int dim = right ? n : m;
+    const size_t offset = right ? right_offset : 0;
+    const size_t basis_offset = right ? size_t(m) * n * sizeof(float) : 0;
+    for (int k = n - panel_size; k >= 0; k -= panel_size) {
+      std::array<int, 2> args{dim, k};
+      enc.set_compute_pipeline_state(project);
+      enc.set_input_array(vectors, 0, offset);
+      enc.set_input_array(basis, 1, basis_offset);
+      enc.set_output_array(proj, 2);
+      enc.set_bytes(args, 3);
+      enc.dispatch_threadgroups(
+          {size_t((dim + panel_size) / fragment_size), count, 1},
+          {panel_threads, 1, 1});
+      enc.set_compute_pipeline_state(solve);
+      enc.set_output_array(proj, 0);
+      enc.set_bytes(dim, 1);
+      enc.dispatch_threadgroups({size_t(dim), count, 1}, simd);
+      enc.set_compute_pipeline_state(update);
+      enc.set_output_array(vectors, 0, offset);
+      enc.set_input_array(basis, 1, basis_offset);
+      enc.set_input_array(proj, 2);
+      enc.set_bytes(args, 3);
+      enc.dispatch_threadgroups(
+          {size_t((dim - k) / panel_size), size_t(dim / panel_size), count},
+          simd);
+    }
+  };
+  apply(false);
+  if (m != n) {
+    apply(true);
   }
+
   enc.set_compute_pipeline_state(d.get_kernel("svd_result"));
-  enc.set_input_array(x, 0);
-  enc.set_input_array(poles, 1);
-  for (int i = 0; i < 3; ++i) {
-    enc.set_output_array(outputs[i], i + 2);
-  }
-  enc.set_input_array(exponent, 5);
-  enc.set_bytes(dims, 6);
-  enc.dispatch_threadgroups(per_column, simd);
+  enc.set_input_array(poles, 0);
+  enc.set_input_array(exponent, 1);
+  enc.set_bytes(dims, 2);
+  enc.set_output_array(outputs[1], 3);
+  enc.set_input_array(left, 4);
+  enc.set_input_array(x, 5, right_offset);
+  enc.set_output_array(outputs[params.wide ? 2 : 0], 6);
+  enc.set_output_array(outputs[params.wide ? 0 : 2], 7);
+  enc.dispatch_threadgroups({size_t(params.m), 1, 1}, simd);
 }
 } // namespace
 
@@ -179,9 +226,8 @@ void SVD::eval_gpu(
   const Params params{m, n, a.shape(-2) < a.shape(-1)};
   auto& values = outputs[compute_uv_ ? 1 : 0];
   const size_t batch = values.size() / n;
-  if (compute_uv_ && a.dtype() == float32 && batch == 1 && m == n &&
-      n > max_columns && n <= max_order) {
-    svd_bidiagonal(a, outputs, n, d, enc);
+  if (a.dtype() == float32 && batch == 1 && n > max_columns && m <= max_order) {
+    svd_bidiagonal(a, outputs, params, d, enc);
     return;
   }
   const std::string suffix = (compute_uv_ ? "_" : "_vals_") + type_to_name(a);

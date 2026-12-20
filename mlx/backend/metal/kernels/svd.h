@@ -16,11 +16,13 @@ static MTL_CONST constexpr int max_sweeps = 64;
 // A square FP32 matrix that fits in 32 KiB has at most 90 columns.
 static MTL_CONST constexpr int max_columns = 90;
 
-// One SIMD group solves a panel. A thread holds four reflector entries.
+// One SIMD group solves a panel.
 static MTL_CONST constexpr int panel_size = simd_width;
-static MTL_CONST constexpr int entries_per_thread = 4;
+// Row updates load float4 values. Column updates load scalars.
+static MTL_CONST constexpr int row_entries = 4;
+static MTL_CONST constexpr int column_entries = 8;
 static MTL_CONST constexpr int max_order =
-    entries_per_thread * simd_width * simd_width;
+    row_entries * simd_width * simd_width;
 static MTL_CONST constexpr int fragment_size = 8;
 // One thread per element of a projected 8 x 32 tile.
 static MTL_CONST constexpr int panel_threads = panel_size * fragment_size;
