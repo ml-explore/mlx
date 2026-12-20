@@ -647,10 +647,14 @@ class TestLinalg(mlx_tests.MLXTestCase):
             dtype=np.float32,
         )
         scales = np.array([2.0**-126, 2.0**-130, 1], dtype=np.float32)
-        x = mx.array(a * scales[:, None, None])
+        x = a * scales[:, None, None]
+        spectrum = np.array([2.5, 2.25, 0.5, 0.25], dtype=np.float32)
+        for v in (full(x)[1], values(x)):
+            assert_allclose(v, scales[:, None] * spectrum, rtol=1e-6)
+
         for order, expected in [(2, 2.5), (-2, 0.25), ("nuc", 5.5)]:
-            norm = mx.linalg.norm(x, ord=order, axis=(-2, -1), stream=mx.gpu)
-            assert_allclose(norm, expected * scales, rtol=1e-6)
+            norm = mx.linalg.norm(mx.array(a), ord=order, stream=mx.gpu)
+            assert_allclose(norm, expected, rtol=1e-6)
 
         a = np.zeros((2**18, 2), dtype=np.float32)
         a[0, 0], a[1:, 1] = 1, 1e-30
