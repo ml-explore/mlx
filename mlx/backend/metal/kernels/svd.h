@@ -11,8 +11,7 @@
 namespace mlx::svd {
 
 static MTL_CONST constexpr int simd_width = 32;
-// Ill-conditioned matrices can take more than 50 sweeps in FP32.
-static MTL_CONST constexpr int max_sweeps = 64;
+static MTL_CONST constexpr unsigned max_sweeps = 64;
 // A square FP32 matrix that fits in 32 KiB has at most 90 columns.
 static MTL_CONST constexpr int max_columns = 90;
 
@@ -27,11 +26,16 @@ static MTL_CONST constexpr int fragment_size = 8;
 // One thread per element of a projected 8 x 32 tile.
 static MTL_CONST constexpr int panel_threads = panel_size * fragment_size;
 
+inline int reduction_size(int m, int n) {
+  return n * (m + simd_width) + 2 * m + n;
+}
+
 // A pole of the secular equation and its associated root, base² + delta.
 struct Pole {
   float d;
   float z;
   float weight;
+  float scale;
   unsigned first;
   float base;
   float delta;
@@ -58,10 +62,12 @@ struct State {
 #ifdef __METAL__
 using namespace metal;
 constexpr constant float eps = numeric_limits<float>::epsilon();
-// Treat residuals below the second-order rounding error as null vectors.
-constexpr constant float min_norm = eps * eps;
-// Scale bands before squaring. Even (4 * max_order * band_scale)² fits in FP32.
-constexpr constant float band_scale = 0x1p36f;
+// Keep small rotations above underflow and leave room for the sum of squares.
+constexpr constant int input_shift = 20;
+constexpr constant float band_scale = 0x1p24f;
+constexpr constant float min_norm = 0x1p-100f;
+constexpr constant float small_norm = 0x1p-32f;
+constexpr constant float lift = 0x1p52f;
 
 // Metal flushes subnormal operands. Lift their mantissas before scaling.
 inline float scale_input(float x, int exponent) {
@@ -103,7 +109,7 @@ inline int matrix_exponent(
     return INT_MAX;
   }
 
-  return largest == 0 ? -126 : ilogb(largest);
+  return (largest == 0 ? -126 : ilogb(largest)) - input_shift;
 }
 #endif
 

@@ -11,14 +11,16 @@ kernel void svd_exponent(
     device const float* in,
     device int* exponent,
     constant uint& size,
+    uint batch [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint lane [[thread_index_in_simdgroup]],
     uint group [[simdgroup_index_in_threadgroup]],
     uint groups [[simdgroups_per_threadgroup]]) {
   threadgroup float partial[simd_width];
-  int e = matrix_exponent(in, size, partial, tid, lane, group, groups);
+  int e = matrix_exponent(
+      in + batch * size, size, partial, tid, lane, group, groups);
   if (tid == 0) {
-    *exponent = e;
+    exponent[batch] = e;
   }
 }
 
@@ -28,20 +30,24 @@ kernel void svd_prepare(
     device float* a,
     device float* basis,
     constant uint4& dims,
-    uint2 pos [[thread_position_in_grid]]) {
+    uint3 pos [[thread_position_in_grid]],
+    uint3 grid [[threads_per_grid]]) {
   uint m = dims.x, n = dims.y;
+  in += pos.z * dims.z * dims.w;
+  exponent += pos.z;
+  a += pos.z * reduction_size(m, n);
   bool wide = dims.z < dims.w;
-  uint2 src = wide ? pos.yx : pos;
+  uint2 src = wide ? pos.yx : pos.xy;
   float x = 0;
   if (src.x < dims.w && src.y < dims.z && *exponent != INT_MAX) {
-    x = scale_input(in[src.y * dims.w + src.x], *exponent);
+    x = scale_input(in[src.y * dims.w + src.x], *exponent) * band_scale;
   }
   // Offset adjacent columns by one cache line to spread strided row loads.
   uint pitch = m + simd_width;
   a[pos.x * pitch + pos.y] = x;
-  basis[pos.x * m + pos.y] = 0;
+  basis[(pos.z * n + pos.x) * m + pos.y] = 0;
   if (pos.y < n) {
-    basis[m * n + pos.x * n + pos.y] = 0;
+    basis[grid.z * m * n + (pos.z * n + pos.x) * n + pos.y] = 0;
   }
   if (pos.x == 0) {
     a[n * pitch + pos.y] = x;
@@ -58,12 +64,19 @@ kernel void svd_transform(
     device float* bands,
     constant uint* args,
     uint tid [[thread_index_in_threadgroup]],
-    uint threads [[threads_per_threadgroup]],
-    uint gid [[threadgroup_position_in_grid]]) {
+    uint2 group_size [[threads_per_threadgroup]],
+    uint2 pos [[threadgroup_position_in_grid]],
+    uint2 grid [[threadgroups_per_grid]]) {
+  uint threads = group_size.x;
   constexpr uint width = sizeof(T) / sizeof(float);
   constexpr bool row = width > 1;
   constexpr uint entries = row ? row_entries : column_entries;
   uint m = args[0], n = args[1], t = args[2], k = (t + 1) / 2;
+  uint gid = pos.x;
+  a += pos.y * reduction_size(m, n) / width;
+  bands += pos.y * 2 * n;
+  auto left_basis = basis + pos.y * m * n;
+  auto right_basis = basis + grid.y * m * n + pos.y * n * n;
   uint len = row ? n : m;
   uint pitch = m + simd_width;
   uint stride = row ? pitch / width : 1;
@@ -73,50 +86,62 @@ kernel void svd_transform(
   auto pivots = reinterpret_cast<device float*>(a) + n * pitch;
   auto pivot = pivots + (row ? m : 0);
   auto next = reinterpret_cast<device T*>(pivots + (row ? 0 : m));
-  // Defer each right update until the next column step to avoid a strided write.
+  // Defer each right update until the next column step to avoid a strided
+  // write.
   auto update = pivots + m + n;
-  float right = row ? 0 : basis[m * n + k * n + col];
+  float right = row ? 0 : right_basis[k * n + col];
   a += row ? col : col * pitch;
-  T x[entries], dot = 0;
-  float b[entries], sum = 0;
-  for (uint i = 0; i < entries; i++) {
-    uint r = k + tid + i * threads;
-    if (r < len) {
-      x[i] = a[r * stride];
-      if constexpr (!row) {
-        x[i] = fma(-update[r], right, x[i]);
-      }
-      b[i] = pivot[r];
-      sum += b[i] * b[i];
-      if (r != k) {
-        dot += x[i] * b[i];
-      }
-    }
-  }
+  T x[entries], dot;
+  float b[entries], sum;
   threadgroup float norms[simd_width];
   // Reserve the last slot for the leading entry, which depends on beta.
   threadgroup T dots[simd_width + 1];
   uint lane = tid % simd_width;
-  sum = simd_sum(sum);
-  dot = simd_sum(dot);
-  if (lane == 0) {
-    norms[tid / simd_width] = sum;
-    dots[tid / simd_width] = dot;
+  float factor = 1;
+  for (;;) {
+    sum = 0;
+    dot = 0;
+    for (uint i = 0; i < entries; i++) {
+      uint r = k + tid + i * threads;
+      if (r < len) {
+        x[i] = a[r * stride];
+        if constexpr (!row) {
+          x[i] = fma(-update[r], right, x[i]);
+        }
+        b[i] = pivot[r] * factor;
+        sum += b[i] * b[i];
+        if (r != k) {
+          dot += x[i] * b[i];
+        }
+      }
+    }
+    sum = simd_sum(sum);
+    dot = simd_sum(dot);
+    if (lane == 0) {
+      norms[tid / simd_width] = sum;
+      dots[tid / simd_width] = dot;
+    }
+    if (tid == 0) {
+      dots[simd_width] = x[0];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sum = simd_sum(lane < threads / simd_width ? norms[lane] : 0.f);
+    dot = simd_sum(lane < threads / simd_width ? dots[lane] : T(0));
+    if (sum >= small_norm * small_norm || factor != 1) {
+      break;
+    }
+    // Recompute both products before normalizing a small reflector.
+    factor = lift;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  if (tid == 0) {
-    dots[simd_width] = x[0];
-  }
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  sum = simd_sum(lane < threads / simd_width ? norms[lane] : 0.f);
-  dot = simd_sum(lane < threads / simd_width ? dots[lane] : T(0));
-  float alpha = pivot[k];
+  float alpha = pivot[k] * factor;
   float beta = -copysign(precise::sqrt(sum), alpha);
-  if (abs(beta) < min_norm) {
+  if (abs(beta) < min_norm * band_scale * factor) {
     beta = 0;
   }
   float norm = beta == 0 ? 0 : precise::rsqrt(beta * (beta - alpha));
   dot = fma(dots[simd_width], alpha - beta, dot) * norm;
-  auto v = basis + (row ? m * n : 0) + k * len;
+  auto v = (row ? right_basis : left_basis) + k * len;
   for (uint i = 0; i < entries; i++) {
     uint r = k + tid + i * threads;
     if (r < len) {
@@ -136,7 +161,7 @@ kernel void svd_transform(
       reinterpret_cast<device T*>(update)[col] = dot;
     }
     if (gid == 0) {
-      bands[t] = beta * band_scale;
+      bands[t] = beta / factor;
     }
   }
 }
@@ -154,8 +179,12 @@ kernel void svd_poles(
     device const float* v,
     device Pole* f,
     constant uint2& args,
-    uint j [[thread_position_in_grid]]) {
+    uint2 pos [[thread_position_in_grid]]) {
   uint n = args.x, h = args.y;
+  uint j = pos.x;
+  b += pos.y * 2 * n;
+  v += pos.y * n * n;
+  f += pos.y * n;
   uint k = j / h * h + h / 2 - 1;
   if (k + 1 >= n) {
     return;
@@ -166,8 +195,16 @@ kernel void svd_poles(
   float edge = h == 2 ? (j == n - 1 ? copysign(1.f, last) : 1.f)
                       : v[j * n + k + (j > k)];
   float z = b[2 * k + (j > k)] * edge;
-  f[j].d = d < min_norm * band_scale ? 0 : d;
-  f[j].z = abs(z) < min_norm * band_scale ? 0.f : z;
+  // Deflate weak couplings relative to the split row. Keep isolated poles.
+  float scale = max(abs(b[2 * k]), abs(b[2 * k + 1]));
+  constexpr float max_tol = eps * eps * band_scale * (1 << input_shift);
+  float tol = clamp(eps * max(scale, d), min_norm * band_scale, max_tol);
+  z = abs(z) < tol ? 0.f : z;
+  // Keep the distances to nearby poles representable in a small block.
+  float factor = ldexp(1.f, -ilogb(clamp(scale, 1.f / lift, 1.f)));
+  f[j].d = z != 0 && d < tol ? 0.f : d * factor;
+  f[j].z = z * factor;
+  f[j].scale = factor;
 }
 
 // Each SIMD group finds one root of 1 + Σ zᵢ² / (dᵢ² - λ) = 0.
@@ -175,13 +212,14 @@ kernel void svd_poles(
 kernel void svd_roots(
     device Pole* f,
     constant uint2& args,
-    uint gid [[threadgroup_position_in_grid]],
+    uint2 pos [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
+  uint gid = pos.x;
   uint j = gid % args.y, h = min(args.y, args.x - (gid - j));
   if (h <= args.y / 2) {
     return;
   }
-  f += gid - j;
+  f += pos.y * args.x + gid - j;
   float d = f[j].d;
   float next = INFINITY, weight = 0, total = 0;
   uint first = j;
@@ -207,7 +245,7 @@ kernel void svd_roots(
     if (lane == 0) {
       f[j].base = d;
       f[j].delta = 0;
-      f[j].sigma = d;
+      f[j].sigma = d / f[j].scale;
     }
     return;
   }
@@ -258,7 +296,7 @@ kernel void svd_roots(
     float delta = sign * as_type<float>(right);
     f[j].base = base;
     f[j].delta = delta;
-    f[j].sigma = precise::sqrt(max(0.f, base * base + delta));
+    f[j].sigma = precise::sqrt(max(0.f, base * base + delta)) / f[j].scale;
   }
 }
 
@@ -267,13 +305,14 @@ kernel void svd_roots(
 kernel void svd_weights(
     device Pole* f,
     constant uint2& args,
-    uint gid [[threadgroup_position_in_grid]],
+    uint2 pos [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
+  uint gid = pos.x;
   uint j = gid % args.y, h = min(args.y, args.x - (gid - j));
   if (h <= args.y / 2) {
     return;
   }
-  f += gid - j;
+  f += pos.y * args.x + gid - j;
   float d = f[j].d;
   if (f[j].weight == 0) {
     if (lane == 0) {
@@ -282,19 +321,26 @@ kernel void svd_weights(
     return;
   }
   // Track the binary exponent separately to avoid underflow in the product.
-  float product = 1;
+  float product = 1, correction = 0;
   int exponent = 0;
   for (uint i = lane; i < h; i += simd_width) {
     if (f[i].first != i || f[i].weight == 0) {
       continue;
     }
     float denom = f[i].d == d ? 1 : square_diff(f[i].d, d);
+    // Accumulate the product minus one when factors are close to one.
+    float shift = (square_diff(f[i].base, f[i].d) + f[i].delta) / denom;
+    if (f[i].d != d && abs(shift) < 0.001f) {
+      correction = fma(1 + correction, shift, correction);
+      continue;
+    }
     float r = (square_diff(f[i].base, d) + f[i].delta) / denom;
     int e;
     product = frexp(product * abs(r), e);
     exponent += e;
   }
-  float weight = ldexp(simd_product(product), simd_sum(exponent));
+  float weight =
+      ldexp(simd_product(product * (1 + correction)), simd_sum(exponent));
   float ratio = precise::sqrt(weight / f[j].weight);
   if (lane == 0) {
     f[j].adjusted = f[j].z * ratio;
@@ -306,16 +352,19 @@ kernel void svd_merge(
     device float* coeff,
     device const float* b,
     constant uint2& args,
-    uint gid [[threadgroup_position_in_grid]],
+    uint2 pos [[threadgroup_position_in_grid]],
+    uint2 grid [[threadgroups_per_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
+  uint gid = pos.x;
   uint n = args.x, j = gid % args.y, h = min(args.y, n - (gid - j)),
        k = args.y / 2 - 1;
   if (h <= args.y / 2) {
     return;
   }
-  f += gid - j;
-  auto u = coeff + gid * n + (gid - j);
-  auto v = u + n * n;
+  f += pos.y * n + gid - j;
+  b += pos.y * 2 * n;
+  auto u = coeff + (pos.y * n + gid) * n + (gid - j);
+  auto v = u + grid.y * n * n;
   uint owner = f[j].first;
   float w = f[j].weight;
   float norm = copysign(precise::sqrt(w), f[owner].z);
@@ -453,13 +502,13 @@ kernel void svd_project(
     device const float* x,
     device const float* basis,
     device float* proj,
-    constant uint2& args,
+    constant uint* args,
     uint2 gid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
-  uint n = args.x, k = args.y, col = gid.x * fragment_size;
+  uint n = args[0], k = args[1], col = gid.x * fragment_size;
   x += gid.y * n * n + k;
-  basis += (gid.y * n + k) * n + k;
+  basis += (gid.y * args[2] + k) * n + k;
   proj += gid.y * (n + panel_size) * panel_size;
   auto z = col < n ? x + col * n : basis + (col - n) * n;
   Mat sum[fragments];
@@ -509,13 +558,13 @@ kernel void svd_update(
     device float* x,
     device const float* basis,
     device const float* proj,
-    constant uint2& args,
+    constant uint* args,
     uint3 gid [[threadgroup_position_in_grid]]) {
-  uint n = args.x, k = args.y;
+  uint n = args[0], k = args[1];
   uint r = gid.x * panel_size + k, c = gid.y * panel_size;
   x += (gid.z * n + c) * n + r;
   proj += (gid.z * (n + panel_size) + c) * panel_size;
-  basis += (gid.z * n + k) * n + r;
+  basis += (gid.z * args[2] + k) * n + r;
 
   multiply_tile<fragments, true>(proj, basis, x, panel_size, n, panel_size);
 }
@@ -524,10 +573,11 @@ kernel void svd_extend(
     device const float* x,
     device float* left,
     constant uint4& dims,
-    uint2 pos [[thread_position_in_grid]]) {
+    uint3 pos [[thread_position_in_grid]]) {
   uint m = dims.x, n = dims.y;
-  left[pos.y * m + pos.x] =
-      all(pos < n) ? x[pos.y * n + pos.x] : float(pos.x == pos.y);
+  left[(pos.z * m + pos.y) * m + pos.x] = all(pos.xy < n)
+      ? x[(pos.z * n + pos.y) * n + pos.x]
+      : float(pos.x == pos.y);
 }
 
 template <bool ComputeUV>
@@ -540,12 +590,21 @@ kernel void svd_result(
     device const float* right,
     device float* u,
     device float* vt,
-    uint j [[threadgroup_position_in_grid]],
+    uint2 gid [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
   uint m = dims.x, n = dims.y;
   uint rows = max(dims.z, dims.w), cols = min(dims.z, dims.w);
+  uint j = gid.x;
+  f += gid.y * n;
+  s += gid.y * cols;
+  if constexpr (ComputeUV) {
+    left += gid.y * m * m;
+    right += gid.y * n * n;
+    u += gid.y * rows * rows;
+    vt += gid.y * cols * cols;
+  }
   bool wide = dims.z < dims.w;
-  bool valid = *exponent != INT_MAX;
+  bool valid = exponent[gid.y] != INT_MAX;
   uint pos = j;
   // The zero padding leaves the remaining basis vectors in place.
   if (j < cols) {
@@ -555,7 +614,8 @@ kernel void svd_result(
     }
     pos = simd_sum(rank);
     if (lane == 0) {
-      s[pos] = valid ? restore_scale(f[j].sigma / band_scale, *exponent) : NAN;
+      s[pos] =
+          valid ? restore_scale(f[j].sigma / band_scale, exponent[gid.y]) : NAN;
     }
     if constexpr (ComputeUV) {
       for (uint i = lane; i < cols; i += simd_width) {
@@ -566,8 +626,7 @@ kernel void svd_result(
   }
   if constexpr (ComputeUV) {
     for (uint i = lane; i < rows; i += simd_width) {
-      u[wide ? pos * rows + i : i * rows + pos] =
-          valid ? left[j * m + i] : NAN;
+      u[wide ? pos * rows + i : i * rows + pos] = valid ? left[j * m + i] : NAN;
     }
   }
 }

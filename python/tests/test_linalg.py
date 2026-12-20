@@ -482,7 +482,7 @@ class TestLinalg(mlx_tests.MLXTestCase):
         rng = np.random.default_rng(42)
         x = rng.standard_normal((257, 257), dtype=np.float32)
         cases = {
-            "dense": rng.standard_normal((1, 512, 512), dtype=np.float32),
+            "dense": rng.standard_normal((2, 512, 512), dtype=np.float32),
             "tall": rng.standard_normal((513, 128), dtype=np.float32),
             "wide": rng.standard_normal((127, 511), dtype=np.float32),
             "padded": x[:253, :255],
@@ -510,9 +510,43 @@ class TestLinalg(mlx_tests.MLXTestCase):
                     gram = q.swapaxes(-2, -1) @ q
                     self.assertLess(np.max(np.abs(gram - np.eye(dim))), 1e-5)
 
-        x[0, 0] = np.inf
-        for out in mx.linalg.svd(mx.array(x), stream=mx.gpu):
-            self.assertTrue(np.isnan(np.asarray(out)).all())
+        mixed = np.stack([x, x, x * 0.125])
+        mixed[1, 0, 0] = np.inf
+        for out in mx.linalg.svd(mx.array(mixed), stream=mx.gpu):
+            self.assertTrue(np.isnan(np.asarray(out)[1]).all())
+            self.assertTrue(np.isfinite(np.asarray(out)[[0, 2]]).all())
+        vals = mx.linalg.svd(mx.array(mixed), compute_uv=False, stream=mx.gpu)
+        np.testing.assert_allclose(vals[0] * 0.125, vals[2], rtol=1e-6)
+        self.assertTrue(np.isnan(np.asarray(vals[1])).all())
+
+        # Close singular values stress the product used to recover the vectors.
+        a = np.eye(1024, dtype=np.float32) + 1e-3 * np.eye(1024, k=1, dtype=np.float32)
+        _, _, vh = mx.linalg.svd(mx.array(a), stream=mx.gpu)
+        norms = np.sum(np.square(np.asarray(vh), dtype=float), axis=0)
+        np.testing.assert_allclose(norms, 1, rtol=0, atol=1e-5)
+
+    def test_svd_metal_jacobi_convergence(self):
+        if not mx.metal.is_available():
+            self.skipTest("requires Metal")
+
+        rows = np.array([[6, -1], [5, 4]], dtype=np.float32)
+        for a in (np.repeat(rows, 1024, axis=0), np.tri(512, 64, dtype=np.float32)):
+            x = mx.array(a)
+            expected = np.linalg.svd(a.astype(float), compute_uv=False)
+            u, s, vh = map(np.asarray, mx.linalg.svd(x, stream=mx.gpu))
+            vals = mx.linalg.svd(x, compute_uv=False, stream=mx.gpu)
+            for v in (s, vals):
+                np.testing.assert_allclose(v, expected, rtol=1e-5)
+            out = (u[:, : len(s)] * s) @ vh
+            self.assertLess(np.linalg.norm(out - a), 5e-6 * np.linalg.norm(a))
+
+        # The complex path can need extra sweeps for widely scaled rows.
+        rng = np.random.default_rng(2)
+        a = rng.standard_normal((256, 256, 2), dtype=np.float32)
+        a = a.view(np.complex64).reshape(256, 256)
+        a *= np.geomspace(1, 1e-35, len(a), dtype=np.float32)[:, None]
+        u, s, vh = map(np.asarray, mx.linalg.svd(mx.array(a), stream=mx.gpu))
+        self.assertLess(np.linalg.norm((u * s) @ vh - a), 5e-6 * np.linalg.norm(a))
 
     def test_svd_metal_numerics(self):
         if not mx.metal.is_available():
@@ -527,9 +561,21 @@ class TestLinalg(mlx_tests.MLXTestCase):
             u, s, vh = map(np.asarray, mx.linalg.svd(mx.array(a), stream=mx.gpu))
             np.testing.assert_allclose((u * (s / scale)) @ vh, a / scale, rtol=1e-6)
 
-        d = mx.array([1.0, 1e-30])
-        vals = mx.linalg.svd(mx.diag(d), compute_uv=False, stream=mx.gpu)
-        np.testing.assert_allclose(vals, d, rtol=1e-6)
+        for n in (2, 89, 90, 91, 96):
+            a = np.eye(n, dtype=np.float32)
+            a[-1, -1] = -1e-30
+            x = mx.array(a)
+            u, s, vh = map(np.asarray, mx.linalg.svd(x, stream=mx.gpu))
+            vals = mx.linalg.svd(x, compute_uv=False, stream=mx.gpu)
+            for v in (s, vals):
+                np.testing.assert_allclose(v, np.abs(a.diagonal()), rtol=1e-6)
+            np.testing.assert_allclose(
+                ((u * s) @ vh).diagonal(), a.diagonal(), rtol=1e-6
+            )
+
+        a = np.array([[1, 1e-35], [0, 1e-35j]], dtype=np.complex64)
+        u, s, vh = map(np.asarray, mx.linalg.svd(mx.array(a), stream=mx.gpu))
+        np.testing.assert_allclose((u * s) @ vh, a, rtol=1e-6)
 
         a = np.linspace(-1, 1, 65536, dtype=np.float32)[:, None]
         vals = mx.linalg.svd(mx.array(a), compute_uv=False, stream=mx.gpu)

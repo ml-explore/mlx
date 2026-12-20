@@ -52,16 +52,16 @@ kernel void svd_update_mpp(
     device float* x,
     device float* basis,
     device float* proj,
-    constant uint2& args,
+    constant uint* args,
     uint3 gid [[threadgroup_position_in_grid]]) {
-  uint n = args.x, k = args.y;
+  uint n = args[0], k = args[1];
   uint row = gid.x * panel_size + k, col = gid.y * panel_size;
   auto strides = array<int, 2>{1, int(n)};
   Tile a(
       proj + (gid.z * (n + panel_size) + col) * panel_size,
       Square(),
       array<int, 2>{1, panel_size});
-  Tile b(basis + (gid.z * n + k) * n + row, Square(), strides);
+  Tile b(basis + (gid.z * args[2] + k) * n + row, Square(), strides);
   Tile c(x + (gid.z * n + col) * n + row, Square(), strides);
   constexpr auto desc = matmul2d_descriptor(
       panel_size,

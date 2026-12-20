@@ -111,7 +111,40 @@ struct Accumulator {
   }
 };
 
-constexpr constant uint block_rows = simd_width * simd_width;
+// Limit the uncompensated dot product to four terms per lane.
+constexpr constant uint block_rows = 4 * simd_width;
+
+template <typename Ptr, typename T>
+inline void column_products(
+    Ptr p,
+    Ptr q,
+    uint m,
+    uint lane,
+    float sx,
+    float sy,
+    thread float& xx_sum,
+    thread float& yy_sum,
+    thread T& xy_sum) {
+  Accumulator<float> xx, yy;
+  Accumulator<T> xy;
+  for (uint start = 0; start < m; start += block_rows) {
+    float pp = 0, qq = 0;
+    T pq = T(0);
+    for (uint i = start + lane; i < min(m, start + block_rows);
+         i += simd_width) {
+      T x = p[i] * T(sx), y = q[i] * T(sy);
+      pp += abs2(x);
+      qq += abs2(y);
+      pq += conj(x) * y;
+    }
+    xx.add(pp);
+    yy.add(qq);
+    xy.add(pq);
+  }
+  xx_sum = simd_sum(xx.sum);
+  yy_sum = simd_sum(yy.sum);
+  xy_sum = sum_lanes(xy.sum);
+}
 
 template <typename Ptr, typename T>
 inline bool jacobi_pair(
@@ -123,31 +156,37 @@ inline bool jacobi_pair(
     thread T& s) {
   auto p = a + size_t(pair.x) * m;
   auto q = a + size_t(pair.y) * m;
-  Accumulator<float> xx, yy;
-  Accumulator<T> xy;
-  for (uint start = 0; start < m; start += block_rows) {
-    float pp = 0, qq = 0;
-    T pq = T(0);
-    for (uint i = start + lane; i < min(m, start + block_rows);
-         i += simd_width) {
-      T x = p[i], y = q[i];
-      pp += abs2(x);
-      qq += abs2(y);
-      pq += conj(x) * y;
-    }
-    xx.add(pp);
-    yy.add(qq);
-    xy.add(pq);
+  float pp, qq;
+  T pq;
+  column_products(p, q, m, lane, 1, 1, pp, qq, pq);
+  float sx = pp < small_norm * small_norm ? lift : 1;
+  float sy = qq < small_norm * small_norm ? lift : 1;
+  if (sx != 1 || sy != 1) {
+    // Scale each small column before computing its norm and dot product.
+    column_products(p, q, m, lane, sx, sy, pp, qq, pq);
   }
-  float pp = simd_sum(xx.sum);
-  float qq = simd_sum(yy.sum);
-  T pq = sum_lanes(xy.sum);
   float off = magnitude(pq);
-  float norm = precise::sqrt(pp) * precise::sqrt(qq);
-  if (min(pp, qq) <= min_norm * min_norm || off <= 4 * eps * norm) {
+  float xnorm = precise::sqrt(pp), ynorm = precise::sqrt(qq);
+  if (xnorm <= min_norm * sx || ynorm <= min_norm * sy ||
+      off <= 4 * eps * xnorm * ynorm) {
     return false;
   }
-  float delta = (qq - pp) * 0.5f;
+  // Express the diagonal difference in the same scale as the dot product.
+  float delta = (qq * (sx / sy) - pp * (sy / sx)) * 0.5f;
+  if (off < abs(delta) * (FLT_MIN / eps)) {
+    // A tiny sine can flush to zero before it multiplies the larger column.
+    T scaled = pq * T((0.5f * lift) / delta);
+    for (uint i = lane; i < m; i += simd_width) {
+      if (delta > 0) {
+        p[i] = p[i] - conj(scaled) * (q[i] * T(1 / lift));
+      } else {
+        q[i] = q[i] + scaled * (p[i] * T(1 / lift));
+      }
+    }
+    c = 1;
+    s = scaled * T(1 / lift);
+    return true;
+  }
   float t = copysign(off, delta) / (abs(delta) + ::hypot(delta, off));
   c = precise::rsqrt(1 + t * t);
   s = pq * T(c * t / off);
@@ -167,15 +206,18 @@ inline float column_norm(Ptr a, uint m, uint lane) {
     acc.add(part);
   }
   float norm = precise::sqrt(simd_sum(acc.sum));
-  // If the squares underflowed, lift even FLT_MIN to 2^-62 before squaring.
-  if (norm == 0) {
+  // Small entries can underflow even if the largest square is nonzero.
+  if (norm < small_norm) {
     float scaled = 0;
     for (uint i = lane; i < m; i += simd_width) {
-      scaled += abs2(a[i] * T(0x1p64f));
+      scaled += abs2(a[i] * T(lift));
     }
-    norm = precise::sqrt(simd_sum(scaled)) * 0x1p-64f;
+    norm = precise::sqrt(simd_sum(scaled)) / lift;
   }
-  if (ComputeUV && norm > min_norm) {
+  if (norm <= min_norm) {
+    return 0;
+  }
+  if constexpr (ComputeUV) {
     for (uint i = lane; i < m; i += simd_width) {
       a[i] = a[i] * T(1 / norm);
     }
@@ -226,7 +268,7 @@ inline void sort_columns(
 template <typename Norms, typename Order>
 inline uint count_vectors(Norms sigma, Order order, uint n) {
   uint rank = 0;
-  while (rank < n && sigma[order[rank]] > min_norm) {
+  while (rank < n && sigma[order[rank]] > 0) {
     ++rank;
   }
   return rank;
@@ -295,6 +337,56 @@ inline void complete_basis(
   }
 }
 
+template <typename T, bool ComputeUV, typename Matrix>
+inline bool jacobi_sweeps(
+    Matrix a,
+    device T* right,
+    Params params,
+    bool stage_v,
+    threadgroup float* partial,
+    uint lane,
+    uint group,
+    uint groups) {
+  const uint m = params.m, n = params.n;
+  constexpr bool device_work = is_same_v<Matrix, device T*>;
+  uint even = n + (n & 1);
+  for (uint sweep = 0; sweep < max_sweeps; ++sweep) {
+    bool changed = false;
+    for (uint round = 0; round < even - 1; ++round) {
+      for (uint k = group; k < even / 2; k += groups) {
+        uint2 pair = column_pair(even, k, round);
+        float c;
+        T s;
+        if (any(pair >= n) || !jacobi_pair(a, m, pair, lane, c, s)) {
+          continue;
+        }
+        changed = true;
+        if constexpr (ComputeUV) {
+          if (stage_v) {
+            rotate_columns(a + m * m, n, pair, c, s, lane);
+          } else {
+            rotate_columns(right, n, pair, c, s, lane);
+          }
+        }
+      }
+      if (!device_work && (!ComputeUV || stage_v)) {
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+      } else {
+        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
+      }
+    }
+    if (lane == 0) {
+      partial[group] = changed;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (!simd_any(lane < groups && partial[lane] != 0)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 template <typename T, bool ComputeUV>
 [[kernel]] void svd_jacobi(
     device const T* in [[buffer(0)]],
@@ -333,43 +425,9 @@ template <typename T, bool ComputeUV>
   }
   threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
 
-  uint even = n + (n & 1);
-  uint sweep = exponent == INT_MAX ? max_sweeps : 0;
-  for (; sweep < max_sweeps; ++sweep) {
-    bool changed = false;
-    for (uint round = 0; round < even - 1; ++round) {
-      for (uint k = group; k < even / 2; k += groups) {
-        uint2 pair = column_pair(even, k, round);
-        float c;
-        T s;
-        if (any(pair >= n) || !jacobi_pair(a, m, pair, lane, c, s)) {
-          continue;
-        }
-        changed = true;
-        if constexpr (ComputeUV) {
-          if (stage_v) {
-            rotate_columns(a + m * m, n, pair, c, s, lane);
-          } else {
-            rotate_columns(right, n, pair, c, s, lane);
-          }
-        }
-      }
-      if (!ComputeUV || stage_v) {
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-      } else {
-        threadgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device);
-      }
-    }
-    if (lane == 0) {
-      partial[group] = changed;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    if (!simd_any(lane < groups && partial[lane] != 0)) {
-      break;
-    }
-  }
-
-  if (sweep == max_sweeps) {
+  if (exponent == INT_MAX ||
+      !jacobi_sweeps<T, ComputeUV>(
+          a, right, params, stage_v, partial, lane, group, groups)) {
     failed_svd<T, ComputeUV>(values, left, right, params, tid, threads);
     return;
   }
@@ -478,7 +536,7 @@ template <typename T, bool ComputeUV>
     constant Params& params [[buffer(0)]],
     device State* state [[buffer(1)]],
     device T* a [[buffer(2)]],
-    device const T* v [[buffer(3)]],
+    device T* v [[buffer(3)]],
     device float* sigma [[buffer(4)]],
     device uint* order [[buffer(5)]],
     device float* values [[buffer(6)]],
@@ -502,9 +560,16 @@ template <typename T, bool ComputeUV>
     right += batch * n * n;
     v += batch * n * n;
   }
-  if (status.exponent == INT_MAX ||
+  // Finish slow matrices locally without scheduling more rounds for the batch.
+  threadgroup float partial[simd_width];
+  bool valid = status.exponent != INT_MAX;
+  if (valid &&
       atomic_load_explicit(&status.last_sweep, memory_order_relaxed) ==
           max_sweeps) {
+    valid = jacobi_sweeps<T, ComputeUV>(
+        a, v, params, false, partial, lane, group, groups);
+  }
+  if (!valid) {
     if (tid == 0) {
       status.rank = UINT_MAX;
     }
