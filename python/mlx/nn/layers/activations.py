@@ -168,8 +168,10 @@ def gelu(x) -> mx.array:
     See also :func:`gelu_approx` and :func:`gelu_fast_approx` for faster
     approximations.
     """
-    return x * (1 + mx.erf(x / math.sqrt(2))) / 2
-
+    # erf returns the array's own type, so in half precision 1 + erf cancels to
+    # exactly 0 in the negative tail. Do the arithmetic in float32 to prevent it.
+    t = x.astype(mx.float32)
+    return (t * (1 + mx.erf(t / math.sqrt(2))) / 2).astype(x.dtype)
 
 @partial(mx.compile, shapeless=True)
 def gelu_approx(x):
