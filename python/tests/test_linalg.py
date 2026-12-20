@@ -571,6 +571,12 @@ class TestLinalg(mlx_tests.MLXTestCase):
         a = a.view(np.complex64).reshape(256, 256)
         check(mx.array(a * np.geomspace(1, 1e-35, 256, dtype=np.float32)[:, None]))
 
+        # Small correlations shift one singular value by (n - 1) * c.
+        for n, dtype, c in [(89, np.float32, 2e-7), (128, np.complex64, -5e-8)]:
+            a = np.full((n, n), c, dtype=dtype)
+            np.fill_diagonal(a, 1)
+            check(mx.array(a))
+
         # Close singular values stress the product used to recover the vectors.
         a = np.eye(1024) + 1e-3 * np.eye(1024, k=1)
         _, _, vh = mx.linalg.svd(mx.array(a), stream=mx.gpu)
@@ -618,6 +624,17 @@ class TestLinalg(mlx_tests.MLXTestCase):
         for x, scale in [(a, 1e-38), (a, 1e38), (b, 1)]:
             u, s, vh = full(x * scale)
             assert_allclose((u * (s / scale)) @ vh, x, rtol=1e-6)
+
+        # The two smaller singular values are subnormal at the first scale.
+        a = np.array(
+            [[1.5, 1, 0, 0], [1, 1.5, 0, 0], [0, 0, 1.25, 1], [0, 0, 1, 1.25]],
+            dtype=np.float32,
+        )
+        scales = np.array([2.0**-126, 2.0**-130, 1], dtype=np.float32)
+        x = mx.array(a * scales[:, None, None])
+        for order, expected in [(2, 2.5), (-2, 0.25), ("nuc", 5.5)]:
+            norm = mx.linalg.norm(x, ord=order, axis=(-2, -1), stream=mx.gpu)
+            assert_allclose(norm, expected * scales, rtol=1e-6)
 
         a = np.zeros((2**18, 2), dtype=np.float32)
         a[0, 0], a[1:, 1] = 1, 1e-30

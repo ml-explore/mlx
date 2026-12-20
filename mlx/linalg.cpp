@@ -133,8 +133,13 @@ inline array matrix_norm(
         ? moveaxis(moveaxis(a, row_axis, -1, s), col_axis, -1, s)
         : moveaxis(moveaxis(a, col_axis, -1, s), row_axis, -2, s);
     a_matrix = svd(a_matrix, false, s).at(0);
-    a_matrix = (ord == 2.0) ? max(a_matrix, -1, false, s)
-                            : min(a_matrix, -1, false, s);
+    // SVD sorts the values. Metal comparisons flush subnormals to zero.
+    if (to_stream(s).device == Device::gpu && a_matrix.size() > 0) {
+      a_matrix = take(a_matrix, ord == 2.0 ? 0 : -1, -1, s);
+    } else {
+      a_matrix = (ord == 2.0) ? max(a_matrix, -1, false, s)
+                              : min(a_matrix, -1, false, s);
+    }
     if (keepdims) {
       std::vector<int> sorted_axes = (row_axis < col_axis)
           ? std::vector<int>{row_axis, col_axis}
@@ -147,6 +152,32 @@ inline array matrix_norm(
     msg << "[linalg::norm] Invalid ord " << ord << " for matrix norm.";
     throw std::invalid_argument(msg.str());
   }
+}
+
+inline array sum_singular_values(const array& values, StreamOrDevice s) {
+  auto total = sum(values, -1, false, s);
+  if (to_stream(s).device == Device::cpu || values.shape(-1) < 2) {
+    return total;
+  }
+
+  // Metal flushes subnormals. Sum in units of the smallest normal float.
+  auto unit = array(0x1p-126f);
+  auto mantissa = astype(view(values, uint32, s), float32, s);
+  auto scaled = where(
+      less(values, unit, s),
+      multiply(mantissa, array(0x1p-23f), s),
+      multiply(values, array(0x1p126f), s),
+      s);
+  auto norm = sum(scaled, -1, false, s);
+
+  // Write a subnormal result directly. Use the original sum on overflow.
+  auto bits = multiply(minimum(norm, array(1.f), s), array(0x1p23f), s);
+  auto result = where(
+      less(norm, array(1.f), s),
+      view(astype(bits, uint32, s), float32, s),
+      multiply(norm, unit, s),
+      s);
+  return where(isposinf(norm, s), total, result, s);
 }
 
 inline array matrix_norm(
@@ -163,7 +194,7 @@ inline array matrix_norm(
     auto a_matrix = (row_axis > col_axis)
         ? moveaxis(moveaxis(a, row_axis, -1, s), col_axis, -1, s)
         : moveaxis(moveaxis(a, col_axis, -1, s), row_axis, -2, s);
-    a_matrix = sum(svd(a_matrix, false, s).at(0), -1, false, s);
+    a_matrix = sum_singular_values(svd(a_matrix, false, s).at(0), s);
     if (keepdims) {
       std::vector<int> sorted_axes = (row_axis < col_axis)
           ? std::vector<int>{row_axis, col_axis}

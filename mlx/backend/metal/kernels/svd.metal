@@ -50,7 +50,8 @@ inline float4 products(Ptr p, Ptr q, uint m, uint lane, float sx, float sy) {
 
 template <typename T, bool UV, typename Ptr>
 inline bool jacobi_pair(
-    Ptr a, device T* v, Params params, uint k, uint round, uint lane) {
+    Ptr a, device T* v, Params params,
+    uint k, uint round, uint lane, bool first_sweep) {
   const uint m = params.m, n = params.n;
   // Hold column zero fixed and cycle the remaining columns.
   uint cycle = n + (n & 1) - 1;
@@ -75,8 +76,11 @@ inline bool jacobi_pair(
   }
   float off = abs(pq);
   float xnorm = precise::sqrt(gram.x), ynorm = precise::sqrt(gram.y);
+  // Small correlations can add across columns on the first sweep.
+  // Later sweeps must tolerate roundoff in the dot products.
+  float tol = first_sweep ? eps * rsqrt(float(n)) : 4 * eps;
   if (xnorm < min_norm * sx || ynorm < min_norm * sy ||
-      off <= 4 * eps * xnorm * ynorm) {
+      off <= tol * xnorm * ynorm) {
     return false;
   }
   float delta = (gram.y * (sx / sy) - gram.x * (sy / sx)) * 0.5f;
@@ -170,7 +174,7 @@ kernel void svd_rotate(
     left += b * params.m * params.m;
   }
   a += b * params.m * n;
-  if (jacobi_pair<T, UV>(a, left, params, gid.x, round, lane) &&
+  if (jacobi_pair<T, UV>(a, left, params, gid.x, round, lane, sweep == 0) &&
       lane == 0 && last == sweep) {
     atomic_store_explicit(&status.last_sweep, sweep + 1, memory_order_relaxed);
   }
@@ -264,10 +268,12 @@ kernel void svd_jacobi(
   if (exponent != INT_MAX && !converged) {
     uint even = n + (n & 1);
     for (uint sweep = 0; sweep < max_sweeps; ++sweep) {
+      bool first_sweep = Local && sweep == 0;
       bool changed = false;
       for (uint round = 0; round < even - 1; ++round) {
         for (uint k = group; k < even / 2; k += groups) {
-          changed |= jacobi_pair<T, UV>(a, left, params, k, round, lane);
+          changed |= jacobi_pair<T, UV>(
+              a, left, params, k, round, lane, first_sweep);
         }
         threadgroup_barrier(fence);
       }
