@@ -149,4 +149,63 @@ void QRF::eval_gpu(
   }
 }
 
+void Cholesky::eval_gpu(const std::vector<array>& inputs, array& out) {
+  auto& s = stream();
+  const auto& a = inputs[0];
+  copy_gpu(
+      a,
+      out,
+      a.flags().row_contiguous ? CopyType::Vector : CopyType::General,
+      s);
+  if (out.size() == 0) {
+    return;
+  }
+
+  auto& d = metal::device(s.device);
+  auto& enc = metal::get_command_encoder(s);
+  constexpr int block = 32;
+  constexpr int panel = 8 * block;
+  const int n = a.shape(-1);
+  const size_t batch = a.size() / n / n;
+  auto diag = d.get_kernel(upper_ ? "cholesky_diag_u" : "cholesky_diag_l");
+  auto solve = d.get_kernel(upper_ ? "cholesky_solve_u" : "cholesky_solve_l");
+  auto update_name = upper_ ? "cholesky_update_u" : "cholesky_update_l";
+#ifdef MLX_METAL_HAS_MPP
+  // MPP kernels can fail to compile on macOS VMs without Apple7 support.
+  // https://github.com/pytorch/pytorch/issues/196582
+  if (d.mtl_device()->supportsFamily(MTL::GPUFamilyApple7)) {
+    update_name = upper_ ? "cholesky_update_mpp_u" : "cholesky_update_mpp_l";
+  }
+#endif
+  auto update = n > block ? d.get_kernel(update_name) : nullptr;
+  auto dispatch = [&](auto kernel, size_t x, size_t y) {
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_output_array(out, 0);
+    enc.dispatch_threadgroups({x, y, batch}, {block, 1, 1});
+  };
+  enc.set_bytes(n, 1);
+  for (int k = 0; k < n; k += block) {
+    enc.set_bytes(k, 2);
+    dispatch(diag, 1, 1);
+    const int next = k + block;
+    if (next >= n) {
+      break;
+    }
+    const size_t tiles = ceildiv(n - next, block);
+    dispatch(solve, tiles, 1);
+
+    // Update only the current panel until it is complete. Apply the whole
+    // panel to the trailing triangle in one pass.
+    const int start = k / panel * panel;
+    const int end = std::min(start + panel, n);
+    if (next < end) {
+      enc.set_bytes(k, 3);
+      dispatch(update, ceildiv(end - next, block), tiles);
+    } else {
+      enc.set_bytes(start, 3);
+      dispatch(update, tiles, tiles);
+    }
+  }
+}
+
 } // namespace mlx::core
