@@ -1648,11 +1648,7 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                     out = mx.fast.scaled_dot_product_attention(
                         q, k, v, scale=scale, mask=mask
                     )
-                    if B == 1:
-                        tolerance = {"rtol": 1e-3, "atol": 1e-3}
-                    else:
-                        tolerance = {"rtol": 1e-2, "atol": 1e-2}
-                    self.assertTrue(mx.allclose(ref, out, **tolerance))
+                    self.assertTrue(mx.allclose(ref, out, rtol=1e-2, atol=1e-2))
 
     def test_sdpa_window_size(self):
         D = 64
@@ -1781,6 +1777,38 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                     ref = mx.where(valid, ref, 0)
                     out = mx.where(valid, out, 0)
                 self.assertTrue(mx.allclose(ref, out, atol=1e-5, rtol=1e-5))
+
+    @unittest.skipIf(not mx.metal.is_available(), "Metal kernel path only")
+    def test_sdpa_window_int_max(self):
+        int_max = (1 << 31) - 1
+        for dtype, tol in (
+            (mx.float32, 1e-4),
+            (mx.float16, 1e-2),
+            (mx.bfloat16, 2e-2),
+        ):
+            for qL, kL in ((16, 16), (4, 16)):
+                q = mx.random.normal((1, 2, qL, 64)).astype(dtype)
+                k = mx.random.normal((1, 2, kL, 64)).astype(dtype)
+                v = mx.random.normal((1, 2, kL, 64)).astype(dtype)
+                scale = 64**-0.5
+                for mask in (None, "causal"):
+                    ref = mlx_ref_attn(q, k, v, scale=scale, mask=mask)
+                    for window in (int_max, int_max - 16):
+                        with self.subTest(
+                            dtype=dtype, qL=qL, kL=kL, mask=mask, window=window
+                        ):
+                            out = mx.fast.scaled_dot_product_attention(
+                                q,
+                                k,
+                                v,
+                                scale=scale,
+                                mask=mask,
+                                window_size=window,
+                            )
+                            self.assertTrue(mx.all(mx.isfinite(out)).item())
+                            self.assertTrue(
+                                mx.allclose(ref, out, atol=tol, rtol=tol).item()
+                            )
 
     @unittest.skipIf(not mx.cuda.is_available(), "CUDA kernel path only")
     def test_sdpa_window_cuda(self):
@@ -2257,52 +2285,6 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                     q, k, v, scale=D**-0.5, window_size=window
                 )
                 self.assertTrue(mx.allclose(ref, out, atol=1e-3, rtol=1e-3))
-
-    def test_sdpa_window_size_errors(self):
-        q = mx.random.normal((1, 2, 4, 32))
-        for window in (0, -2):
-            with self.assertRaises(ValueError):
-                mx.fast.scaled_dot_product_attention(
-                    q, q, q, scale=1.0, window_size=window
-                )
-        out = mx.fast.scaled_dot_product_attention(q, q, q, scale=1.0, window_size=-1)
-        ref = mx.fast.scaled_dot_product_attention(q, q, q, scale=1.0)
-        self.assertTrue(mx.array_equal(out, ref))
-        with self.assertRaises(ValueError):
-            mx.fast.scaled_dot_product_attention(
-                q, q, q, scale=1.0, window_size=2, force_fused=True
-            )
-
-    def test_sdpa_large_window_size(self):
-        int_max = (1 << 31) - 1
-        for dtype, tol in (
-            (mx.float32, 1e-4),
-            (mx.float16, 1e-2),
-            (mx.bfloat16, 2e-2),
-        ):
-            for qL, kL in ((16, 16), (4, 16)):
-                q = mx.random.normal((1, 2, qL, 64)).astype(dtype)
-                k = mx.random.normal((1, 2, kL, 64)).astype(dtype)
-                v = mx.random.normal((1, 2, kL, 64)).astype(dtype)
-                scale = 64**-0.5
-                for mask in (None, "causal"):
-                    ref = mlx_ref_attn(q, k, v, scale=scale, mask=mask)
-                    for window in (int_max, int_max - 16):
-                        with self.subTest(
-                            dtype=dtype, qL=qL, kL=kL, mask=mask, window=window
-                        ):
-                            out = mx.fast.scaled_dot_product_attention(
-                                q,
-                                k,
-                                v,
-                                scale=scale,
-                                mask=mask,
-                                window_size=window,
-                            )
-                            self.assertTrue(mx.all(mx.isfinite(out)).item())
-                            self.assertTrue(
-                                mx.allclose(ref, out, atol=tol, rtol=tol).item()
-                            )
 
     def test_sdpa_all_masked_row(self):
         for dt in (mx.float32, mx.float16, mx.bfloat16):

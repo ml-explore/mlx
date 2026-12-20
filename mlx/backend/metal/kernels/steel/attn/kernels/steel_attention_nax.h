@@ -208,15 +208,15 @@ template <
 
     kb_min_causal = (q_min / BK);
   } else if (has_window) {
-    int64_t k_max = int64_t(q_max) + int64_t(window_size) - 1;
+    int64_t k_max = int64_t(q_max) + window_size - 1;
     int64_t kb_lim_64 = (k_max + BK - 1) / BK;
-    kb_lim = int(min(int64_t(params->NK), kb_lim_64));
+    kb_lim = min(int64_t(params->NK), kb_lim_64);
   }
 
   if (has_window) {
     // The smallest k this block attends to is decided by the window
-    int64_t k_min = max(int64_t(0), int64_t(q_min) - int64_t(window_size) + 1);
-    kb_start = int(k_min / BK);
+    int k_min = max(0, q_min - window_size + 1);
+    kb_start = k_min / BK;
 
     // Move the K and V pointers to the first key block
     K += kb_start * BK * params->K_strides[2];
@@ -224,12 +224,11 @@ template <
 
     // All queries in the block [q_min, q_max) attend to
     // keys [common_k_min, common_k_max)
-    int64_t common_k_min =
-        max(int64_t(0), int64_t(q_max) - int64_t(window_size));
+    int common_k_min = max(0, q_max - window_size);
     int64_t common_k_max =
-        min(int64_t(params->NK) * BK, int64_t(q_min) + int64_t(window_size));
-    kb_win_lo = int((common_k_min + BK - 1) / BK);
-    kb_win_hi = int(common_k_max / BK);
+        min(int64_t(params->NK) * BK, int64_t(q_min) + window_size);
+    kb_win_lo = (common_k_min + BK - 1) / BK;
+    kb_win_hi = common_k_max / BK;
   }
 
   const bool is_last_bq = int(tid.x) == (params->NQ_aligned);
@@ -702,15 +701,15 @@ template <
 
     kb_min_causal = (q_min / BK);
   } else if (has_window) {
-    int64_t k_max = int64_t(q_max) + int64_t(window_size) - 1;
+    int64_t k_max = int64_t(q_max) + window_size - 1;
     int64_t kb_lim_64 = (k_max + BK - 1) / BK;
-    kb_lim = int(min(int64_t(params->NK), kb_lim_64));
+    kb_lim = min(int64_t(params->NK), kb_lim_64);
   }
 
   if (has_window) {
     // The smallest k this block attends to is decided by the window
-    int64_t k_min = max(int64_t(0), int64_t(q_min) - int64_t(window_size) + 1);
-    kb_start = int(k_min / BK);
+    int k_min = max(0, q_min - window_size + 1);
+    kb_start = k_min / BK;
 
     // Move the K and V pointers to the first key block
     K += kb_start * BK * params->K_strides[2];
@@ -718,12 +717,11 @@ template <
 
     // All queries in the block [q_min, q_max) attend to
     // keys [common_k_min, common_k_max)
-    int64_t common_k_min =
-        max(int64_t(0), int64_t(q_max) - int64_t(window_size));
+    int common_k_min = max(0, q_max - window_size);
     int64_t common_k_max =
-        min(int64_t(params->NK) * BK, int64_t(q_min) + int64_t(window_size));
-    kb_win_lo = int((common_k_min + BK - 1) / BK);
-    kb_win_hi = int(common_k_max / BK);
+        min(int64_t(params->NK) * BK, int64_t(q_min) + window_size);
+    kb_win_lo = (common_k_min + BK - 1) / BK;
+    kb_win_hi = common_k_max / BK;
   }
 
   const bool is_last_q = int(tid.x) == (params->NQ_aligned);
