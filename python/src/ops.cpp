@@ -2641,8 +2641,9 @@ void init_ops(nb::module_& m) {
          bool keepdims,
          std::optional<mx::Dtype> dtype,
          mx::StreamOrDevice s) {
-        auto x = dtype ? mx::astype(a, *dtype, s) : a;
-        return mx::sum(x, get_reduce_axes(axis, x.ndim()), keepdims, s);
+        auto axes = get_reduce_axes(axis, a.ndim());
+        return dtype ? mx::sum(a, axes, keepdims, *dtype, s)
+                     : mx::sum(a, axes, keepdims, s);
       },
       "array"_a,
       "axis"_a = nb::none(),
@@ -2662,8 +2663,8 @@ void init_ops(nb::module_& m) {
               to reducing over the entire array.
             keepdims (bool, optional): Keep reduced axes as
               singleton dimensions, defaults to `False`.
-            dtype (Dtype, optional): Cast the input to this type
-              before reduction.
+            dtype (Dtype, optional): Specifies the data type of the output.
+              The input is cast to this type before reduction.
 
         Returns:
             array: The output array with the corresponding axes reduced.
@@ -2710,8 +2711,9 @@ void init_ops(nb::module_& m) {
          bool keepdims,
          std::optional<mx::Dtype> dtype,
          mx::StreamOrDevice s) {
-        auto x = dtype ? mx::astype(a, *dtype, s) : a;
-        return mx::prod(x, get_reduce_axes(axis, x.ndim()), keepdims, s);
+        auto axes = get_reduce_axes(axis, a.ndim());
+        return dtype ? mx::prod(a, axes, keepdims, *dtype, s)
+                     : mx::prod(a, axes, keepdims, s);
       },
       nb::arg(),
       "axis"_a = nb::none(),
@@ -2722,7 +2724,7 @@ void init_ops(nb::module_& m) {
       nb::sig(
           "def prod(a: array, /, axis: None | int | Sequence[int] = None, keepdims: bool = False, *, dtype: Dtype | None = None, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
-        Compute the product over the given axes.
+        A product reduction over the given axes.
 
         Args:
             a (array): Input array.
@@ -2731,8 +2733,8 @@ void init_ops(nb::module_& m) {
               to reducing over the entire array.
             keepdims (bool, optional): Keep reduced axes as
               singleton dimensions, defaults to `False`.
-            dtype (Dtype, optional): Cast the input to this type
-              before reduction.
+            dtype (Dtype, optional): Specifies the data type of the output.
+              The input is cast to this type before reduction.
 
         Returns:
             array: The output array with the corresponding axes reduced.

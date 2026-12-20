@@ -624,12 +624,23 @@ MLX_API array
 any(const array& a, int axis, bool keepdims = false, StreamOrDevice s = {});
 
 /** Sums the elements of an array. */
+MLX_API array
+sum(const array& a, bool keepdims, Dtype dtype, StreamOrDevice s = {});
 MLX_API array sum(const array& a, bool keepdims, StreamOrDevice s = {});
 inline array sum(const array& a, StreamOrDevice s = {}) {
   return sum(a, false, to_stream(s));
 }
+inline array sum(const array& a, Dtype dtype, StreamOrDevice s = {}) {
+  return sum(a, false, dtype, s);
+}
 
 /** Sums the elements of an array along the given axes. */
+MLX_API array
+sum(const array& a,
+    const std::vector<int>& axes,
+    bool keepdims,
+    Dtype dtype,
+    StreamOrDevice s = {});
 MLX_API array
 sum(const array& a,
     const std::vector<int>& axes,
@@ -637,6 +648,14 @@ sum(const array& a,
     StreamOrDevice s = {});
 
 /** Sums the elements of an array along the given axis. */
+inline array sum(
+    const array& a,
+    int axis,
+    bool keepdims,
+    Dtype dtype,
+    StreamOrDevice s = {}) {
+  return sum(a, std::vector<int>{axis}, keepdims, dtype, s);
+}
 MLX_API array
 sum(const array& a, int axis, bool keepdims = false, StreamOrDevice s = {});
 
@@ -741,12 +760,23 @@ std(const array& a,
     StreamOrDevice s = {});
 
 /** The product of all elements of the array. */
+MLX_API array
+prod(const array& a, bool keepdims, Dtype dtype, StreamOrDevice s = {});
 MLX_API array prod(const array& a, bool keepdims, StreamOrDevice s = {});
 inline array prod(const array& a, StreamOrDevice s = {}) {
   return prod(a, false, to_stream(s));
 }
+inline array prod(const array& a, Dtype dtype, StreamOrDevice s = {}) {
+  return prod(a, false, dtype, s);
+}
 
 /** The product of the elements of an array along the given axes. */
+MLX_API array prod(
+    const array& a,
+    const std::vector<int>& axes,
+    bool keepdims,
+    Dtype dtype,
+    StreamOrDevice s = {});
 MLX_API array prod(
     const array& a,
     const std::vector<int>& axes,
@@ -754,6 +784,14 @@ MLX_API array prod(
     StreamOrDevice s = {});
 
 /** The product of the elements of an array along the given axis. */
+inline array prod(
+    const array& a,
+    int axis,
+    bool keepdims,
+    Dtype dtype,
+    StreamOrDevice s = {}) {
+  return prod(a, std::vector<int>{axis}, keepdims, dtype, s);
+}
 MLX_API array
 prod(const array& a, int axis, bool keepdims = false, StreamOrDevice s = {});
 

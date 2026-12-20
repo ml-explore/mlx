@@ -153,10 +153,6 @@ array_api_tests/test_statistical_functions.py::test_var
 array_api_tests/test_statistical_functions.py::test_cumulative_sum
 ### Missing argument `include_initial` and does not promote uint8 results to uint32
 array_api_tests/test_statistical_functions.py::test_cumulative_prod
-### Scalar booleans and 8- or 16-bit integers are not promoted.
-array_api_tests/test_statistical_functions.py::test_prod
-### Scalar booleans and 8- or 16-bit integers are not promoted.
-array_api_tests/test_statistical_functions.py::test_sum
 
 # test_manipulation_functions.py
 ## Missing arguments

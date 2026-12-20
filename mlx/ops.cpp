@@ -2308,41 +2308,79 @@ array any(
   return any(a, std::vector<int>{axis}, keepdims, s);
 }
 
-array sum(const array& a, bool keepdims, StreamOrDevice s /* = {}*/) {
+namespace {
+
+std::vector<int> all_axes(const array& a) {
   std::vector<int> axes(a.ndim());
   std::iota(axes.begin(), axes.end(), 0);
-  return sum(a, axes, keepdims, s);
+  return axes;
+}
+
+array sum_or_prod(
+    const array& a,
+    const std::vector<int>& axes,
+    bool keepdims,
+    std::optional<Dtype> dtype,
+    Reduce::ReduceType op,
+    StreamOrDevice s) {
+  if (dtype == bool_) {
+    return op == Reduce::Sum ? any(a, axes, keepdims, s)
+                             : all(a, axes, keepdims, s);
+  }
+
+  auto x = dtype ? astype(a, *dtype, s) : a;
+  auto out_type = x.dtype();
+  if (out_type == bool_ || out_type == int8 || out_type == int16) {
+    out_type = int32;
+  } else if (out_type == uint8 || out_type == uint16) {
+    out_type = uint32;
+  }
+
+  auto [out_shape, sorted_axes, is_noop] =
+      compute_reduce_shape(axes, x.shape());
+  auto out = is_noop
+      ? astype(x, dtype.value_or(out_type), s)
+      : array(
+            std::move(out_shape),
+            out_type,
+            std::make_shared<Reduce>(to_stream(s), op, sorted_axes),
+            {x});
+  if (!keepdims) {
+    out = squeeze(out, sorted_axes, s);
+  }
+  // The reduction kernels accumulate narrow integers in 32 bits.
+  return dtype && out.dtype() != *dtype ? astype(out, *dtype, s) : out;
+}
+
+} // namespace
+
+array sum(const array& a, bool keepdims, StreamOrDevice s /* = {} */) {
+  return sum(a, all_axes(a), keepdims, s);
+}
+
+array sum(
+    const array& a,
+    bool keepdims,
+    Dtype dtype,
+    StreamOrDevice s /* = {} */) {
+  return sum(a, all_axes(a), keepdims, dtype, s);
 }
 
 array sum(
     const array& a,
     const std::vector<int>& axes,
     bool keepdims /* = false */,
-    StreamOrDevice s /* = {}*/) {
-  if (axes.empty()) {
-    return a;
-  }
-  auto [out_shape, sorted_axes, is_noop] =
-      compute_reduce_shape(axes, a.shape());
-  Dtype out_type = a.dtype();
-  if (issubdtype(a.dtype(), signedinteger)) {
-    out_type = a.dtype().size() <= 4 ? int32 : int64;
-  } else if (issubdtype(a.dtype(), unsignedinteger)) {
-    out_type = a.dtype().size() <= 4 ? uint32 : uint64;
-  } else if (a.dtype() == bool_) {
-    out_type = int32;
-  }
-  auto out = (is_noop)
-      ? astype(a, out_type, s)
-      : array(
-            std::move(out_shape),
-            out_type,
-            std::make_shared<Reduce>(to_stream(s), Reduce::Sum, sorted_axes),
-            {a});
-  if (!keepdims) {
-    out = squeeze(out, sorted_axes, s);
-  }
-  return out;
+    StreamOrDevice s /* = {} */) {
+  return sum_or_prod(a, axes, keepdims, std::nullopt, Reduce::Sum, s);
+}
+
+array sum(
+    const array& a,
+    const std::vector<int>& axes,
+    bool keepdims,
+    Dtype dtype,
+    StreamOrDevice s /* = {} */) {
+  return sum_or_prod(a, axes, keepdims, dtype, Reduce::Sum, s);
 }
 
 array sum(
@@ -2587,41 +2625,33 @@ array std(
   return std(a, std::vector<int>{axis}, keepdims, ddof, to_stream(s));
 }
 
-array prod(const array& a, bool keepdims, StreamOrDevice s /* = {}*/) {
-  std::vector<int> axes(a.ndim());
-  std::iota(axes.begin(), axes.end(), 0);
-  return prod(a, axes, keepdims, s);
+array prod(const array& a, bool keepdims, StreamOrDevice s /* = {} */) {
+  return prod(a, all_axes(a), keepdims, s);
+}
+
+array prod(
+    const array& a,
+    bool keepdims,
+    Dtype dtype,
+    StreamOrDevice s /* = {} */) {
+  return prod(a, all_axes(a), keepdims, dtype, s);
 }
 
 array prod(
     const array& a,
     const std::vector<int>& axes,
     bool keepdims /* = false */,
-    StreamOrDevice s /* = {}*/) {
-  if (axes.empty()) {
-    return a;
-  }
-  auto [out_shape, sorted_axes, is_noop] =
-      compute_reduce_shape(axes, a.shape());
-  Dtype out_type = a.dtype();
-  if (issubdtype(a.dtype(), signedinteger)) {
-    out_type = a.dtype().size() <= 4 ? int32 : int64;
-  } else if (issubdtype(a.dtype(), unsignedinteger)) {
-    out_type = a.dtype().size() <= 4 ? uint32 : uint64;
-  } else if (a.dtype() == bool_) {
-    out_type = int32;
-  }
-  auto out = (is_noop)
-      ? astype(a, out_type, s)
-      : array(
-            std::move(out_shape),
-            out_type,
-            std::make_shared<Reduce>(to_stream(s), Reduce::Prod, sorted_axes),
-            {a});
-  if (!keepdims) {
-    out = squeeze(out, sorted_axes, s);
-  }
-  return out;
+    StreamOrDevice s /* = {} */) {
+  return sum_or_prod(a, axes, keepdims, std::nullopt, Reduce::Prod, s);
+}
+
+array prod(
+    const array& a,
+    const std::vector<int>& axes,
+    bool keepdims,
+    Dtype dtype,
+    StreamOrDevice s /* = {} */) {
+  return sum_or_prod(a, axes, keepdims, dtype, Reduce::Prod, s);
 }
 
 array prod(
@@ -6745,13 +6775,14 @@ array diag(const array& a, int k /* = 0 */, StreamOrDevice s /* = {} */) {
   }
 }
 
-array trace(
+namespace {
+
+array trace_diagonal(
     const array& a,
     int offset,
     int axis1,
     int axis2,
-    Dtype dtype,
-    StreamOrDevice s /* = {} */) {
+    StreamOrDevice s) {
   int ndim = a.ndim();
   if (ndim < 2) {
     std::ostringstream msg;
@@ -6781,24 +6812,32 @@ array trace(
         "[trace] axis1 and axis2 cannot be the same axis");
   }
 
-  return sum(
-      astype(diagonal(a, offset, axis1, axis2, s), dtype, s),
-      /* axis = */ -1,
-      /* keepdims = */ false,
-      s);
+  return diagonal(a, offset, axis1, axis2, s);
 }
+
+} // namespace
+
+array trace(
+    const array& a,
+    int offset,
+    int axis1,
+    int axis2,
+    Dtype dtype,
+    StreamOrDevice s /* = {} */) {
+  return sum(trace_diagonal(a, offset, axis1, axis2, s), -1, false, dtype, s);
+}
+
 array trace(
     const array& a,
     int offset,
     int axis1,
     int axis2,
     StreamOrDevice s /* = {} */) {
-  auto dtype = a.dtype();
-  return trace(a, offset, axis1, axis2, dtype, s);
+  return sum(trace_diagonal(a, offset, axis1, axis2, s), -1, false, s);
 }
+
 array trace(const array& a, StreamOrDevice s /* = {} */) {
-  auto dtype = a.dtype();
-  return trace(a, 0, 0, 1, dtype, s);
+  return trace(a, 0, 0, 1, s);
 }
 
 std::vector<array> depends(
