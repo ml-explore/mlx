@@ -93,7 +93,6 @@ build_kernel(svd_bidiagonal svd.h ${STEEL_HEADERS})
 build_kernel(cholesky ${STEEL_HEADERS})
 if(MLX_METAL_HAS_MPP)
   build_kernel(cholesky_mpp)
-  build_kernel(svd_mpp svd.h)
 endif()
 
 set(STEEL_ATTN_HEADERS

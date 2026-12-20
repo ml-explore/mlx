@@ -3,16 +3,14 @@
 // Bidiagonal reduction and divide-and-conquer SVD for large matrices.
 
 #include "mlx/backend/metal/kernels/svd.h"
-#include "mlx/backend/metal/kernels/utils.h"
 #include "mlx/backend/metal/kernels/steel/gemm/mma.h"
 
 using namespace metal;
+using namespace mlx::steel;
 using namespace mlx::svd;
 
 kernel void svd_exponent(
-    device const float* in,
-    device int* exponent,
-    constant uint& size,
+    device const float* in, device int* exponent, constant uint& size,
     uint batch [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint threads [[threads_per_threadgroup]]) {
@@ -24,21 +22,18 @@ kernel void svd_exponent(
 }
 
 kernel void svd_prepare(
-    device const float* in,
-    device const int* exponent,
-    device float* a,
-    device float* basis,
-    constant uint4& dims,
+    device const float* in, device const int* exponent,
+    device float* a, device float* basis, constant uint4& dims,
     uint3 pos [[thread_position_in_grid]],
     uint3 grid [[threads_per_grid]]) {
   uint m = dims.x, n = dims.y;
   in += pos.z * dims.z * dims.w;
-  exponent += pos.z;
+  int e = exponent[pos.z];
   a += pos.z * reduction_size(m, n);
   uint2 src = dims.z < dims.w ? pos.yx : pos.xy;
   float x = 0;
-  if (src.x < dims.w && src.y < dims.z && *exponent != INT_MAX) {
-    x = scale_input(in[src.y * dims.w + src.x], *exponent) * band_scale;
+  if (src.x < dims.w && src.y < dims.z && e != INT_MAX) {
+    x = scale_input(in[src.y * dims.w + src.x], e) * band_scale;
   }
   // Offset adjacent columns by one cache line to spread strided row loads.
   uint pitch = m + simd_width;
@@ -57,9 +52,7 @@ kernel void svd_prepare(
 // and saves the leading entries for the next step.
 template <typename T, bool Reload>
 kernel void svd_transform(
-    device T* a,
-    device float* basis,
-    device float* bands,
+    device T* a, device float* basis, device float* bands,
     constant uint* args,
     uint tid [[thread_index_in_threadgroup]],
     uint2 group_size [[threads_per_threadgroup]],
@@ -70,16 +63,14 @@ kernel void svd_transform(
   constexpr bool row = width > 1;
   constexpr uint entries = row ? row_entries : column_entries;
   uint m = args[0], n = args[1], t = args[2], k = (t + 1) / 2;
-  uint gid = pos.x;
   a += pos.y * reduction_size(m, n) / width;
   bands += pos.y * 2 * n;
-  auto left_basis = basis + pos.y * m * n;
-  auto right_basis = basis + grid.y * m * n + pos.y * n * n;
+  auto right_basis = basis + (grid.y * m + pos.y * n) * n;
   uint len = row ? n : m;
   uint pitch = m + simd_width;
   uint stride = row ? pitch / width : 1;
   // The last column still needs a reflector when the matrix is tall.
-  uint col = row ? k / width + gid : min(k + 1 + gid, n - 1);
+  uint col = row ? k / width + pos.x : min(k + 1 + pos.x, n - 1);
   // Alternate two contiguous pivot vectors after the matrix.
   auto pivots = reinterpret_cast<device float*>(a) + n * pitch;
   auto pivot = pivots + (row ? m : 0);
@@ -88,12 +79,8 @@ kernel void svd_transform(
   auto update = pivots + m + n;
   float right = row ? 0 : right_basis[k * n + col];
   a += row ? col : col * pitch;
-  auto load = [&](uint r) {
-    T value = a[r * stride];
-    if constexpr (!row) {
-      value = fma(-update[r], right, value);
-    }
-    return value;
+  auto load = [&](uint r) -> T {
+    return row ? a[r * stride] : fma(-update[r], right, a[r]);
   };
   // Long reflectors need a second read after the reduction.
   uint count = Reload ? (len - k + threads - 1) / threads : entries;
@@ -151,7 +138,7 @@ kernel void svd_transform(
   }
   float norm = beta == 0 ? 0 : precise::rsqrt(beta * (beta - alpha));
   dot = fma(dots[simd_width], alpha - beta, dot) * norm;
-  auto v = (row ? right_basis : left_basis) + k * len;
+  auto v = (row ? right_basis : basis + pos.y * m * n) + k * len;
   for (uint i = 0; i < count; i++) {
     uint r = k + tid + i * threads;
     if (r < len) {
@@ -164,7 +151,7 @@ kernel void svd_transform(
       if (i == 0) {
         first = value;
       }
-      if (gid == 0) {
+      if (pos.x == 0) {
         v[r] = y;
       }
     }
@@ -174,15 +161,16 @@ kernel void svd_transform(
     if constexpr (row) {
       reinterpret_cast<device T*>(update)[col] = dot;
     }
-    if (gid == 0) {
+    if (pos.x == 0) {
       bands[t] = beta / factor;
     }
   }
 }
+using RowVector = vec<float, row_width>;
 instantiate_kernel("svd_columns", svd_transform, float, false);
-instantiate_kernel("svd_rows", svd_transform, float4, false);
+instantiate_kernel("svd_rows", svd_transform, RowVector, false);
 instantiate_kernel("svd_columns_long", svd_transform, float, true);
-instantiate_kernel("svd_rows_long", svd_transform, float4, true);
+instantiate_kernel("svd_rows_long", svd_transform, RowVector, true);
 
 // Split the bidiagonal at row k. In the child singular bases the matrix is
 // diag(d) + eₖ zᵀ, with d[k] = 0. Its Gram matrix is diag(d²) + zzᵀ.
@@ -191,20 +179,14 @@ inline float square_diff(float a, float b) {
 }
 
 kernel void svd_poles(
-    device const float* b,
-    device const float* v,
-    device Pole* f,
-    constant uint2& args,
+    device const float* b, device const float* v,
+    device Pole* f, constant uint2& args,
     uint2 pos [[thread_position_in_grid]]) {
-  uint n = args.x, h = args.y;
-  uint j = pos.x;
+  uint n = args.x, h = args.y, j = pos.x;
   b += pos.y * 2 * n;
   v += pos.y * n * n;
   f += pos.y * n;
   uint k = j / h * h + h / 2 - 1;
-  if (k + 1 >= n) {
-    return;
-  }
   // Only the last leaf is square. Other leaves have one zero singular value.
   float last = b[2 * n - 2];
   float d = h == 2 ? (j == n - 1 ? abs(last) : 0.f) : f[j].sigma;
@@ -230,15 +212,11 @@ kernel void svd_poles(
 // Each SIMD group finds one root of 1 + Σ zᵢ² / (dᵢ² - λ) = 0.
 // Keep the signed distance to the nearer pole to resolve clustered roots.
 kernel void svd_roots(
-    device Pole* f,
-    constant uint2& args,
+    device Pole* f, constant uint2& args,
     uint2 pos [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
   uint j = pos.x % args.y, start = pos.x - j;
   uint h = min(args.y, args.x - start);
-  if (h <= args.y / 2) {
-    return;
-  }
   f += pos.y * args.x + start;
   float d = f[j].d;
   float next = INFINITY, weight = 0, total = 0;
@@ -312,15 +290,11 @@ kernel void svd_roots(
 // Recover the coupling from the roots (Gu and Eisenstat). The product
 // formula keeps the singular vectors orthogonal for close poles.
 kernel void svd_weights(
-    device Pole* f,
-    constant uint2& args,
+    device Pole* f, constant uint2& args,
     uint2 pos [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
   uint j = pos.x % args.y, start = pos.x - j;
   uint h = min(args.y, args.x - start);
-  if (h <= args.y / 2) {
-    return;
-  }
   f += pos.y * args.x + start;
   float d = f[j].d;
   if (f[j].weight == 0) {
@@ -354,19 +328,14 @@ kernel void svd_weights(
 }
 
 kernel void svd_merge(
-    device const Pole* f,
-    device const float* b,
-    device float* coeff,
-    constant uint2& args,
+    device const Pole* f, device const float* b,
+    device float* coeff, constant uint2& args,
     uint2 pos [[threadgroup_position_in_grid]],
     uint2 grid [[threadgroups_per_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
   uint n = args.x, k = args.y / 2 - 1;
   uint j = pos.x % args.y, start = pos.x - j;
   uint h = min(args.y, n - start);
-  if (h <= args.y / 2) {
-    return;
-  }
   f += pos.y * n + start;
   b += pos.y * 2 * n;
   auto u = coeff + (pos.y * n + pos.x) * n + start;
@@ -374,6 +343,7 @@ kernel void svd_merge(
   uint owner = f[j].first;
   float w = f[j].weight;
   float norm = copysign(precise::sqrt(w), f[owner].z);
+  float denom = norm * (norm + f[owner].z);
   bool live = owner == j && w > 0;
   // Avoid subtracting nearly equal terms on the reflector diagonal.
   float diagonal = 1;
@@ -384,8 +354,7 @@ kernel void svd_merge(
         rest += f[i].z * f[i].z;
       }
     }
-    diagonal = (simd_sum(rest) + norm * f[owner].z) /
-        (norm * (norm + f[owner].z));
+    diagonal = (simd_sum(rest) + norm * f[owner].z) / denom;
   }
   float2 scale = 0;
   for (uint i = lane; i < h; i += simd_width) {
@@ -400,8 +369,7 @@ kernel void svd_merge(
       // Isolate one active direction per repeated pole with a reflector.
       float y = i == j ? diagonal : 0;
       if (i != j && w > 0 && f[i].d == f[j].d) {
-        y = -(f[i].z + (i == owner ? norm : 0)) * f[j].z /
-            (norm * (norm + f[owner].z));
+        y = -(f[i].z + (i == owner ? norm : 0)) * f[j].z / denom;
       }
       a = float2(f[j].d == 0 ? float(i == j) : y, y);
     }
@@ -427,38 +395,78 @@ kernel void svd_merge(
 using Mat = simdgroup_float8x8;
 constexpr constant int fragments = panel_size / fragment_size;
 
-using namespace mlx::steel;
-
-struct SimdProduct {
-  template <bool Add>
-  static void multiply(device float* a, device float* b, device float* out,
-                       uint n, uint depth, uint lane) {
-    auto xy = BaseMMAFrag<float, 8, 8>::get_coord(lane);
-    uint off = xy.y * n + xy.x, lda = Add ? panel_size : n;
-    MMATile<float, fragments, fragments> c;
-    if constexpr (Add) {
-      c.load<float, 1, 1>(out + off, n);
+// Multiply two child bases or apply a panel of reflectors.
+template <bool Update>
+kernel void svd_matmul(
+    device float* a, device float* b, device float* out,
+    constant uint* args,
+    uint3 gid [[threadgroup_position_in_grid]],
+    uint lane [[thread_index_in_simdgroup]]) {
+  uint n = args[0], h = args[1], depth = panel_size;
+  uint row = gid.x * panel_size, col = gid.y * panel_size;
+  if constexpr (Update) {
+    row += h;
+    a += (gid.z * (n + panel_size) + col) * panel_size;
+    b += (gid.z * args[2] + h) * n + row;
+  } else {
+    uint offset = gid.z * n * n;
+    a += offset;
+    b += offset;
+    uint half_width = h / 2;
+    if (h <= panel_size) {
+      for (uint j = lane; j < h * h; j += simd_width) {
+        uint c = gid.y * h + j / h, r = gid.y * h + j % h;
+        uint start = r / half_width * half_width;
+        float sum = 0;
+        for (uint k = start; k < start + half_width; k++) {
+          sum += a[c * n + k] * b[k * n + r];
+        }
+        out[offset + c * n + r] = sum;
+      }
+      return;
     }
-    for (uint k = 0; k < depth; k += fragment_size) {
-      MMATile<float, fragments, 1> x;
-      MMATile<float, 1, fragments> y;
-      x.load<float, 1, 1>(a + xy.y * lda + xy.x + k, lda);
-      y.load<float, 1, 1>(b + k * n + off, n);
-      tile_matmad(c, x, y, c);
+    uint base = col / h * h;
+    row += base;
+    if (row >= n) {
+      return;
     }
-    c.store<float, 1, 1>(out + off, n);
+    if (base + half_width >= n) {
+      // Copy a final block that has no sibling.
+      for (uint i = 0; i < panel_size; i++) {
+        uint pos = (col + i) * n + row + lane;
+        out[offset + pos] = b[pos];
+      }
+      return;
+    }
+    uint start = row / half_width * half_width;
+    a += col * n + start;
+    b += start * n + row;
+    depth = min(half_width, n - start);
   }
-};
-instantiate_kernel("svd_combine", mlx::svd::svd_matmul, SimdProduct, false)
-instantiate_kernel("svd_update", mlx::svd::svd_matmul, SimdProduct, true)
+  auto xy = BaseMMAFrag<float, 8, 8>::get_coord(lane);
+  uint off = xy.y * n + xy.x, lda = Update ? panel_size : n;
+  out += (gid.z * n + col) * n + row + off;
+  MMATile<float, fragments, fragments> c;
+  if constexpr (Update) {
+    c.load<float, 1, 1>(out, n);
+  }
+  for (uint k = 0; k < depth; k += fragment_size) {
+    MMATile<float, fragments, 1> x;
+    MMATile<float, 1, fragments> y;
+    x.load<float, 1, 1>(a + xy.y * lda + xy.x + k, lda);
+    y.load<float, 1, 1>(b + k * n + off, n);
+    tile_matmad(c, x, y, c);
+  }
+  c.store<float, 1, 1>(out, n);
+}
+instantiate_kernel("svd_combine", svd_matmul, false)
+instantiate_kernel("svd_update", svd_matmul, true)
 
 // Apply the saved reflectors in reverse panels using the compact WY form.
 // Project both the vectors X and the panel Y onto Y.
 kernel void svd_project(
-    device const float* x,
-    device const float* basis,
-    device float* proj,
-    constant uint* args,
+    device const float* x, device const float* basis,
+    device float* proj, constant uint* args,
     uint2 gid [[threadgroup_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]],
     uint sg [[simdgroup_index_in_threadgroup]]) {
@@ -496,8 +504,7 @@ kernel void svd_project(
 
 // Solve the upper triangular system with one SIMD group per column.
 kernel void svd_solve(
-    device float* proj,
-    constant uint& n,
+    device float* proj, constant uint& n,
     uint2 gid [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
   proj += gid.y * (n + panel_size) * panel_size;
@@ -514,9 +521,7 @@ kernel void svd_solve(
 }
 
 kernel void svd_extend(
-    device const float* x,
-    device float* left,
-    constant uint4& dims,
+    device const float* x, device float* left, constant uint4& dims,
     uint3 pos [[thread_position_in_grid]]) {
   uint m = dims.x, n = dims.y;
   left[(pos.z * m + pos.y) * m + pos.x] = all(pos.xy < n)
@@ -526,24 +531,19 @@ kernel void svd_extend(
 
 template <bool ComputeUV>
 kernel void svd_result(
-    device const Pole* f,
-    device const int* exponent,
-    device float* s,
-    constant uint4& dims,
-    device const float* left,
-    device const float* right,
-    device float* u,
-    device float* vt,
+    device const Pole* f, device const int* exponent,
+    device float* s, constant uint4& dims,
+    device const float* left, device const float* right,
+    device float* u, device float* vt,
     uint2 gid [[threadgroup_position_in_grid]],
     uint lane [[thread_index_in_simdgroup]]) {
   uint m = dims.x, n = dims.y;
   uint rows = max(dims.z, dims.w), cols = min(dims.z, dims.w);
-  uint j = gid.x;
+  uint j = gid.x, pos = j;
   f += gid.y * n;
   s += gid.y * cols;
   bool wide = dims.z < dims.w;
   bool valid = exponent[gid.y] != INT_MAX;
-  uint pos = j;
   if (j < cols) {
     pos = position(f, cols, j, lane);
     if (lane == 0) {

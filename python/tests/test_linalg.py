@@ -2,10 +2,12 @@
 
 import itertools
 import math
+import unittest
 
 import mlx.core as mx
 import mlx_tests
 import numpy as np
+from numpy.testing import assert_allclose
 
 
 class TestLinalg(mlx_tests.MLXTestCase):
@@ -472,7 +474,6 @@ class TestLinalg(mlx_tests.MLXTestCase):
             )
             self.assertEqual(S_f64.dtype, mx.float64)
 
-        # Test complex64 on CPU
         with mx.stream(mx.cpu):
             A_c64 = mx.array(
                 [[1.0 + 1j, 2.0 + 2j], [3.0 + 3j, 4.0 + 4j]], dtype=mx.complex64
@@ -491,10 +492,8 @@ class TestLinalg(mlx_tests.MLXTestCase):
             self.assertEqual(U_c64.dtype, mx.complex64)
             self.assertEqual(Vt_c64.dtype, mx.complex64)
 
+    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
     def test_svd_metal(self):
-        if not mx.metal.is_available():
-            self.skipTest("requires Metal")
-
         def check(a, *, rtol=0, atol=None):
             m, n = a.shape[-2:]
             k = min(m, n)
@@ -504,43 +503,40 @@ class TestLinalg(mlx_tests.MLXTestCase):
             ref = np.asarray(a, dtype=dtype)
             expected = np.linalg.svd(ref, compute_uv=False)
             if atol is None:
-                atol = 5e-6 * expected.max(initial=0)
+                atol = 5e-6 * expected.max(axis=-1, keepdims=True, initial=0)
             for v in (s, vals):
                 self.assertEqual(v.dtype, mx.float32)
-                np.testing.assert_allclose(v, expected, rtol=rtol, atol=atol)
-            for q, dim in [(u, m), (vh, n)]:
+                self.assertEqual(v.shape, expected.shape)
+                self.assertTrue(np.allclose(v, expected, rtol=rtol, atol=atol))
+
+            self.assertEqual((u.dtype, vh.dtype), (a.dtype, a.dtype))
+            u, vh = np.asarray(u, dtype=dtype), np.asarray(vh, dtype=dtype)
+            for q, dim in ((u, m), (vh, n)):
                 self.assertEqual(q.shape, a.shape[:-2] + (dim, dim))
-                self.assertEqual(q.dtype, a.dtype)
-                q = np.asarray(q, dtype=dtype)
                 gram = q.conj().swapaxes(-1, -2) @ q
-                self.assertTrue(np.allclose(gram, np.eye(dim), rtol=0, atol=1e-5))
+                assert_allclose(gram - np.eye(dim), 0, atol=1e-5)
             s = np.asarray(s)
             self.assertTrue(np.all(np.diff(s) <= 0) and np.all(s >= 0))
-            u, vh = np.asarray(u, dtype=dtype), np.asarray(vh, dtype=dtype)
             out = (u[..., :k] * s[..., None, :]) @ vh[..., :k, :]
-            self.assertLessEqual(np.linalg.norm(out - ref), 5e-6 * np.linalg.norm(ref))
+            error = np.linalg.norm(out - ref, axis=(-2, -1))
+            norm = np.linalg.norm(ref, axis=(-2, -1))
+            self.assertTrue(np.all(error <= 5e-6 * norm))
             if rtol:
-                np.testing.assert_allclose(out, ref, rtol=1e-5, atol=1e-5)
+                assert_allclose(out, ref, rtol=1e-5, atol=1e-5)
 
-        rng = np.random.default_rng(42)
+        key = mx.random.key(42)
         for dtype in (mx.float32, mx.complex64):
-
-            def rand(*shape):
-                x = rng.standard_normal(shape)
-                if dtype == mx.complex64:
-                    x = x + 1j * rng.standard_normal(shape)
-                return mx.array(x, dtype=dtype)
-
-            x, y = rand(2, 3, 7, 5), rand(2, 97, 96)
+            x = mx.random.normal((2, 3, 7, 5), dtype, key=key)
+            y = mx.random.normal((2, 97, 96), dtype, key=key)
             for a in [
-                rand(1, 1),
+                mx.random.normal((1, 1), dtype, key=key),
                 x,
                 x.swapaxes(-1, -2),
                 mx.broadcast_to(x[0, 0], (4, 7, 5)),
                 mx.ones((5, 4), dtype=dtype),
                 mx.zeros((2, 0, 5), dtype=dtype),
                 mx.zeros((0, 3, 3), dtype=dtype),
-                rand(64, 64),
+                mx.random.normal((64, 64), dtype, key=key),
                 y,
                 y.swapaxes(-1, -2),
                 mx.eye(96).astype(dtype)[:, ::2],
@@ -552,6 +548,7 @@ class TestLinalg(mlx_tests.MLXTestCase):
         rng = np.random.default_rng(42)
         x = rng.standard_normal((257, 257), dtype=np.float32)
         for a in [
+            np.stack([x, x * 1e-12]),
             rng.standard_normal((2, 512, 512), dtype=np.float32),
             rng.standard_normal((513, 128), dtype=np.float32),
             rng.standard_normal((127, 511), dtype=np.float32),
@@ -567,9 +564,9 @@ class TestLinalg(mlx_tests.MLXTestCase):
                 check(mx.array(a, dtype=mx.float32))
 
         # Jacobi convergence for repeated rows and wide ranges of magnitudes.
-        rows = np.array([[6, -1], [5, 4]], dtype=np.float32)
-        check(mx.array(np.repeat(rows, 1024, axis=0)), rtol=1e-5, atol=0)
-        check(mx.array(np.tri(512, 64)), rtol=1e-5, atol=0)
+        rows = np.repeat([[6, -1], [5, 4]], 1024, axis=0)
+        for a in (rows, np.tri(512, 64)):
+            check(mx.array(a, dtype=mx.float32), rtol=1e-5, atol=0)
         a = np.random.default_rng(2).standard_normal((256, 256, 2), dtype=np.float32)
         a = a.view(np.complex64).reshape(256, 256)
         check(mx.array(a * np.geomspace(1, 1e-35, 256, dtype=np.float32)[:, None]))
@@ -578,12 +575,10 @@ class TestLinalg(mlx_tests.MLXTestCase):
         a = np.eye(1024) + 1e-3 * np.eye(1024, k=1)
         _, _, vh = mx.linalg.svd(mx.array(a), stream=mx.gpu)
         norms = np.sum(np.square(np.asarray(vh), dtype=float), axis=0)
-        np.testing.assert_allclose(norms, 1, rtol=0, atol=1e-5)
+        assert_allclose(norms, 1, rtol=0, atol=1e-5)
 
+    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
     def test_svd_metal_numerics(self):
-        if not mx.metal.is_available():
-            self.skipTest("requires Metal")
-
         def values(a):
             return np.asarray(
                 mx.linalg.svd(mx.array(a), compute_uv=False, stream=mx.gpu)
@@ -600,7 +595,7 @@ class TestLinalg(mlx_tests.MLXTestCase):
             for out in (*full(mixed), vals):
                 self.assertTrue(np.isnan(out[[1, 3]]).all())
                 self.assertTrue(np.isfinite(out[[0, 2]]).all())
-            np.testing.assert_allclose(vals[0] * 0.125, vals[2], rtol=1e-6)
+            assert_allclose(vals[0] * 0.125, vals[2], rtol=1e-6)
 
         # Preserve tiny singular values on both sides of the algorithm switch.
         for n in (2, 89, 90, 91, 96):
@@ -608,30 +603,26 @@ class TestLinalg(mlx_tests.MLXTestCase):
             batch[0, -1, -1] = -1e-30
             batch[1, 0, 0] = 2.0**120
             batch[2, 0, :2] = [1e-8, 1]
-            x = mx.array(batch)
-            u, s, vh = full(x)
+            u, s, vh = full(batch)
             expected = [1e-30, 1, 1e-8 / np.sqrt(2)]
-            for v in (s, values(x)):
-                np.testing.assert_allclose(v[0], abs(batch[0].diagonal()), rtol=1e-6)
-                np.testing.assert_allclose(v[:, -1], expected, rtol=1e-6)
-            norm = mx.linalg.norm(x, ord=-2, axis=(-2, -1), stream=mx.gpu)
-            np.testing.assert_allclose(norm, expected, rtol=1e-6)
-            np.testing.assert_allclose(
-                ((u[0] * s[0]) @ vh[0]).diagonal(), batch[0].diagonal(), rtol=1e-6
-            )
+            diag = batch[0].diagonal()
+            for v in (s, values(batch)):
+                assert_allclose(v[0], abs(diag), rtol=1e-6)
+                assert_allclose(v[:, -1], expected, rtol=1e-6)
+            norm = mx.linalg.norm(mx.array(batch), ord=-2, axis=(-2, -1), stream=mx.gpu)
+            assert_allclose(norm, expected, rtol=1e-6)
+            assert_allclose(((u[0] * s[0]) @ vh[0]).diagonal(), diag, rtol=1e-6)
 
-        for scale in (1e-38, 1e38):
-            a = np.array([[1, 1], [1, -1]], dtype=np.float32) * scale
-            u, s, vh = full(a)
-            np.testing.assert_allclose((u * (s / scale)) @ vh, a / scale, rtol=1e-6)
-        a = np.array([[1, 1e-35], [0, 1e-35j]], dtype=np.complex64)
-        u, s, vh = full(a)
-        np.testing.assert_allclose((u * s) @ vh, a, rtol=1e-6)
+        a = np.array([[1, 1], [1, -1]], dtype=np.float32)
+        b = np.array([[1, 1e-35], [0, 1e-35j]], dtype=np.complex64)
+        for x, scale in [(a, 1e-38), (a, 1e38), (b, 1)]:
+            u, s, vh = full(x * scale)
+            assert_allclose((u * (s / scale)) @ vh, x, rtol=1e-6)
 
         a = np.zeros((2**18, 2), dtype=np.float32)
         a[0, 0], a[1:, 1] = 1, 1e-30
         for x in (a, np.linspace(-1, 1, 65536, dtype=np.float32)[:, None]):
-            np.testing.assert_allclose(
+            assert_allclose(
                 values(x), np.linalg.norm(x.astype(float), axis=0), rtol=1e-6
             )
 
@@ -640,7 +631,7 @@ class TestLinalg(mlx_tests.MLXTestCase):
             a = rng.standard_normal((2, m, 91), dtype=np.float32)
             expected = np.linalg.svd(a.astype(float), compute_uv=False)
             for x in (a, a.swapaxes(-2, -1)):
-                np.testing.assert_allclose(values(x), expected, rtol=5e-6)
+                assert_allclose(values(x), expected, rtol=5e-6)
 
     def test_inverse(self):
         A = mx.array([[1, 2, 3], [6, -5, 4], [-9, 8, 7]], dtype=mx.float32)

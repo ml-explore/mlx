@@ -4,59 +4,16 @@
 // https://github.com/pytorch/pytorch/blob/97f50bf40ea741a9fdbeaf47965e63ed6beaada6/aten/src/ATen/native/mps/kernels/SVD.metal
 
 #include "mlx/backend/metal/kernels/svd.h"
-#include "mlx/backend/metal/kernels/utils.h"
 
 using namespace metal;
 using namespace mlx::svd;
-
-inline float conj(float x) {
-  return x;
-}
-
-inline complex64_t conj(complex64_t x) {
-  return {x.real, -x.imag};
-}
-
-inline float abs2(float x) {
-  return x * x;
-}
-
-inline float abs2(complex64_t x) {
-  return x.real * x.real + x.imag * x.imag;
-}
-
-inline float magnitude(float x) {
-  return abs(x);
-}
-
-inline float magnitude(complex64_t x) {
-  return ::hypot(x.real, x.imag);
-}
-
-inline float sum_lanes(float x) {
-  return simd_sum(x);
-}
-
-inline complex64_t sum_lanes(complex64_t x) {
-  return {simd_sum(x.real), simd_sum(x.imag)};
-}
 
 inline complex64_t scale_input(complex64_t x, int exponent) {
   return {scale_input(x.real, exponent), scale_input(x.imag, exponent)};
 }
 
-// Round-robin pairing visits every column pair once per sweep.
-inline uint2 column_pair(uint even, uint k, uint round) {
-  uint p = k == 0 ? 0 : (k - 1 + round) % (even - 1) + 1;
-  uint q = (even - 2 - k + round) % (even - 1) + 1;
-  return {p, q};
-}
-
 template <typename Ptr, typename T>
-inline void
-rotate_columns(Ptr a, uint rows, uint2 pair, float c, T s, uint lane) {
-  auto p = a + size_t(pair.x) * rows;
-  auto q = a + size_t(pair.y) * rows;
+inline void rotate_columns(Ptr p, Ptr q, uint rows, float c, T s, uint lane) {
   // Write c - 1 as -|s|^2 / (1 + c) to preserve small rotations.
   T h = s * T(1 / (1 + c));
   for (uint i = lane; i < rows; i += simd_width) {
@@ -76,7 +33,7 @@ inline float4 products(Ptr p, Ptr q, uint m, uint lane, float sx, float sy) {
     float4 part = 0;
     for (uint i = start + lane; i < min(m, start + block); i += simd_width) {
       T x = p[i] * T(sx), y = q[i] * T(sy);
-      part.xy += float2(abs2(x), abs2(y));
+      part.xy += float2(float(conj(x) * x), float(conj(y) * y));
       if constexpr (is_complex_v<T>) {
         part.zw += float2(conj(x) * y);
       } else {
@@ -95,12 +52,14 @@ template <typename T, bool UV, typename Ptr>
 inline bool jacobi_pair(
     Ptr a, device T* v, Params params, uint k, uint round, uint lane) {
   const uint m = params.m, n = params.n;
-  uint2 pair = column_pair(n + (n & 1), k, round);
-  if (any(pair >= n)) {
+  // Hold column zero fixed and cycle the remaining columns.
+  uint cycle = n + (n & 1) - 1;
+  size_t col_p = k == 0 ? 0 : (k - 1 + round) % cycle + 1;
+  size_t col_q = (cycle - 1 - k + round) % cycle + 1;
+  if (col_p >= n || col_q >= n) {
     return false;
   }
-  auto p = a + size_t(pair.x) * m;
-  auto q = a + size_t(pair.y) * m;
+  auto p = a + col_p * m, q = a + col_q * m;
   float4 gram = products<T>(p, q, m, lane, 1, 1);
   float sx = gram.x < small_norm * small_norm ? lift : 1;
   float sy = gram.y < small_norm * small_norm ? lift : 1;
@@ -114,7 +73,7 @@ inline bool jacobi_pair(
   if constexpr (is_complex_v<T>) {
     pq = gram.zw;
   }
-  float off = magnitude(pq);
+  float off = abs(pq);
   float xnorm = precise::sqrt(gram.x), ynorm = precise::sqrt(gram.y);
   if (xnorm < min_norm * sx || ynorm < min_norm * sy ||
       off <= 4 * eps * xnorm * ynorm) {
@@ -138,10 +97,10 @@ inline bool jacobi_pair(
     float t = copysign(off, delta) / (abs(delta) + ::hypot(delta, off));
     c = precise::rsqrt(1 + t * t);
     s = pq * T(c * t / off);
-    rotate_columns(a, m, pair, c, s, lane);
+    rotate_columns(p, q, m, c, s, lane);
   }
   if constexpr (UV) {
-    rotate_columns(v, n, pair, c, s, lane);
+    rotate_columns(v + col_p * n, v + col_q * n, n, c, s, lane);
   }
   return true;
 }
@@ -176,15 +135,15 @@ inline void complete_column(
   for (uint i = lane; i < m; i += simd_width) {
     dot += conj(k == 0 ? T(i == k) : x[i * stride]) * y[i];
   }
-  dot = sum_lanes(dot);
-  float mag = magnitude(dot);
+  dot = simd_sum(dot);
+  float mag = abs(dot);
   T phase = mag > 0 ? dot * T(1 / mag) : T(1);
   T proj = T(0);
   for (uint i = lane; i < m; i += simd_width) {
     T v = y[i] + phase * (k == 0 ? T(i == k) : x[i * stride]);
     proj += conj(v) * (k == 0 ? T(i == j) : col[i * stride]);
   }
-  proj = sum_lanes(proj) * T(1 / (1 + mag));
+  proj = simd_sum(proj) * T(1 / (1 + mag));
   for (uint i = lane; i < m; i += simd_width) {
     T v = y[i] + phase * (k == 0 ? T(i == k) : x[i * stride]);
     col[i * stride] = (k == 0 ? T(i == j) : col[i * stride]) - v * proj;
@@ -264,8 +223,6 @@ kernel void svd_jacobi(
     left += b * m * m;
     right += b * n * n;
   }
-  // Use the left output for V until the columns have been sorted.
-  auto v = left;
   values += b * n;
 
   int exponent;
@@ -282,9 +239,10 @@ kernel void svd_jacobi(
         size_t j = params.wide ? i : (i % n) * m + i / n;
         a[j] = scale_input(in[i], exponent);
       }
+      // Use the left output for V until the columns have been sorted.
       if constexpr (UV) {
         for (size_t i = tid; i < size_t(n) * n; i += threads) {
-          v[i] = T(i / n == i % n);
+          left[i] = T(i / n == i % n);
         }
       }
     }
@@ -309,7 +267,7 @@ kernel void svd_jacobi(
       bool changed = false;
       for (uint round = 0; round < even - 1; ++round) {
         for (uint k = group; k < even / 2; k += groups) {
-          changed |= jacobi_pair<T, UV>(a, v, params, k, round, lane);
+          changed |= jacobi_pair<T, UV>(a, left, params, k, round, lane);
         }
         threadgroup_barrier(fence);
       }
@@ -325,19 +283,18 @@ kernel void svd_jacobi(
   }
 
   if (exponent == INT_MAX || !converged) {
-    for (uint i = tid; i < n; i += threads) {
-      values[i] = NAN;
-    }
+    auto fill_nan = [&](auto out, size_t count) {
+      for (size_t i = tid; i < count; i += threads) {
+        out[i] = NAN;
+      }
+    };
+    fill_nan(values, n);
     if constexpr (UV) {
       if (!Local && tid == 0) {
         state[b].rank = UINT_MAX;
       }
-      for (size_t i = tid; i < size_t(m) * m; i += threads) {
-        left[i] = T(NAN);
-        if (i < size_t(n) * n) {
-          right[i] = T(NAN);
-        }
-      }
+      fill_nan(left, size_t(m) * m);
+      fill_nan(right, size_t(n) * n);
     }
     return;
   }
@@ -368,7 +325,7 @@ kernel void svd_jacobi(
     if constexpr (UV) {
       for (uint i = lane; i < n; i += simd_width) {
         size_t idx = params.wide ? size_t(i) * n + pos : size_t(pos) * n + i;
-        right[idx] = conj(v[size_t(j) * n + i]);
+        right[idx] = conj(left[size_t(j) * n + i]);
       }
     }
   }
