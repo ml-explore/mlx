@@ -17,9 +17,8 @@ constant bool has_window = window_size > 0;
 // Visible keys [lo, hi) of the query at position pos
 METAL_FUNC int2 window_range(int pos, int N) {
   int lo = max(0, pos - window_size + 1);
-  int hi = do_causal ? (pos + 1) : (pos + window_size);
-  hi = min(N, hi);
-  return int2(lo, hi);
+  int64_t hi = do_causal ? (int64_t(pos) + 1) : (int64_t(pos) + window_size);
+  return int2(lo, min(int64_t(N), hi));
 }
 
 template <typename T, int D, int V = D>
