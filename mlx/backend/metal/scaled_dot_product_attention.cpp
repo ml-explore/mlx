@@ -1281,6 +1281,12 @@ std::tuple<bool, std::string> has_fused_kernel(
       return {false, msg.str()};
     }
   } else {
+    if (output_logsumexp) {
+      return {
+          false,
+          "the vector attention kernels do not produce the logsumexp needed by "
+          "the backward pass."};
+    }
     const bool supported_head_dim =
         (query_head_dim == value_head_dim &&
          (query_head_dim == 64 || query_head_dim == 96 ||

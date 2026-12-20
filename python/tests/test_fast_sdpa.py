@@ -1415,6 +1415,65 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                 test_grad(loss_slow, loss_fast, [q, k, v])
 
     @unittest.skipIf(not mx.metal.is_available(), "Metal kernel path only")
+    def test_sdpa_grad_short_query(self):
+        # Under grad the forward is asked for the logsumexp, which the vector
+        # kernels used for qL <= 8 do not produce, so these calls must take
+        # the unfused path instead of raising.
+        if mx.default_device() != mx.gpu:
+            self.skipTest("requires GPU")
+        mx.random.seed(0)
+        B, kL, D = 2, 64, 64
+        scale = D**-0.5
+
+        for dtype, (H, Hk), qL, mask, has_sinks in product(
+            (mx.float32, mx.float16),
+            ((4, 4), (4, 2)),
+            (1, 4, 8),
+            (None, "causal"),
+            (False, True),
+        ):
+            q = mx.random.normal((B, H, qL, D)).astype(dtype)
+            k = mx.random.normal((B, Hk, kL, D)).astype(dtype)
+            v = mx.random.normal((B, Hk, kL, D)).astype(dtype)
+            sinks = mx.random.normal((H,)).astype(dtype) if has_sinks else None
+            cotan = mx.random.normal((B, H, qL, D)).astype(dtype)
+
+            def fast(q, k, v):
+                return mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=scale, mask=mask, sinks=sinks
+                )
+
+            def ref(q, k, v):
+                return mlx_ref_attn(
+                    q,
+                    k,
+                    v,
+                    scale=scale,
+                    mask=mask,
+                    sinks=None if sinks is None else sinks.astype(mx.float32),
+                )
+
+            _, grads = mx.vjp(fast, [q, k, v], [cotan])
+            mx.eval(grads)
+
+            primals = [x.astype(mx.float32) for x in (q, k, v)]
+            _, expected = mx.vjp(ref, primals, [cotan.astype(mx.float32)])
+
+            tol = 1e-4 if dtype == mx.float32 else 5e-2
+            for name, g, e in zip(("dq", "dk", "dv"), grads, expected):
+                with self.subTest(
+                    dtype=dtype,
+                    heads=(H, Hk),
+                    qL=qL,
+                    mask=mask,
+                    sinks=has_sinks,
+                    grad=name,
+                ):
+                    self.assertTrue(
+                        mx.allclose(g.astype(mx.float32), e, atol=tol, rtol=tol)
+                    )
+
+    @unittest.skipIf(not mx.metal.is_available(), "Metal kernel path only")
     def test_sdpa_grad_large_scores(self):
         # The fused backward rebuilds P = exp(scale * S - lse) from the scores
         # S = Q @ K.T and the float32 lse of the forward. If S is rounded to
