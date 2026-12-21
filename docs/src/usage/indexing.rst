@@ -120,6 +120,27 @@ mutating it does not mutate the original array:
   >>> a
   array([1, 2, 3], dtype=int32)
 
+In MLX 0.33, assignment with separated integer and array indices follows
+the same axis order as reading the selection. In the example below, a slice
+separates ``0`` and ``idx``, so the dimension from ``idx`` comes first.
+Transpose the first two axes of ``values`` to match that order.
+
+.. code-block:: shell
+
+  >>> a = mx.zeros((1, 2, 4, 8), dtype=mx.int32)
+  >>> idx = mx.array([1, 3, 2])
+  >>> a[0, :, idx, :].shape
+  (3, 2, 8)
+  >>> values = mx.arange(2 * 3 * 8).reshape(2, 3, 8)
+  >>> a[0, :, idx, :] = values.transpose(1, 0, 2)
+  >>> a[0, 1, 3, 0].item()
+  32
+
+MLX 0.32.4 accepted ``values`` directly in this example. When migrating
+such assignments, check the axis order even if both dimensions have the
+same size. Swapping them can change which values get written without
+changing the shape.
+
 Also unlike NumPy, updates to the same location are nondeterministic:
 
 .. code-block:: shell
