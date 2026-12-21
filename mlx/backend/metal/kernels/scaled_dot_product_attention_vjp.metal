@@ -43,18 +43,23 @@ struct SDPAVJPTileParams {
   float scale;
   int diag_off;
   int causal;
+  int window;
+  int H;
+  int64_t m_strides[3];
 };
 
-template <typename T, typename DsT>
-[[kernel]] void sdpa_vjp_ds(
-    const device float* S [[buffer(0)]], // [BH, bq, bk]
-    const device T* dP [[buffer(1)]], // [BH, bq, bk]
-    const device float* lse [[buffer(2)]], // [B, H, qL]
-    const device float* odo [[buffer(3)]], // [B, H, qL]
-    device DsT* dS [[buffer(4)]], // [BH, bq, bk]
-    device T* P [[buffer(5)]], // [BH, bk, bq]
-    const constant SDPAVJPTileParams& p [[buffer(6)]],
-    uint3 gid [[thread_position_in_grid]]) {
+// MaskKind: 0 no mask, 1 bool mask, 2 additive mask
+template <typename T, typename DsT, typename MaskT, int MaskKind>
+METAL_FUNC void sdpa_vjp_ds_impl(
+    const device float* S,
+    const device T* dP,
+    const device float* lse,
+    const device float* odo,
+    device DsT* dS,
+    device T* P,
+    const device MaskT* mask,
+    const constant SDPAVJPTileParams& p,
+    uint3 gid) {
   int col = int(gid.x);
   int row = int(gid.y);
   int bh = int(gid.z);
@@ -69,18 +74,62 @@ template <typename T, typename DsT>
   float dlt = odo[qi];
   // Fully masked rows carry lse == -inf; exp(-inf - -inf) would be NaN.
   bool dead = (l < 0.0f) && metal::isinf(l);
-  int lim = p.i0 + row + p.diag_off;
+  // Query and key positions, with the query aligned to the end of the keys
+  int r = p.i0 + row + p.diag_off;
+  int c = p.j0 + col;
+  bool masked = dead || (p.causal != 0 && c > r) ||
+      (p.window > 0 &&
+       ((r - c) >= p.window || (p.causal == 0 && (c - r) >= p.window)));
 
-  float pv;
-  if (dead || (p.causal != 0 && (p.j0 + col) > lim)) {
-    pv = 0.0f;
-  } else {
-    pv = metal::fast::exp(S[sbase + col] * p.scale - l);
+  float bias = 0.0f;
+  if constexpr (MaskKind != 0) {
+    if (!masked) {
+      int64_t mi = (bh / p.H) * p.m_strides[0] + (bh % p.H) * p.m_strides[1] +
+          int64_t(p.i0 + row) * p.m_strides[2] + c;
+      if constexpr (MaskKind == 1) {
+        masked = !mask[mi];
+      } else {
+        bias = static_cast<float>(mask[mi]);
+      }
+    }
+  }
+
+  float pv = 0.0f;
+  if (!masked) {
+    pv = metal::fast::exp(S[sbase + col] * p.scale + bias - l);
   }
   float dsv = pv * (static_cast<float>(dP[sbase + col]) - dlt) * p.scale;
 
   dS[sbase + col] = static_cast<DsT>(dsv);
   P[sbase + col] = static_cast<T>(pv);
+}
+
+template <typename T, typename DsT>
+[[kernel]] void sdpa_vjp_ds(
+    const device float* S [[buffer(0)]], // [BH, bq, bk]
+    const device T* dP [[buffer(1)]], // [BH, bq, bk]
+    const device float* lse [[buffer(2)]], // [B, H, qL]
+    const device float* odo [[buffer(3)]], // [B, H, qL]
+    device DsT* dS [[buffer(4)]], // [BH, bq, bk]
+    device T* P [[buffer(5)]], // [BH, bk, bq]
+    const constant SDPAVJPTileParams& p [[buffer(6)]],
+    uint3 gid [[thread_position_in_grid]]) {
+  sdpa_vjp_ds_impl<T, DsT, bool, 0>(S, dP, lse, odo, dS, P, nullptr, p, gid);
+}
+
+template <typename T, typename DsT, typename MaskT>
+[[kernel]] void sdpa_vjp_ds_mask(
+    const device float* S [[buffer(0)]], // [BH, bq, bk]
+    const device T* dP [[buffer(1)]], // [BH, bq, bk]
+    const device float* lse [[buffer(2)]], // [B, H, qL]
+    const device float* odo [[buffer(3)]], // [B, H, qL]
+    device DsT* dS [[buffer(4)]], // [BH, bq, bk]
+    device T* P [[buffer(5)]], // [BH, bk, bq]
+    const constant SDPAVJPTileParams& p [[buffer(6)]],
+    const device MaskT* mask [[buffer(7)]], // [B, H, qL, kL]
+    uint3 gid [[thread_position_in_grid]]) {
+  constexpr int kind = is_same_v<MaskT, bool> ? 1 : 2;
+  sdpa_vjp_ds_impl<T, DsT, MaskT, kind>(S, dP, lse, odo, dS, P, mask, p, gid);
 }
 
 template <typename SrcT, typename T, bool Accum>
@@ -137,8 +186,12 @@ instantiate_odo_shapes(float16_t);
 instantiate_odo_shapes(float);
 
 // float16 writes dS in float32, because small dS values underflow in float16
-#define instantiate_sdpa_vjp_ds(type, ds_type) \
-  instantiate_kernel("sdpa_vjp_ds_" #type, sdpa_vjp_ds, type, ds_type)
+#define instantiate_sdpa_vjp_ds(type, ds_type)                           \
+  instantiate_kernel("sdpa_vjp_ds_" #type, sdpa_vjp_ds, type, ds_type)   \
+  instantiate_kernel(                                                    \
+      "sdpa_vjp_ds_bmask_" #type, sdpa_vjp_ds_mask, type, ds_type, bool) \
+  instantiate_kernel(                                                    \
+      "sdpa_vjp_ds_amask_" #type, sdpa_vjp_ds_mask, type, ds_type, type)
 
 instantiate_sdpa_vjp_ds(float, float);
 instantiate_sdpa_vjp_ds(float16_t, float);
