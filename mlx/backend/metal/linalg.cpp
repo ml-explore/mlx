@@ -150,16 +150,6 @@ void QRF::eval_gpu(
 
 namespace {
 
-array temporary(
-    metal::CommandEncoder& enc,
-    Shape shape,
-    Dtype dtype = float32) {
-  array tmp(std::move(shape), dtype, nullptr, {});
-  tmp.set_data(allocator::malloc(tmp.nbytes()));
-  enc.add_temporary(tmp);
-  return tmp;
-}
-
 struct Buffer {
   array& data;
   size_t offset;
@@ -181,15 +171,17 @@ void svd_bidiagonal(
   const std::array dims{m, n, a.shape(-2), a.shape(-1)};
   const int elements = m * (compute_uv ? m : n);
   const int chunk = std::clamp<size_t>(chunk_elements / elements, 1, batch);
-  auto exponent = temporary(enc, {chunk}, int32);
-  auto work =
-      temporary(enc, {chunk, std::max(reduction_size(m, n), 2 * n * n)});
-  auto basis = temporary(enc, {chunk, m + n, n});
-  auto bands = temporary(enc, {chunk, 2, n});
-  auto poles = temporary(enc, {chunk, n, int(sizeof(Pole) / sizeof(float))});
-  auto x = temporary(enc, {2, chunk, n, n});
-  auto y = temporary(enc, {2, chunk, n, n});
-  auto extended = compute_uv && m != n ? temporary(enc, {chunk, m, m}) : x;
+  auto exponent = scratch_alloc({chunk}, int32, enc);
+  auto work = scratch_alloc(
+      {chunk, std::max(reduction_size(m, n), 2 * n * n)}, float32, enc);
+  auto basis = scratch_alloc({chunk, m + n, n}, float32, enc);
+  auto bands = scratch_alloc({chunk, 2, n}, float32, enc);
+  auto poles = scratch_alloc(
+      {chunk, n, int(sizeof(Pole) / sizeof(float))}, float32, enc);
+  auto x = scratch_alloc({2, chunk, n, n}, float32, enc);
+  auto y = scratch_alloc({2, chunk, n, n}, float32, enc);
+  auto extended =
+      compute_uv && m != n ? scratch_alloc({chunk, m, m}, float32, enc) : x;
 
   // Kernels take inputs, outputs and one argument block, in that order.
   auto bind = [&](auto kernel, auto args, Buffers in, Buffers out) {
@@ -381,11 +373,11 @@ void SVD::eval_gpu(
   enc.set_compute_pipeline_state(kernel);
   auto shape = values.shape();
   shape.push_back(sizeof(Column) / sizeof(uint32_t));
-  auto cols = temporary(enc, shape, uint32);
+  auto cols = scratch_alloc(shape, uint32, enc);
   shape.pop_back();
   shape.back() = sizeof(State) / sizeof(uint32_t);
-  auto state = temporary(enc, shape, uint32);
-  auto work = temporary(enc, a.shape(), a.dtype());
+  auto state = scratch_alloc(shape, uint32, enc);
+  auto work = scratch_alloc(a.shape(), a.dtype(), enc);
   enc.set_output_array(state, 1);
   enc.set_output_array(work, 2);
   enc.set_output_array(cols, 4);
