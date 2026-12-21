@@ -455,8 +455,16 @@ template <
     // Row max
     Stile.template row_reduce<MaxOp>(new_max);
 
+    // Avoid (-FLT_MAX) - (-FLT_MAX) = 0 -> exp2(0) = 1 on fully masked rows.
+    metal::vec<AccumType, kRowsPT> exp_max;
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kRowsPT; ++i) {
+      exp_max[i] = (new_max[i] == Limits<AccumType>::finite_min) ? AccumType(0)
+                                                                 : new_max[i];
+    }
+
     // exp(Si - rowmax(Si))
-    Stile.template row_bin_op<ExpSubOp>(new_max);
+    Stile.template row_bin_op<ExpSubOp>(exp_max);
 
     // Factor exp(rowmax(Si) - rowmax(Si-1))
     STEEL_PRAGMA_UNROLL
@@ -528,7 +536,8 @@ template <
   metal::vec<AccumType, kRowsPT> rcp;
   STEEL_PRAGMA_UNROLL
   for (short i = 0; i < kRowsPT; ++i) {
-    rcp[i] = 1.f / sum_score[i];
+    rcp[i] = (sum_score[i] == AccumType(0)) ? AccumType(0)
+                                            : (AccumType(1) / sum_score[i]);
   }
 
   Otile.template row_bin_op<MulOp>(rcp);
@@ -538,7 +547,9 @@ template <
     for (short i = 0; i < kRowsPT; ++i) {
       const short r = tm + i * otile_t::kFragRowsJump + sm;
       if (align_Q || !is_last_q || r < params->qL_rem) {
-        lse[r] = max_score[i] * M_LN2_F + metal::log(sum_score[i]);
+        lse[r] = (sum_score[i] == AccumType(0))
+            ? -INFINITY
+            : (max_score[i] * M_LN2_F + metal::log(sum_score[i]));
       }
     }
   }
@@ -959,7 +970,16 @@ template <
     }
 
     Stile.template row_reduce<MaxOp>(new_max);
-    Stile.template row_bin_op<ExpSubOp>(new_max);
+
+    // Avoid (-FLT_MAX) - (-FLT_MAX) = 0 -> exp2(0) = 1 on fully masked rows.
+    metal::vec<AccumType, kRowsPT> exp_max;
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kRowsPT; ++i) {
+      exp_max[i] = (new_max[i] == Limits<AccumType>::finite_min) ? AccumType(0)
+                                                                 : new_max[i];
+    }
+
+    Stile.template row_bin_op<ExpSubOp>(exp_max);
 
     STEEL_PRAGMA_UNROLL
     for (short i = 0; i < kRowsPT; ++i) {
@@ -1016,7 +1036,8 @@ template <
   metal::vec<AccumType, kRowsPT> rcp;
   STEEL_PRAGMA_UNROLL
   for (short i = 0; i < kRowsPT; ++i) {
-    rcp[i] = 1.f / sum_score[i];
+    rcp[i] = (sum_score[i] == AccumType(0)) ? AccumType(0)
+                                            : (AccumType(1) / sum_score[i]);
   }
 
   if (save_lse && d_group == 0 && sn == 0) {

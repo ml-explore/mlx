@@ -520,8 +520,16 @@ template <
     // Row max
     Stile.template row_reduce<MaxOp>(new_max);
 
+    // Avoid (-FLT_MAX) - (-FLT_MAX) = 0 -> exp2(0) = 1 on fully masked rows.
+    AccumType exp_max[kRowsPT];
+    STEEL_PRAGMA_UNROLL
+    for (short i = 0; i < kRowsPT; ++i) {
+      exp_max[i] = (new_max[i] == Limits<AccumType>::finite_min) ? AccumType(0)
+                                                                 : new_max[i];
+    }
+
     // exp(Si - rowmax(Si))
-    Stile.template row_bin_op<ExpSubOp>(new_max);
+    Stile.template row_bin_op<ExpSubOp>(exp_max);
 
     // Factor exp(rowmax(Si) - rowmax(Si-1))
     STEEL_PRAGMA_UNROLL
@@ -586,7 +594,13 @@ template <
   }
 
   // Normalize output
-  Otile.template row_bin_op<DivOp>(sum_score);
+  AccumType rcp[kRowsPT];
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < kRowsPT; ++i) {
+    rcp[i] = (sum_score[i] == AccumType(0)) ? AccumType(0)
+                                            : (AccumType(1) / sum_score[i]);
+  }
+  Otile.template row_bin_op<MulOp>(rcp);
   threadgroup_barrier(mem_flags::mem_none);
 
   // Store the logsumexp for the backward pass
@@ -598,7 +612,9 @@ template <
     for (short i = 0; i < kRowsPT; ++i) {
       const short r = tm + sm + i * stile_t::kFragRows;
       if (align_Q || !is_last_q || r < params->qL_rem) {
-        lse[r] = M_LN2_F * (max_score[i] + metal::log2(sum_score[i]));
+        lse[r] = (sum_score[i] == AccumType(0))
+            ? -INFINITY
+            : M_LN2_F * (max_score[i] + metal::log2(sum_score[i]));
       }
     }
   }

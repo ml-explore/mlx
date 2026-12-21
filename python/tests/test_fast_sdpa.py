@@ -2274,23 +2274,133 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
             )
 
     def test_sdpa_all_masked_row(self):
-        for dt in (mx.float32, mx.float16, mx.bfloat16):
-            q = mx.ones((1, 4, 1, 64), dtype=dt)
-            k = mx.ones((1, 4, 8, 64), dtype=dt)
-            v = mx.ones((1, 4, 8, 64), dtype=dt)
+        mx.random.seed(0)
+        metal_gpu = mx.metal.is_available() and mx.default_device() == mx.gpu
+        for dt, tol in (
+            (mx.float32, 1e-4),
+            (mx.float16, 2e-3),
+            (mx.bfloat16, 2e-2),
+        ):
+            for qL, kL, D in ((1, 8, 64), (32, 32, 64), (37, 53, 64), (64, 64, 128)):
+                q = mx.random.normal((1, 4, qL, D), dtype=dt)
+                k = mx.random.normal((1, 4, kL, D), dtype=dt)
+                v = mx.random.normal((1, 4, kL, D), dtype=dt)
+                scale = D**-0.5
+                fused_kw = {"force_fused": True} if (metal_gpu and qL > 8) else {}
 
-            # Additive -inf mask
-            mask = mx.full((1, 1, 1, 8), float("-inf"), dtype=dt)
-            out = mx.fast.scaled_dot_product_attention(q, k, v, scale=0.125, mask=mask)
-            expected = mx.zeros((1, 4, 1, 64), dtype=dt)
-            self.assertTrue(mx.allclose(out, expected))
+                # Fully masked (additive -inf and boolean False)
+                mask = mx.full((1, 1, qL, kL), float("-inf"), dtype=dt)
+                out = mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=scale, mask=mask, **fused_kw
+                )
+                expected = mx.zeros((1, 4, qL, D), dtype=dt)
+                self.assertTrue(mx.allclose(out, expected))
 
-            # Boolean False mask
-            bool_mask = mx.zeros((1, 1, 1, 8), dtype=mx.bool_)
-            out_bool = mx.fast.scaled_dot_product_attention(
-                q, k, v, scale=0.125, mask=bool_mask
+                bool_mask = mx.zeros((1, 1, qL, kL), dtype=mx.bool_)
+                out_bool = mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=scale, mask=bool_mask, **fused_kw
+                )
+                self.assertTrue(mx.allclose(out_bool, expected))
+
+                # Single masked rows in a prefill query leave other rows intact
+                if qL > 1:
+                    ref_unmasked = mlx_ref_attn(q, k, v, scale=scale)
+
+                    row_inf = mx.zeros((1, 1, qL, kL), dtype=dt)
+                    row_inf[:, :, 0, :] = float("-inf")
+                    out_row_inf = mx.fast.scaled_dot_product_attention(
+                        q, k, v, scale=scale, mask=row_inf, **fused_kw
+                    )
+                    self.assertTrue(
+                        mx.array_equal(
+                            out_row_inf[:, :, 0, :],
+                            mx.zeros((1, 4, D), dtype=dt),
+                        )
+                    )
+                    self.assertTrue(
+                        mx.allclose(
+                            out_row_inf[:, :, 1:, :],
+                            ref_unmasked[:, :, 1:, :],
+                            atol=tol,
+                            rtol=tol,
+                        )
+                    )
+
+                    row_bool = mx.ones((1, 1, qL, kL), dtype=mx.bool_)
+                    row_bool[:, :, 0, :] = False
+                    row_bool[:, :, -1, :] = False
+                    out_row_bool = mx.fast.scaled_dot_product_attention(
+                        q, k, v, scale=scale, mask=row_bool, **fused_kw
+                    )
+                    self.assertTrue(
+                        mx.array_equal(
+                            out_row_bool[:, :, 0, :],
+                            mx.zeros((1, 4, D), dtype=dt),
+                        )
+                    )
+                    self.assertTrue(
+                        mx.array_equal(
+                            out_row_bool[:, :, -1, :],
+                            mx.zeros((1, 4, D), dtype=dt),
+                        )
+                    )
+                    self.assertTrue(
+                        mx.allclose(
+                            out_row_bool[:, :, 1:-1, :],
+                            ref_unmasked[:, :, 1:-1, :],
+                            atol=tol,
+                            rtol=tol,
+                        )
+                    )
+
+        # Multi-tile transitions: masked-first then valid, and valid-first then masked
+        fused_kw = {"force_fused": True} if metal_gpu else {}
+        q = mx.random.normal((1, 4, 64, 64), dtype=mx.float32)
+        k = mx.random.normal((1, 4, 64, 64), dtype=mx.float32)
+        v = mx.random.normal((1, 4, 64, 64), dtype=mx.float32)
+        mt_first = mx.ones((1, 1, 64, 64), dtype=mx.bool_)
+        mt_first[:, :, :, :32] = False
+        out_first = mx.fast.scaled_dot_product_attention(
+            q, k, v, scale=0.125, mask=mt_first, **fused_kw
+        )
+        ref_first = mlx_ref_attn(q, k[:, :, 32:, :], v[:, :, 32:, :], scale=0.125)
+        self.assertTrue(mx.allclose(out_first, ref_first, atol=1e-4, rtol=1e-4))
+
+        mt_second = mx.ones((1, 1, 64, 64), dtype=mx.bool_)
+        mt_second[:, :, :, 32:] = False
+        out_second = mx.fast.scaled_dot_product_attention(
+            q, k, v, scale=0.125, mask=mt_second, **fused_kw
+        )
+        ref_second = mlx_ref_attn(q, k[:, :, :32, :], v[:, :, :32, :], scale=0.125)
+        self.assertTrue(mx.allclose(out_second, ref_second, atol=1e-4, rtol=1e-4))
+
+        # Sinks with fully masked keys must still yield zero output
+        sinks = mx.zeros((4,), dtype=mx.float32)
+        for m in (
+            mx.zeros((1, 1, 64, 64), dtype=mx.bool_),
+            mx.full((1, 1, 64, 64), float("-inf"), dtype=mx.float32),
+        ):
+            out_sinks = mx.fast.scaled_dot_product_attention(
+                q, k, v, scale=0.125, mask=m, sinks=sinks, **fused_kw
             )
-            self.assertTrue(mx.allclose(out_bool, expected))
+            self.assertTrue(mx.array_equal(out_sinks, mx.zeros_like(out_sinks)))
+
+        # Prefill boolean masked row produces finite zero gradient on the masked row
+        # (array-masked VJP uses the unfused path; save_lse stays aligned with -inf).
+        row_bool = mx.ones((1, 1, 32, 32), dtype=mx.bool_)
+        row_bool[:, :, 0, :] = False
+        q32 = mx.random.normal((1, 2, 32, 64), dtype=mx.float32)
+        k32 = mx.random.normal((1, 2, 32, 64), dtype=mx.float32)
+        v32 = mx.random.normal((1, 2, 32, 64), dtype=mx.float32)
+        dq, dk, dv = mx.grad(
+            lambda q_, k_, v_: mx.fast.scaled_dot_product_attention(
+                q_, k_, v_, scale=0.125, mask=row_bool
+            )[:, :, 0, :].sum(),
+            argnums=(0, 1, 2),
+        )(q32, k32, v32)
+        for g in (dq, dk, dv):
+            self.assertFalse(mx.any(mx.isnan(g)))
+            self.assertEqual(mx.abs(g).max().item(), 0.0)
 
     def test_sdpa_fallback_masked_rows(self):
         # D=4 exercises the unfused fallback on both CPU and GPU.
