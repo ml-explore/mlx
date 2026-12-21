@@ -864,6 +864,27 @@ std::vector<array> AsStrided::jvp(
   return {as_strided(tangents[0], shape_, strides_, offset_, stream())};
 }
 
+std::pair<std::vector<array>, std::vector<int>> AsStrided::vmap(
+    const std::vector<array>& inputs,
+    const std::vector<int>& axes) {
+  assert(inputs.size() == 1);
+  assert(axes.size() == 1);
+
+  // as_strided reads the input as row contiguous, so with the batch axis
+  // first, batch b of a (B, 4, 5) input starts b * 20 elements in.
+  auto in = moveaxis(inputs[0], axes[0], 0, stream());
+  int64_t batch_stride = std::accumulate(
+      in.shape().begin() + 1,
+      in.shape().end(),
+      int64_t(1),
+      std::multiplies<int64_t>());
+  auto shape = shape_;
+  auto strides = strides_;
+  shape.insert(shape.begin(), in.shape(0));
+  strides.insert(strides.begin(), batch_stride);
+  return {{as_strided(in, shape, strides, offset_, stream())}, {0}};
+}
+
 bool AsStrided::is_equivalent(const Primitive& other) const {
   const AsStrided& a_other = static_cast<const AsStrided&>(other);
   return shape_ == a_other.shape_ && strides_ == a_other.strides_ &&
