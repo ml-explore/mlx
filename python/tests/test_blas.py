@@ -820,6 +820,23 @@ class TestBlas(mlx_tests.MLXTestCase):
                 self.assertListEqual(list(d_npy.shape), list(d_mlx.shape))
                 self.assertTrue(np.allclose(d_mlx, d_npy, atol=1e-5))
 
+            # Matrix times vector with a bias that changes along M
+            a_npy = np.random.normal(0.0, 1.0, (4, 32, 16)).astype(np.float32)
+            b_npy = np.random.normal(0.0, 1.0, (4, 16, 1)).astype(np.float32)
+            a_mlx = mx.array(a_npy)
+            b_mlx = mx.array(b_npy)
+            for c_shape in ((32, 1), (4, 32, 1)):
+                c_npy = np.random.normal(0.0, 1.0, c_shape).astype(np.float32)
+                d_npy = alpha * (a_npy @ b_npy) + beta * c_npy
+                d_mlx = mx.addmm(mx.array(c_npy), a_mlx, b_mlx, alpha, beta)
+                self.assertTrue(np.allclose(d_mlx, d_npy, atol=1e-4))
+
+            # Same with a transposed (non-contiguous) bias column
+            c_npy = np.random.normal(0.0, 1.0, (1, 32)).astype(np.float32)
+            d_npy = alpha * (a_npy[0] @ b_npy[0]) + beta * c_npy.T
+            d_mlx = mx.addmm(mx.array(c_npy).T, a_mlx[0], b_mlx[0], alpha, beta)
+            self.assertTrue(np.allclose(d_mlx, d_npy, atol=1e-4))
+
             # Matmul with vector and a long K, on a local generator to keep
             # the global numpy state for later tests
             rng = np.random.default_rng(0)
