@@ -46,12 +46,13 @@ bool is_binary(const Primitive& p) {
       typeid(p) == typeid(BitwiseBinary) || typeid(p) == typeid(Divide) ||
       typeid(p) == typeid(Equal) || typeid(p) == typeid(FloorDivide) ||
       typeid(p) == typeid(Greater) || typeid(p) == typeid(GreaterEqual) ||
-      typeid(p) == typeid(Less) || typeid(p) == typeid(LessEqual) ||
-      typeid(p) == typeid(LogicalNot) || typeid(p) == typeid(LogicalAnd) ||
-      typeid(p) == typeid(LogicalOr) || typeid(p) == typeid(LogAddExp) ||
-      typeid(p) == typeid(Maximum) || typeid(p) == typeid(Minimum) ||
-      typeid(p) == typeid(Multiply) || typeid(p) == typeid(NotEqual) ||
-      typeid(p) == typeid(Power) || typeid(p) == typeid(Subtract);
+      typeid(p) == typeid(Hypot) || typeid(p) == typeid(Less) ||
+      typeid(p) == typeid(LessEqual) || typeid(p) == typeid(LogicalNot) ||
+      typeid(p) == typeid(LogicalAnd) || typeid(p) == typeid(LogicalOr) ||
+      typeid(p) == typeid(LogAddExp) || typeid(p) == typeid(Maximum) ||
+      typeid(p) == typeid(Minimum) || typeid(p) == typeid(Multiply) ||
+      typeid(p) == typeid(NotEqual) || typeid(p) == typeid(Power) ||
+      typeid(p) == typeid(Subtract);
 }
 
 bool is_ternary(const Primitive& p) {

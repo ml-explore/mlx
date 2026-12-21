@@ -1282,6 +1282,20 @@ class Hadamard : public UnaryPrimitive {
   float scale_;
 };
 
+class Hypot : public UnaryPrimitive {
+ public:
+  explicit Hypot(Stream stream) : UnaryPrimitive(stream) {}
+
+  void eval_cpu(const std::vector<array>& inputs, array& out) override;
+  void eval_gpu(const std::vector<array>& inputs, array& out) override;
+
+  DEFINE_VMAP()
+  DEFINE_GRADS()
+  DEFINE_NAME(Hypot)
+  DEFINE_DEFAULT_IS_EQUIVALENT()
+  DEFINE_INPUT_OUTPUT_SHAPE()
+};
+
 class Imag : public UnaryPrimitive {
  public:
   explicit Imag(Stream stream) : UnaryPrimitive(stream) {}

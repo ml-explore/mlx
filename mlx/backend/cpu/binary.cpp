@@ -137,6 +137,13 @@ void GreaterEqual::eval_cpu(const std::vector<array>& inputs, array& out) {
       inputs[0], inputs[1], out, detail::GreaterEqual(), stream());
 }
 
+void Hypot::eval_cpu(const std::vector<array>& inputs, array& out) {
+  assert(inputs.size() == 2);
+  const auto& a = inputs[0];
+  const auto& b = inputs[1];
+  binary_float_op_cpu(a, b, out, detail::Hypot(), stream());
+}
+
 void Less::eval_cpu(const std::vector<array>& inputs, array& out) {
   assert(inputs.size() == 2);
   comparison_op_cpu(inputs[0], inputs[1], out, detail::Less(), stream());

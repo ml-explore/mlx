@@ -216,6 +216,11 @@ Simd<T, N> atan2(Simd<T, N> a, Simd<T, N> b) {
 }
 
 template <typename T, int N>
+Simd<T, N> hypot(Simd<T, N> a, Simd<T, N> b) {
+  return asd::hypot(a.value, b.value);
+}
+
+template <typename T, int N>
 Simd<T, N> maximum(Simd<T, N> a, Simd<T, N> b) {
   auto out = Simd<T, N>(asd::max(a.value, b.value));
   if constexpr (!std::is_integral_v<T>) {
