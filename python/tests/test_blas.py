@@ -947,15 +947,8 @@ class TestBlas(mlx_tests.MLXTestCase):
                 out = mx.addmm(c, a, mx.swapaxes(b, -1, -2), 0.125, 0.0)
                 self.assertTrue(np.allclose(out.astype(mx.float32), 12800.0))
 
-    def test_thin_matmul(self):
-        if mx.default_device() == mx.cpu:
-            self.skipTest("requires GPU")
-
-        # few output columns or few rows with a transposed b takes the thin NAX
-        # kernel on Metal.
+    def _check_matmul_layouts(self, shapes, a_layouts=("n",)):
         np.random.seed(0)
-        shapes = [(2048, 64, 2048), (2049, 48, 300), (4100, 16, 1), (1025, 24, 63)]
-        shapes += [(20, 300, 1), (33, 1000, 999), (64, 2560, 128)]
         for M, N, K in shapes:
             scale = K**-0.5
             a_np = np.random.normal(0.0, scale, (M, K)).astype(np.float32)
@@ -965,13 +958,38 @@ class TestBlas(mlx_tests.MLXTestCase):
                 a, b, c = (mx.array(x).astype(dtype) for x in (a_np, b_np, c_np))
                 a_r, b_r, c_r = (np.array(x.astype(mx.float32)) for x in (a, b, c))
                 ref = a_r @ b_r.T
-                for layout, b_mx in (("nt", b.T), ("nn", mx.contiguous(b.T))):
-                    with self.subTest(shape=(M, N, K), dtype=str(dtype), layout=layout):
-                        out = (a @ b_mx).astype(mx.float32)
-                        self.assertTrue(np.allclose(out, ref, 1e-2, 0.05 * scale))
-                        out = mx.addmm(c, a, b_mx, 0.5, 2.0).astype(mx.float32)
-                        ref_c = 0.5 * ref + 2.0 * c_r
-                        self.assertTrue(np.allclose(out, ref_c, 1e-2, 0.125 * scale))
+                ref_c = 0.5 * ref + 2.0 * c_r
+                a_mx = {"n": a, "t": mx.contiguous(a.T).T}
+                b_mx = {"t": b.T, "n": mx.contiguous(b.T)}
+                for la in a_layouts:
+                    for lb in ("t", "n"):
+                        x, y = a_mx[la], b_mx[lb]
+                        with self.subTest(
+                            shape=(M, N, K), dtype=str(dtype), layout=la + lb
+                        ):
+                            out = (x @ y).astype(mx.float32)
+                            self.assertTrue(np.allclose(out, ref, 1e-2, 0.05 * scale))
+                            out = mx.addmm(c, x, y, 0.5, 2.0).astype(mx.float32)
+                            self.assertTrue(
+                                np.allclose(out, ref_c, 1e-2, 0.125 * scale)
+                            )
+
+    def test_thin_matmul(self):
+        if mx.default_device() == mx.cpu:
+            self.skipTest("requires GPU")
+
+        # few output columns or few rows with a transposed b takes the thin NAX
+        # kernel on Metal.
+        shapes = [(2048, 64, 2048), (2049, 48, 300), (4100, 16, 1), (1025, 24, 63)]
+        shapes += [(20, 300, 1), (33, 1000, 999), (64, 2560, 128)]
+        self._check_matmul_layouts(shapes)
+
+    def test_long_k_matmul(self):
+        if mx.default_device() == mx.cpu:
+            self.skipTest("requires GPU")
+
+        # Takes 128x128 NAX tiles on M5 Ultra, with M, N and K tails.
+        self._check_matmul_layouts([(4097, 4100, 8200)], a_layouts=("n", "t"))
 
     def test_matmul_large_output(self):
         if not mx.cuda.is_available() or mx.default_device() == mx.cpu:
