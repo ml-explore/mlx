@@ -882,8 +882,7 @@ void qvm_splitk(
     temp_shape.insert(temp_shape.begin(), 1);
   }
   temp_shape.insert(temp_shape.end() - 2, split_k);
-  auto intermediate =
-      scratch_alloc(std::move(temp_shape), x.dtype(), compute_encoder);
+  array intermediate = scratch_alloc(temp_shape, x.dtype(), compute_encoder);
 
   std::string type_string = get_type_string(x.dtype());
   std::string kname;
@@ -1266,7 +1265,7 @@ void qmm_int_nax(
 
   int k_partition_size = K / split_k;
   int split_k_partition_stride = M * N;
-  auto intermediate = scratch_alloc({split_k, M, N}, float32, compute_encoder);
+  array intermediate = scratch_alloc({split_k, M, N}, float32, compute_encoder);
   compute_encoder.set_output_array(intermediate, 5);
   compute_encoder.set_bytes(k_partition_size, 9);
   compute_encoder.set_bytes(split_k_partition_stride, 10);
@@ -1626,7 +1625,7 @@ void qmm_splitk_nax(
   int k_partition_size = K / split_k;
   int split_k_partition_stride = M * N;
 
-  auto intermediate = scratch_alloc({split_k, M, N}, float32, compute_encoder);
+  array intermediate = scratch_alloc({split_k, M, N}, float32, compute_encoder);
 
   std::string type_string = get_type_string(x.dtype());
   std::string kname;
@@ -1784,7 +1783,7 @@ void qmm_splitk(
   // rounded to the output type only once, after they're summed, as in
   // steel_matmul_splitk.
   auto& compute_encoder = metal::get_command_encoder(s);
-  auto intermediate = scratch_alloc({split_k, M, N}, float32, compute_encoder);
+  array intermediate = scratch_alloc({split_k, M, N}, float32, compute_encoder);
 
   // Grid: (N_tiles, M_tiles, split_k)
   MTL::Size group_dims(32, 2, 2);

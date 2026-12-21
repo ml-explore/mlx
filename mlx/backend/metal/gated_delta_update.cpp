@@ -333,15 +333,15 @@ void GatedDeltaUpdateVJP::eval_gpu(
   // The kernels accumulate their gradients as fp32, so we may need a cast.
   const bool stage_fp32 = (q.dtype() != float32);
 
-  auto dq_acc =
+  array dq_acc =
       stage_fp32 ? scratch_alloc(dq.shape(), float32, compute_encoder) : dq;
-  auto dk_acc =
+  array dk_acc =
       stage_fp32 ? scratch_alloc(dk.shape(), float32, compute_encoder) : dk;
-  auto dv_acc =
+  array dv_acc =
       stage_fp32 ? scratch_alloc(dv.shape(), float32, compute_encoder) : dv;
-  auto dg_acc =
+  array dg_acc =
       stage_fp32 ? scratch_alloc(dg.shape(), float32, compute_encoder) : dg;
-  auto db_acc =
+  array db_acc =
       stage_fp32 ? scratch_alloc(db.shape(), float32, compute_encoder) : db;
 
   array zero(0, float32);

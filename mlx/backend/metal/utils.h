@@ -5,7 +5,6 @@
 #include <algorithm>
 #include <charconv>
 #include <type_traits>
-#include <utility>
 
 #include "mlx/array.h"
 #include "mlx/backend/metal/device.h"
@@ -17,8 +16,8 @@ MLX_API std::string type_to_name(const Dtype& t);
 MLX_API std::string type_to_name(const array& a);
 
 inline array
-scratch_alloc(Shape shape, Dtype dtype, metal::CommandEncoder& enc) {
-  array a(std::move(shape), dtype, nullptr, {});
+scratch_alloc(const Shape& shape, Dtype dtype, metal::CommandEncoder& enc) {
+  array a(shape, dtype, nullptr, {});
   a.set_data(allocator::malloc(a.nbytes()));
   enc.add_temporary(a);
   return a;

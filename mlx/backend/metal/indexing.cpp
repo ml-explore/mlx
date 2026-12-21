@@ -665,7 +665,7 @@ void MaskedScatter::eval_gpu(const std::vector<array>& inputs, array& out) {
   }
 
   // Prefix (exclusive) of mask → scatter_offsets
-  auto scatter_offsets =
+  array scatter_offsets =
       scratch_alloc(mask_flat.shape(), uint32, compute_encoder);
 
   scan_gpu_inplace(

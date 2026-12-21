@@ -1454,9 +1454,9 @@ void sdpa_vjp_blocked(
   }
 
   // Temporary tiles. The scores S stay in float32 to keep precision.
-  auto s_buf = scratch_alloc({BH, BQ, BK}, float32, compute_encoder);
-  auto dp_buf = scratch_alloc({BH, BQ, BK}, ctype, compute_encoder);
-  auto p_buf = scratch_alloc({BH, BQ, BK}, ctype, compute_encoder);
+  array s_buf = scratch_alloc({BH, BQ, BK}, float32, compute_encoder);
+  array dp_buf = scratch_alloc({BH, BQ, BK}, ctype, compute_encoder);
+  array p_buf = scratch_alloc({BH, BQ, BK}, ctype, compute_encoder);
 
   // For half precision inputs Q and K operands stay in float32 too.
   const bool upcast = (ctype != float32);
@@ -1468,14 +1468,14 @@ void sdpa_vjp_blocked(
   }
 
   // Output of the gemms
-  auto dq_tile = scratch_alloc({BH, BQ, D}, gtype, compute_encoder);
-  auto dk_tile = scratch_alloc({BH, BK, D}, gtype, compute_encoder);
-  auto dv_tile = scratch_alloc({BH, BK, Dv}, ctype, compute_encoder);
+  array dq_tile = scratch_alloc({BH, BQ, D}, gtype, compute_encoder);
+  array dk_tile = scratch_alloc({BH, BK, D}, gtype, compute_encoder);
+  array dv_tile = scratch_alloc({BH, BK, Dv}, ctype, compute_encoder);
 
   // Accumulators for the result
-  auto dq_acc = scratch_alloc({B, H, qL, D}, float32, compute_encoder);
-  auto dk_acc = scratch_alloc({B, Hk, kL, D}, float32, compute_encoder);
-  auto dv_acc = scratch_alloc({B, Hk, kL, Dv}, float32, compute_encoder);
+  array dq_acc = scratch_alloc({B, H, qL, D}, float32, compute_encoder);
+  array dk_acc = scratch_alloc({B, Hk, kL, D}, float32, compute_encoder);
+  array dv_acc = scratch_alloc({B, Hk, kL, Dv}, float32, compute_encoder);
 
   std::vector<array> copies;
 
@@ -2124,7 +2124,7 @@ void ScaledDotProductAttentionVJP::eval_gpu(
   dk.set_data(allocator::malloc(dk.nbytes()));
   dv.set_data(allocator::malloc(dv.nbytes()));
 
-  auto odo = scratch_alloc({B, H, qL}, float32, compute_encoder);
+  array odo = scratch_alloc({B, H, qL}, float32, compute_encoder);
 
   std::string odo_name;
   odo_name.reserve(32);
