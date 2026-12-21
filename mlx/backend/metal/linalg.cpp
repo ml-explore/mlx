@@ -171,16 +171,16 @@ void svd_bidiagonal(
   const std::array dims{m, n, a.shape(-2), a.shape(-1)};
   const int elements = m * (compute_uv ? m : n);
   const int chunk = std::clamp<size_t>(chunk_elements / elements, 1, batch);
-  auto exponent = scratch_alloc({chunk}, int32, enc);
-  auto work = scratch_alloc(
+  array exponent = scratch_alloc({chunk}, int32, enc);
+  array work = scratch_alloc(
       {chunk, std::max(reduction_size(m, n), 2 * n * n)}, float32, enc);
-  auto basis = scratch_alloc({chunk, m + n, n}, float32, enc);
-  auto bands = scratch_alloc({chunk, 2, n}, float32, enc);
-  auto poles = scratch_alloc(
+  array basis = scratch_alloc({chunk, m + n, n}, float32, enc);
+  array bands = scratch_alloc({chunk, 2, n}, float32, enc);
+  array poles = scratch_alloc(
       {chunk, n, int(sizeof(Pole) / sizeof(float))}, float32, enc);
-  auto x = scratch_alloc({2, chunk, n, n}, float32, enc);
-  auto y = scratch_alloc({2, chunk, n, n}, float32, enc);
-  auto extended =
+  array x = scratch_alloc({2, chunk, n, n}, float32, enc);
+  array y = scratch_alloc({2, chunk, n, n}, float32, enc);
+  array extended =
       compute_uv && m != n ? scratch_alloc({chunk, m, m}, float32, enc) : x;
 
   // Kernels take inputs, outputs and one argument block, in that order.
@@ -373,11 +373,11 @@ void SVD::eval_gpu(
   enc.set_compute_pipeline_state(kernel);
   auto shape = values.shape();
   shape.push_back(sizeof(Column) / sizeof(uint32_t));
-  auto cols = scratch_alloc(shape, uint32, enc);
+  array cols = scratch_alloc(shape, uint32, enc);
   shape.pop_back();
   shape.back() = sizeof(State) / sizeof(uint32_t);
-  auto state = scratch_alloc(shape, uint32, enc);
-  auto work = scratch_alloc(a.shape(), a.dtype(), enc);
+  array state = scratch_alloc(shape, uint32, enc);
+  array work = scratch_alloc(a.shape(), a.dtype(), enc);
   enc.set_output_array(state, 1);
   enc.set_output_array(work, 2);
   enc.set_output_array(cols, 4);
