@@ -127,12 +127,17 @@ class SharedBuffer {
     return memory_regions_.at(protection_domain)->lkey;
   }
 
-  ibv_sge to_scatter_gather_entry(ibv_pd* protection_domain) const {
+  ibv_sge to_scatter_gather_entry(ibv_pd* protection_domain, size_t length)
+      const {
     ibv_sge entry;
     entry.addr = reinterpret_cast<uintptr_t>(data_);
-    entry.length = size();
+    entry.length = length;
     entry.lkey = local_key(protection_domain);
     return entry;
+  }
+
+  ibv_sge to_scatter_gather_entry(ibv_pd* protection_domain) const {
+    return to_scatter_gather_entry(protection_domain, size());
   }
 
   template <typename T>
@@ -198,12 +203,13 @@ struct Connection {
     failure_ = std::move(failure);
   }
 
-  void post_send(const SharedBuffer& buff, uint64_t work_request_id) {
+  void
+  post_send(const SharedBuffer& buff, uint64_t work_request_id, size_t length) {
     throw_if_failed();
 
     ibv_send_wr work_request, *bad_work_request;
 
-    auto entry = buff.to_scatter_gather_entry(protection_domain);
+    auto entry = buff.to_scatter_gather_entry(protection_domain, length);
     work_request.wr_id = work_request_id;
     work_request.sg_list = &entry;
     work_request.num_sge = 1;
@@ -218,12 +224,17 @@ struct Connection {
     }
   }
 
-  void post_recv(const SharedBuffer& buff, uint64_t work_request_id) {
+  void post_send(const SharedBuffer& buff, uint64_t work_request_id) {
+    post_send(buff, work_request_id, buff.size());
+  }
+
+  void
+  post_recv(const SharedBuffer& buff, uint64_t work_request_id, size_t length) {
     throw_if_failed();
 
     ibv_recv_wr work_request, *bad_work_request;
 
-    auto entry = buff.to_scatter_gather_entry(protection_domain);
+    auto entry = buff.to_scatter_gather_entry(protection_domain, length);
     work_request.wr_id = work_request_id;
     work_request.sg_list = &entry;
     work_request.num_sge = 1;
@@ -234,6 +245,10 @@ struct Connection {
         status != 0) {
       fail("Recv failed with error code " + std::to_string(status));
     }
+  }
+
+  void post_recv(const SharedBuffer& buff, uint64_t work_request_id) {
+    post_recv(buff, work_request_id, buff.size());
   }
 
   int poll(int num_completions, ibv_wc* work_completions) const {
