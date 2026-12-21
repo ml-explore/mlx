@@ -826,6 +826,13 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                         out = sdpa(q, k, v, scale=scale, sinks=s_in, force_fused=True)
                         self.assertEqualArray(out, ref, atol=1e-4, rtol=1e-4)
 
+            # Each transposed query should select the keys with the same sign.
+            q = mx.ones((2, 1, 2, D), mx.float16)
+            q[0] = -1
+            q = q.swapaxes(0, 2)
+            k = mx.repeat(q, 512, axis=2)
+            self.assertEqualArray(sdpa(q, k, k, scale=1, force_fused=True), q)
+
     def test_sdpa_fully_masked(self):
         Lkv = 8
         mask = mx.array(False)

@@ -263,8 +263,9 @@ template <typename T, int D, int V = D, int TK = (D + V > 512 ? 2 : 4)>
   const int num_q_heads = num_kv_heads * gqa_factor;
   const int q_batch_head_idx = (batch_idx * num_q_heads + q_head_idx);
   const int o_offset = q_batch_head_idx * q_seq_len + q_seq_idx;
-  const int q_offset =
-      query_transposed ? num_q_heads * q_seq_idx + q_batch_head_idx : o_offset;
+  const int q_offset = query_transposed
+      ? tpg.y * num_q_heads * q_seq_idx + q_batch_head_idx
+      : o_offset;
 
   queries += q_offset * D + simd_lid * qk_per_thread;
 
