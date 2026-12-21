@@ -394,6 +394,7 @@ struct PrimitiveFactory {
       SERIALIZE_PRIMITIVE(Greater),
       SERIALIZE_PRIMITIVE(GreaterEqual),
       SERIALIZE_PRIMITIVE(Hadamard),
+      SERIALIZE_PRIMITIVE(Hypot),
       SERIALIZE_PRIMITIVE(Imag),
       SERIALIZE_PRIMITIVE(Less),
       SERIALIZE_PRIMITIVE(LessEqual),

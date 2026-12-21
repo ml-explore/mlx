@@ -4,9 +4,11 @@
 
 #include <Metal/Metal.hpp>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
+#include <vector>
 
 #include "mlx/array.h"
 #include "mlx/backend/common/custom_kernel.h"
@@ -52,6 +54,17 @@ class MLX_API CommandEncoder {
 
   void add_temporary(array arr);
   void add_temporaries(std::vector<array> arrays);
+
+  // Reserve capacity for retaining `arr`'s inputs/siblings (and optional
+  // cross-stream output buffer) before eval_gpu queues work, so retention
+  // after eval_gpu cannot fail with bad_alloc.
+  void reserve_retained(const array& arr, bool needs_fence = false);
+  // Retain `arr`'s input and sibling storage until the current command buffer
+  // completes, skipping storage donated to `arr` itself.
+  void retain_inputs(const array& arr);
+  // Retain `arr`'s raw output MTL::Buffer until the current command buffer
+  // completes (for cross-stream reads).
+  void retain_output(const array& arr);
 
   void dispatch_threadgroups(MTL::Size grid_dims, MTL::Size group_dims);
   void dispatch_threads(MTL::Size grid_dims, MTL::Size group_dims);
@@ -154,6 +167,10 @@ class MLX_API CommandEncoder {
 #ifndef NDEBUG
   std::vector<void*> registered_data_ptrs_;
 #endif
+
+  // Array storage and raw buffers retained until the next commit().
+  std::vector<std::shared_ptr<array::Data>> pending_retained_;
+  std::vector<NS::SharedPtr<MTL::Buffer>> pending_retained_buffers_;
 
   // A map of prior command encoder outputs to their corresponding fence.
   std::unordered_map<const void*, NS::SharedPtr<MTL::Fence>> prev_ce_outputs_;

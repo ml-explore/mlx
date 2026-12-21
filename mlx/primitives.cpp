@@ -2820,6 +2820,55 @@ std::vector<array> GreaterEqual::jvp(
   return {zeros(shape, tangents[0].dtype(), stream())};
 }
 
+std::vector<array> Hypot::vjp(
+    const std::vector<array>& primals,
+    const std::vector<array>& cotangents,
+    const std::vector<int>& argnums,
+    const std::vector<array>& outputs) {
+  assert(primals.size() == 2);
+  assert(cotangents.size() == 1);
+  assert(outputs.size() == 1);
+
+  const auto& s = stream();
+  const array& h = outputs[0];
+  const array& dy = cotangents[0];
+
+  std::vector<array> grads;
+  grads.reserve(argnums.size());
+  for (auto arg : argnums) {
+    grads.emplace_back(multiply(divide(primals[arg], h, s), dy, s));
+  }
+  return grads;
+}
+
+std::vector<array> Hypot::jvp(
+    const std::vector<array>& primals,
+    const std::vector<array>& tangents,
+    const std::vector<int>& argnums) {
+  assert(primals.size() == 2);
+  assert(tangents.size() == argnums.size());
+
+  const auto& s = stream();
+  auto h = hypot(primals[0], primals[1], s);
+  auto jvp_fun = [&](int i) {
+    return multiply(divide(primals[argnums[i]], h, s), tangents[i], s);
+  };
+  auto out = jvp_fun(0);
+  if (argnums.size() > 1) {
+    out = add(out, jvp_fun(1), s);
+  }
+  return {out};
+}
+
+std::pair<std::vector<array>, std::vector<int>> Hypot::vmap(
+    const std::vector<array>& inputs,
+    const std::vector<int>& axes) {
+  assert(inputs.size() == 2);
+  assert(axes.size() == 2);
+  auto [a, b, to_ax] = vmap_binary_op(inputs, axes, stream());
+  return {{hypot(a, b, stream())}, {to_ax}};
+}
+
 std::vector<array> Imag::vjp(
     const std::vector<array>& primals,
     const std::vector<array>& cotangents,

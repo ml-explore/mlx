@@ -1,5 +1,6 @@
 // Copyright © 2023-2024 Apple Inc.
 
+#include <algorithm>
 #include <cstdlib>
 #include <functional>
 #include <sstream>
@@ -454,6 +455,45 @@ void CommandEncoder::add_temporaries(std::vector<array> arrays) {
       std::make_move_iterator(arrays.end()));
 }
 
+void CommandEncoder::reserve_retained(const array& arr, bool needs_fence) {
+  // std::vector::reserve() allocates exact capacity in libc++, so grow
+  // geometrically to avoid O(N^2) reallocations past the initial capacity.
+  auto reserve_for = [](auto& vec, size_t extra, size_t min_cap) {
+    const size_t needed = vec.size() + extra;
+    if (vec.capacity() < needed) {
+      vec.reserve(std::max({min_cap, vec.capacity() * 2, needed}));
+    }
+  };
+  if (const size_t extra = arr.inputs().size() + arr.siblings().size();
+      extra > 0) {
+    reserve_for(pending_retained_, extra, 64);
+  }
+  if (needs_fence) {
+    reserve_for(pending_retained_buffers_, 1, 8);
+  }
+}
+
+void CommandEncoder::retain_inputs(const array& arr) {
+  const void* out_data = arr.data_shared_ptr().get();
+  for (const auto& in : arr.inputs()) {
+    if (const auto& p = in.data_shared_ptr(); p && p.get() != out_data) {
+      pending_retained_.push_back(p);
+    }
+  }
+  for (const auto& s : arr.siblings()) {
+    if (const auto& p = s.data_shared_ptr(); p && p.get() != out_data) {
+      pending_retained_.push_back(p);
+    }
+  }
+}
+
+void CommandEncoder::retain_output(const array& arr) {
+  if (auto* ptr = arr.buffer().ptr(); ptr) {
+    pending_retained_buffers_.push_back(
+        NS::RetainPtr(static_cast<MTL::Buffer*>(ptr)));
+  }
+}
+
 void CommandEncoder::maybeInsertBarrier() {
   if (needs_barrier_) {
     get_command_encoder()->memoryBarrier(MTL::BarrierScopeBuffers);
@@ -614,16 +654,28 @@ void CommandEncoder::commit(std::function<void()> completion) {
   }
   struct Done {
     Error* error;
+    std::vector<std::shared_ptr<array::Data>> retained;
+    std::vector<NS::SharedPtr<MTL::Buffer>> retained_buffers;
     std::vector<Event> wait_events;
     std::vector<std::tuple<Event, uint64_t>> signal_events;
     std::function<void()> completion;
   };
-  // Allocate before the events move, so a failure keeps them alive. With only
-  // done captured, std::function keeps the handler inline.
+  // Allocate before events and retained buffers move, so a failure keeps them
+  // alive. With only done captured, std::function keeps the handler inline.
   auto done = std::make_shared<Done>(&error_);
   buffer_->addCompletedHandler([done](MTL::CommandBuffer* cbuf) {
-    auto& [error, wait_events, signal_events, completion] = *done;
+    auto& [error, retained, retained_buffers, wait_events, signal_events, completion] =
+        *done;
     auto& error_ = *error;
+    // Release MLX-owned buffers before completion() wakes wait_for_capacity(),
+    // so active_memory and buffer_cache reflect the finished command buffer.
+    // Unowned external deleters and raw cross-stream MTL::Buffer retains are
+    // released by ~Done() after completion() and event signaling.
+    for (auto& data : retained) {
+      if (data->is_owned()) {
+        data.reset();
+      }
+    }
     if (completion) {
       completion();
     }
@@ -657,6 +709,8 @@ void CommandEncoder::commit(std::function<void()> completion) {
       }
     }
   });
+  done->retained.swap(pending_retained_);
+  done->retained_buffers.swap(pending_retained_buffers_);
   done->wait_events = std::move(wait_events_);
   done->signal_events = std::move(signal_events_);
   done->completion = std::move(completion);

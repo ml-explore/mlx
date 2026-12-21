@@ -1348,13 +1348,6 @@ array ensure_row_contiguous(const array& x, metal::Device& d, const Stream& s) {
   }
 }
 
-array vjp_alloc(Shape shape, Dtype dt, const Stream& s) {
-  array a(std::move(shape), dt, nullptr, {});
-  a.set_data(allocator::malloc(a.nbytes()));
-  metal::get_command_encoder(s).add_temporary(a);
-  return a;
-}
-
 // Takes a view of the buffer
 array vjp_view(const array& base, Shape shape) {
   array v(shape, base.dtype(), nullptr, {});
@@ -1461,28 +1454,28 @@ void sdpa_vjp_blocked(
   }
 
   // Temporary tiles. The scores S stay in float32 to keep precision.
-  array s_buf = vjp_alloc({BH, BQ, BK}, float32, s);
-  array dp_buf = vjp_alloc({BH, BQ, BK}, ctype, s);
-  array p_buf = vjp_alloc({BH, BQ, BK}, ctype, s);
+  array s_buf = scratch_alloc({BH, BQ, BK}, float32, compute_encoder);
+  array dp_buf = scratch_alloc({BH, BQ, BK}, ctype, compute_encoder);
+  array p_buf = scratch_alloc({BH, BQ, BK}, ctype, compute_encoder);
 
   // For half precision inputs Q and K operands stay in float32 too.
   const bool upcast = (ctype != float32);
   std::optional<array> q32_buf;
   std::optional<array> k32_buf;
   if (upcast) {
-    q32_buf = vjp_alloc({B, H, BQ, D}, float32, s);
-    k32_buf = vjp_alloc({B, Hk, BK, D}, float32, s);
+    q32_buf = scratch_alloc({B, H, BQ, D}, float32, compute_encoder);
+    k32_buf = scratch_alloc({B, Hk, BK, D}, float32, compute_encoder);
   }
 
   // Output of the gemms
-  array dq_tile = vjp_alloc({BH, BQ, D}, gtype, s);
-  array dk_tile = vjp_alloc({BH, BK, D}, gtype, s);
-  array dv_tile = vjp_alloc({BH, BK, Dv}, ctype, s);
+  array dq_tile = scratch_alloc({BH, BQ, D}, gtype, compute_encoder);
+  array dk_tile = scratch_alloc({BH, BK, D}, gtype, compute_encoder);
+  array dv_tile = scratch_alloc({BH, BK, Dv}, ctype, compute_encoder);
 
   // Accumulators for the result
-  array dq_acc = vjp_alloc({B, H, qL, D}, float32, s);
-  array dk_acc = vjp_alloc({B, Hk, kL, D}, float32, s);
-  array dv_acc = vjp_alloc({B, Hk, kL, Dv}, float32, s);
+  array dq_acc = scratch_alloc({B, H, qL, D}, float32, compute_encoder);
+  array dk_acc = scratch_alloc({B, Hk, kL, D}, float32, compute_encoder);
+  array dv_acc = scratch_alloc({B, Hk, kL, Dv}, float32, compute_encoder);
 
   std::vector<array> copies;
 
@@ -2131,9 +2124,7 @@ void ScaledDotProductAttentionVJP::eval_gpu(
   dk.set_data(allocator::malloc(dk.nbytes()));
   dv.set_data(allocator::malloc(dv.nbytes()));
 
-  array odo({B, H, qL}, float32, nullptr, {});
-  odo.set_data(allocator::malloc(odo.nbytes()));
-  compute_encoder.add_temporary(odo);
+  array odo = scratch_alloc({B, H, qL}, float32, compute_encoder);
 
   std::string odo_name;
   odo_name.reserve(32);

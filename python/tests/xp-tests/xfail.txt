@@ -33,7 +33,6 @@ array_api_tests/test_has_names.py::test_has_names[linalg-matrix_power]
 array_api_tests/test_has_names.py::test_has_names[linalg-matrix_rank]
 array_api_tests/test_has_names.py::test_has_names[linalg-svdvals]
 array_api_tests/test_has_names.py::test_has_names[elementwise-copysign]
-array_api_tests/test_has_names.py::test_has_names[elementwise-hypot]
 array_api_tests/test_has_names.py::test_has_names[elementwise-nextafter]
 array_api_tests/test_has_names.py::test_has_names[array_method-to_device]
 array_api_tests/test_has_names.py::test_has_names[array_attribute-device]
@@ -70,7 +69,6 @@ array_api_tests/test_signatures.py::test_extension_func_signature[linalg.solve]
 ## Missing functions
 array_api_tests/test_signatures.py::test_array_method_signature[to_device]
 array_api_tests/test_signatures.py::test_func_signature[nextafter]
-array_api_tests/test_signatures.py::test_func_signature[hypot]
 array_api_tests/test_signatures.py::test_func_signature[copysign]
 array_api_tests/test_signatures.py::test_func_signature[nonzero]
 array_api_tests/test_signatures.py::test_func_signature[isin]
@@ -119,10 +117,8 @@ array_api_tests/test_signatures.py::test_func_signature[clip]
 # test_operators_and_elementwise_functions.py
 ## Missing functions
 array_api_tests/test_operators_and_elementwise_functions.py::test_copysign
-array_api_tests/test_operators_and_elementwise_functions.py::test_hypot
 array_api_tests/test_operators_and_elementwise_functions.py::test_nextafter
 array_api_tests/test_operators_and_elementwise_functions.py::test_binary_with_scalars_real[nextafter]
-array_api_tests/test_operators_and_elementwise_functions.py::test_binary_with_scalars_real[hypot]
 array_api_tests/test_operators_and_elementwise_functions.py::test_binary_with_scalars_real[copysign]
 
 ## Missing complex kernels

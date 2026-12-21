@@ -50,6 +50,7 @@ SIMD_FP16_DEFAULT_UNARY(tanh)
     return op(a, b);                                                         \
   }
 SIMD_FP16_DEFAULT_BINARY(atan2)
+SIMD_FP16_DEFAULT_BINARY(hypot)
 SIMD_FP16_DEFAULT_BINARY(remainder)
 SIMD_FP16_DEFAULT_BINARY(pow)
 

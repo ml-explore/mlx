@@ -340,6 +340,15 @@ Simd<T, 1> atan2(Simd<T, 1> a, Simd<T, 1> b) {
   return std::atan2(a.value, b.value);
 }
 
+template <typename T>
+Simd<T, 1> hypot(Simd<T, 1> a, Simd<T, 1> b) {
+  if constexpr (std::is_same_v<T, double>) {
+    return std::hypot(a.value, b.value);
+  } else {
+    return std::hypot(static_cast<float>(a.value), static_cast<float>(b.value));
+  }
+}
+
 #define DEFAULT_COMPARISONS(OP)                             \
   template <typename T1, typename T2>                       \
   Simd<bool, 1> operator OP(Simd<T1, 1> a, Simd<T2, 1> b) { \

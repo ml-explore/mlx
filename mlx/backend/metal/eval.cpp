@@ -33,6 +33,9 @@ void eval(array& arr, bool needs_fence) {
   auto* command_buffer = encoder.get_command_buffer();
 
   auto outputs = arr.outputs();
+  // Reserve retention capacity before eval_gpu queues work so retention
+  // cannot fail with bad_alloc after the kernel is encoded.
+  encoder.reserve_retained(arr, needs_fence);
   {
     // If the array is a tracer hold a reference
     // to its inputs so they don't get donated
@@ -50,20 +53,10 @@ void eval(array& arr, bool needs_fence) {
     sib.set_status(array::Status::evaluated);
   }
 
-  // Use a std::vector backed unordered_set, which is effient to insert/erase,
-  // and cheap to move.
-  SmallUnorderedSet<std::shared_ptr<array::Data>, 0> buffers;
-
-  for (auto& in : arr.inputs()) {
-    buffers.insert(in.data_shared_ptr());
-  }
-  for (auto& s : arr.siblings()) {
-    buffers.insert(s.data_shared_ptr());
-  }
-  // Remove the output if it was donated to by an input
-  if (auto it = buffers.find(arr.data_shared_ptr()); it != buffers.end()) {
-    buffers.erase(it);
-  }
+  // Accumulate input/sibling retention into the encoder so one completion
+  // handler per commit retains all buffers for this command buffer (capacity
+  // was reserved above, so this cannot throw).
+  encoder.retain_inputs(arr);
 
 #ifndef NDEBUG
   encoder.verify_graph(arr.primitive().name(), arr.inputs(), outputs);
@@ -71,23 +64,14 @@ void eval(array& arr, bool needs_fence) {
 
   // Retain the raw buffer of output when it is passed to another stream, see
   // test_gpu_output_read_on_other_stream_lifetime for the test case.
-  NS::SharedPtr<MTL::Buffer> buf;
   if (needs_fence) {
-    if (auto* ptr = arr.buffer().ptr(); ptr) {
-      buf = NS::RetainPtr(static_cast<MTL::Buffer*>(ptr));
-    }
+    encoder.retain_output(arr);
   }
 
   if (encoder.needs_commit()) {
     encoder.end_encoding();
     auto active = std::make_shared<scheduler::ActiveTask>(s);
-    encoder.commit([active,
-                    buffers = std::move(buffers),
-                    buf = std::move(buf)]() { active->done(); });
-  } else {
-    command_buffer->addCompletedHandler(
-        [buffers = std::move(buffers),
-         buf = std::move(buf)](MTL::CommandBuffer* cbuf) {});
+    encoder.commit([active]() { active->done(); });
   }
 }
 

@@ -376,9 +376,7 @@ void all_reduce_dispatch(
     }
 
     // Allocate an intermediate tensor to hold results if needed
-    array intermediate({n_rows}, out_type, nullptr, {});
-    intermediate.set_data(allocator::malloc(intermediate.nbytes()));
-    compute_encoder.add_temporary(intermediate);
+    array intermediate = scratch_alloc({n_rows}, out_type, compute_encoder);
 
     // 1st pass
     size_t row_size = (in_size + n_rows - 1) / n_rows;
@@ -660,9 +658,8 @@ void strided_reduce_longcolumn(
   intermediate_shape.push_back(outer_blocks);
   intermediate_shape.insert(
       intermediate_shape.end(), out.shape().begin(), out.shape().end());
-  array intermediate(std::move(intermediate_shape), out_type, nullptr, {});
-  intermediate.set_data(allocator::malloc(intermediate.nbytes()));
-  compute_encoder.add_temporary(intermediate);
+  array intermediate =
+      scratch_alloc(intermediate_shape, out_type, compute_encoder);
 
   // Prepare the arguments for the kernel
   args.reduce_shape.push_back(args.reduction_size);
@@ -833,9 +830,8 @@ void strided_reduce_2pass(
   intermediate_shape.push_back(32);
   intermediate_shape.insert(
       intermediate_shape.end(), out.shape().begin(), out.shape().end());
-  array intermediate(std::move(intermediate_shape), out_type, nullptr, {});
-  intermediate.set_data(allocator::malloc(intermediate.nbytes()));
-  compute_encoder.add_temporary(intermediate);
+  array intermediate =
+      scratch_alloc(intermediate_shape, out_type, compute_encoder);
 
   // Prepare the arguments for the kernel
   args.reduce_shape.push_back(args.reduction_size);
