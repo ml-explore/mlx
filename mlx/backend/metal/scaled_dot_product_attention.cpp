@@ -1843,13 +1843,27 @@ bool ScaledDotProductAttention::use_fallback(
       return true;
     }
     if (!is_half) {
-      return gqa_factor != 8 || has_arr_mask;
+      if (gqa_factor == 8 && !has_arr_mask) {
+        return false;
+      } else {
+        return true;
+      }
     }
-    // Masked decode benefits from fusion at short context lengths.
-    const bool short_masked = has_arr_mask && key_sequence_length < 1536;
-    return gqa_factor < 4 || gqa_factor > 20 ||
-        (gqa_factor > 8 && int64_t(q.shape(0)) * num_kv_heads <= 1 &&
-         !short_masked);
+    if (gqa_factor >= 4 && gqa_factor <= 8) {
+      return false;
+    } else if (gqa_factor >= 9 && gqa_factor <= 20) {
+      if (has_arr_mask && key_sequence_length < 1536) {
+        // Masked decode benefits from fusion at short context lengths.
+        return false;
+      }
+      if (int64_t(q.shape(0)) * num_kv_heads > 1) {
+        // Multiple batch/KV heads keep two-pass vector attention busy.
+        return false;
+      }
+      return true;
+    } else {
+      return true;
+    }
   }
 
   // Unfused path is faster for following shapes.

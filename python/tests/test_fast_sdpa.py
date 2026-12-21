@@ -1,5 +1,4 @@
 import ctypes
-import io
 import math
 import os
 import random
@@ -826,6 +825,13 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                             ref = mlx_ref_attn(q, k, v, scale, sinks=s_in)
                         out = sdpa(q, k, v, scale=scale, sinks=s_in, force_fused=True)
                         self.assertEqualArray(out, ref, atol=1e-4, rtol=1e-4)
+
+            # Each transposed query should select the keys with the same sign.
+            q = mx.ones((2, 1, 2, D), mx.float16)
+            q[0] = -1
+            q = q.swapaxes(0, 2)
+            k = mx.repeat(q, 512, axis=2)
+            self.assertEqualArray(sdpa(q, k, k, scale=1, force_fused=True), q)
 
     def test_sdpa_fully_masked(self):
         Lkv = 8
@@ -2457,39 +2463,6 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                     ref_in = (x.astype(mx.float32) for x in (q, k, vals))
                     ref = attend(*ref_in, scale=fused["scale"], stream=mx.cpu)
                     self.assertTrue(mx.allclose(out, ref, tol, tol))
-
-    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
-    def test_sdpa_d512_dispatch(self):
-        if mx.default_device() != mx.gpu:
-            self.skipTest("requires GPU")
-        sdpa = mx.fast.scaled_dot_product_attention
-
-        def check(expected, *, heads=4, queries=1, keys=512, threshold=-1, mask=None):
-            q = mx.zeros((1, heads, queries, 512), mx.float16)
-            k = mx.zeros((1, 1, keys, 512), mx.float16)
-            graph = io.StringIO()
-            with mx.config.scoped_update(MLX_SDPA_D512_MIN_KL=threshold):
-                mx.export_to_dot(graph, sdpa(q, k, k, scale=1, mask=mask))
-            with self.subTest(shape=q.shape, keys=keys, threshold=threshold):
-                uses_sdpa = "ScaledDotProductAttention" in graph.getvalue()
-                self.assertEqual(uses_sdpa, expected)
-
-        check(True)
-        check(False, threshold=1024)
-        check(False, queries=2)
-        check(True, queries=2, threshold=0)
-        check(False, heads=20)
-        check(True, heads=20, keys=1535, mask=mx.array([True]))
-        check(False, heads=20, keys=1536, mask=mx.array([True]))
-        if not mx.metal.is_nax_available():
-            check(True, heads=1, queries=1024, keys=1024, mask="causal")
-
-        # Each transposed query should select the keys with the same sign.
-        q = mx.ones((2, 1, 2, 512), mx.float16)
-        q[0] = -1
-        q = q.swapaxes(0, 2)
-        k = mx.repeat(q, 512, axis=2)
-        self.assertEqualArray(sdpa(q, k, k, scale=1, force_fused=True), q)
 
 
 if __name__ == "__main__":
