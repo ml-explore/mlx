@@ -2310,12 +2310,6 @@ array any(
 
 namespace {
 
-std::vector<int> all_axes(const array& a) {
-  std::vector<int> axes(a.ndim());
-  std::iota(axes.begin(), axes.end(), 0);
-  return axes;
-}
-
 array sum_or_prod(
     const array& a,
     const std::vector<int>& axes,
@@ -2354,16 +2348,10 @@ array sum_or_prod(
 
 } // namespace
 
-array sum(const array& a, bool keepdims, StreamOrDevice s /* = {} */) {
-  return sum(a, all_axes(a), keepdims, s);
-}
-
-array sum(
-    const array& a,
-    bool keepdims,
-    Dtype dtype,
-    StreamOrDevice s /* = {} */) {
-  return sum(a, all_axes(a), keepdims, dtype, s);
+array sum(const array& a, bool keepdims, StreamOrDevice s /* = {}*/) {
+  std::vector<int> axes(a.ndim());
+  std::iota(axes.begin(), axes.end(), 0);
+  return sum(a, axes, keepdims, s);
 }
 
 array sum(
@@ -2625,16 +2613,10 @@ array std(
   return std(a, std::vector<int>{axis}, keepdims, ddof, to_stream(s));
 }
 
-array prod(const array& a, bool keepdims, StreamOrDevice s /* = {} */) {
-  return prod(a, all_axes(a), keepdims, s);
-}
-
-array prod(
-    const array& a,
-    bool keepdims,
-    Dtype dtype,
-    StreamOrDevice s /* = {} */) {
-  return prod(a, all_axes(a), keepdims, dtype, s);
+array prod(const array& a, bool keepdims, StreamOrDevice s /* = {}*/) {
+  std::vector<int> axes(a.ndim());
+  std::iota(axes.begin(), axes.end(), 0);
+  return prod(a, axes, keepdims, s);
 }
 
 array prod(
@@ -6824,7 +6806,7 @@ array trace(
     int axis2,
     Dtype dtype,
     StreamOrDevice s /* = {} */) {
-  return sum(trace_diagonal(a, offset, axis1, axis2, s), -1, false, dtype, s);
+  return sum(trace_diagonal(a, offset, axis1, axis2, s), {-1}, false, dtype, s);
 }
 
 array trace(

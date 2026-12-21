@@ -1224,12 +1224,8 @@ TEST_CASE("test reduction ops") {
 
   {
     auto x = array({1.5f, 2.5f, 3.5f, 4.5f}, {2, 2});
-    CHECK_EQ(sum(x, int32).item<int>(), 10);
-    CHECK_EQ(prod(x, int32).item<int>(), 24);
-    CHECK_EQ(sum(x, 1, true, int8).shape(), (Shape{2, 1}));
+    CHECK_EQ(sum(x, {0, 1}, false, int32).item<int>(), 10);
     CHECK_EQ(prod(x, {0, 1}, false, uint8).dtype(), uint8);
-    CHECK_EQ(sum(x, false, int32, Device::cpu).item<int>(), 10);
-    CHECK_EQ(prod(x, 0, false, {}).dtype(), float32);
   }
 
   // Test unsigned sum
