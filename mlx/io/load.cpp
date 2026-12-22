@@ -525,9 +525,28 @@ ThreadPool& thread_pool() {
   return *pool_;
 }
 
-#ifdef __APPLE__
-
 namespace {
+
+bool pread_all(int fd, size_t offset, size_t size, char* buffer) {
+  while (size != 0) {
+    auto m = pread(fd, buffer, size, offset);
+    if (m < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+    if (m == 0) {
+      return false;
+    }
+    buffer += m;
+    size -= m;
+    offset += m;
+  }
+  return true;
+}
+
+#ifdef __APPLE__
 
 // The files open for loading. A file can have many readers but counts once.
 struct OpenFiles {
@@ -547,43 +566,20 @@ OpenFiles& open_files() {
   return *files;
 }
 
-// A cached read leaves a second copy of the file in memory. When memory is
-// short, macOS can keep that copy and compress the memory of other apps. Use
-// the file cache only if two copies of all open files fit in free memory.
-bool use_file_cache() {
-  auto& open = open_files();
-  std::lock_guard<std::mutex> lock(open.mtx);
-  if (!open.cached) {
-    int64_t size = 0;
-    for (auto& [path, file] : open.files) {
-      size += file.size;
-    }
-    // Each call to mach_host_self() adds a port right, so call it once.
-    static const mach_port_t host = mach_host_self();
-    vm_statistics64_data_t stats{};
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    auto status = host_statistics64(
-        host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&stats), &count);
-    // The free count includes speculative pages, which hold file data.
-    auto free_pages =
-        int64_t(stats.free_count) - int64_t(stats.speculative_count);
-    open.cached = status != KERN_SUCCESS ||
-        free_pages * int64_t(vm_kernel_page_size) > 2 * size;
-  }
-  return *open.cached;
-}
-
-// F_NOCACHE skips the file cache only if the file offset and the buffer are
-// aligned, so read whole pages into an aligned buffer and copy the bytes out.
+// A misaligned file offset or buffer can send the whole read through the
+// file cache even with F_NOCACHE. Read whole pages to cover both boundaries.
 bool pread_uncached(int fd, size_t offset, size_t size, char* data) {
-  fcntl(fd, F_NOCACHE, 1);
+  if (offset % vm_page_size == 0 && size % vm_page_size == 0 &&
+      reinterpret_cast<uintptr_t>(data) % vm_page_size == 0) {
+    return pread_all(fd, offset, size, data);
+  }
   constexpr size_t max_read = 1 << 22;
   size_t capacity =
       std::min<size_t>(max_read, round_page(offset % vm_page_size + size));
   std::unique_ptr<char, decltype(&free)> buffer(
       static_cast<char*>(valloc(capacity)), free);
   if (!buffer) {
-    return false;
+    return pread_all(fd, offset, size, data);
   }
   while (size != 0) {
     size_t skip = offset % vm_page_size;
@@ -607,7 +603,48 @@ bool pread_uncached(int fd, size_t offset, size_t size, char* data) {
   return true;
 }
 
+#endif // __APPLE__
+
 } // namespace
+
+#ifdef __APPLE__
+
+// A cached read leaves a second copy of the file in memory. When memory is
+// short, macOS can keep that copy and compress the memory of other apps. Use
+// the file cache only if two copies of all open files fit in free memory.
+bool ParallelFileReader::use_uncached_io() {
+  auto& open = open_files();
+  std::lock_guard<std::mutex> lock(open.mtx);
+  if (nocache_.has_value()) {
+    return *nocache_;
+  }
+  if (!open.cached) {
+    // Each call to mach_host_self() adds a port right, so call it once.
+    static const mach_port_t host = mach_host_self();
+    vm_statistics64_data_t stats{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    auto status = host_statistics64(
+        host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&stats), &count);
+    // The free count includes speculative pages, which hold file data.
+    auto free_pages =
+        int64_t(stats.free_count) - int64_t(stats.speculative_count);
+    int64_t remaining = free_pages * int64_t(vm_kernel_page_size) / 2;
+    for (const auto& [path, file] : open.files) {
+      if (file.size >= remaining) {
+        remaining = 0;
+        break;
+      }
+      remaining -= file.size;
+    }
+    open.cached = status != KERN_SUCCESS || remaining > 0;
+  }
+  if (*open.cached) {
+    return false;
+  }
+  // F_NOCACHE stays set for the lifetime of this open file.
+  nocache_ = fcntl(fd_, F_NOCACHE, 1) == 0;
+  return *nocache_;
+}
 
 #endif // __APPLE__
 
@@ -619,8 +656,11 @@ ParallelFileReader::ParallelFileReader(std::string file_path)
     std::lock_guard<std::mutex> lock(open.mtx);
     auto& file = open.files[label_];
     if (file.readers++ == 0) {
-      file.size = lseek(fd_, 0, SEEK_END);
-      lseek(fd_, 0, SEEK_SET);
+      auto size = lseek(fd_, 0, SEEK_END);
+      if (size >= 0) {
+        file.size = size;
+        lseek(fd_, 0, SEEK_SET);
+      }
       open.cached.reset();
     }
   }
@@ -669,38 +709,22 @@ void ParallelFileReader::read(char* data, size_t n) {
 }
 
 void ParallelFileReader::read(char* data, size_t n, size_t offset) {
-  auto readfn = [fd = fd_](size_t offset, size_t size, char* buffer) -> bool {
+  auto readfn = pread_all;
 #ifdef __APPLE__
-    if (!use_file_cache()) {
-      return pread_uncached(fd, offset, size, buffer);
-    }
-#endif // __APPLE__
-    while (size != 0) {
-      auto m = pread(fd, buffer, size, offset);
-      if (m < 0) {
-        if (errno == EINTR) {
-          continue;
-        }
-        return false;
-      }
-      if (m == 0) {
-        return false;
-      }
-      buffer += m;
-      size -= m;
-      offset += m;
-    }
-    return true;
-  };
+  if (n && use_uncached_io()) {
+    readfn = pread_uncached;
+  }
+#endif
   // Read the whole batches in the pool and what is left in this thread.
   std::vector<std::future<bool>> futs;
   while (n >= batch_size_) {
-    futs.emplace_back(thread_pool().enqueue(readfn, offset, batch_size_, data));
+    futs.emplace_back(
+        thread_pool().enqueue(readfn, fd_, offset, batch_size_, data));
     data += batch_size_;
     offset += batch_size_;
     n -= batch_size_;
   }
-  bool ok = n == 0 || readfn(offset, n, data);
+  bool ok = n == 0 || readfn(fd_, offset, n, data);
 
   // Wait for every batch, they all write into |data|.
   for (auto& f : futs) {

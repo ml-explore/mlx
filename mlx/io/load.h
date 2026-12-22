@@ -6,6 +6,7 @@
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -132,6 +133,11 @@ class ParallelFileReader : public Reader {
   // the reader is destroyed. It cannot be io::thread_pool(), the tasks that
   // run there wait for these batches and would deadlock in the same pool.
   ThreadPool& thread_pool();
+
+#ifdef __APPLE__
+  bool use_uncached_io();
+  std::optional<bool> nocache_;
+#endif
 
   int fd_;
   std::string label_;
