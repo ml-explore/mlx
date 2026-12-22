@@ -492,6 +492,41 @@ class TestLinalg(mlx_tests.MLXTestCase):
             self.assertEqual(U_c64.dtype, mx.complex64)
             self.assertEqual(Vt_c64.dtype, mx.complex64)
 
+    def test_svdvals(self):
+        A = mx.array([[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]], dtype=mx.float32)
+
+        # svdvals returns the same singular values as svd(compute_uv=False)
+        self.assertTrue(
+            mx.allclose(
+                mx.linalg.svdvals(A),
+                mx.linalg.svd(A, compute_uv=False),
+                rtol=1e-5,
+                atol=1e-7,
+            )
+        )
+
+        # and matches numpy
+        self.assertTrue(
+            mx.allclose(
+                mx.linalg.svdvals(A),
+                mx.array(np.linalg.svd(np.array(A), compute_uv=False)),
+                rtol=1e-5,
+                atol=1e-6,
+            )
+        )
+
+        # batched input: one set of singular values per matrix
+        AB = mx.stack([A, A + 10.0])
+        self.assertEqual(mx.linalg.svdvals(AB).shape, (2, 3))
+        self.assertTrue(
+            mx.allclose(
+                mx.linalg.svdvals(AB),
+                mx.linalg.svd(AB, compute_uv=False),
+                rtol=1e-5,
+                atol=1e-7,
+            )
+        )
+
     @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
     def test_svd_metal(self):
         def check(a, *, rtol=0, atol=None):

@@ -327,6 +327,32 @@ void init_linalg(nb::module_& parent_module) {
               ``A = U @ diag(S) @ Vt``. If compute_uv is ``False`` returns singular values array ``S``.
       )pbdoc");
   m.def(
+      "svdvals",
+      [](const mx::array& a, mx::StreamOrDevice s) {
+        return mx::linalg::svd(a, /* compute_uv = */ false, s).at(0);
+      },
+      "a"_a,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      nb::sig(
+          "def svdvals(a: array, *, stream: StreamOrDevice = None) -> array"),
+      R"pbdoc(
+        Compute the singular values of a matrix without the singular vectors.
+
+        This function supports arrays with at least 2 dimensions. When the input
+        has more than two dimensions, the singular values are computed for each
+        matrix in the last two dimensions of ``a``.
+
+        Args:
+            a (array): Input array.
+            stream (Stream, optional): Stream or device. Defaults to ``None``
+              in which case the default stream of the default device is used.
+
+        Returns:
+            array: The singular values of ``a`` in descending order, with shape
+            ``a.shape[:-2] + (min(a.shape[-2], a.shape[-1]),)``.
+      )pbdoc");
+  m.def(
       "inv",
       &mx::linalg::inv,
       "a"_a,
