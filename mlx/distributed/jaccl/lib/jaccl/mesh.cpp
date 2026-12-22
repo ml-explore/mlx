@@ -17,7 +17,7 @@ MeshGroup::MeshGroup(
       size_(device_names[0].size()),
       n_wires_(device_names.size()),
       side_channel_(std::move(sc)),
-      pool_(n_wires_ - 1) {
+      pool_(n_wires_ * std::max(1, size_ - 1) - 1) {
   if (size_ > MESH_MAX_PEERS) {
     std::ostringstream msg;
     msg << "[jaccl] The JACCL mesh supports up to " << MESH_MAX_PEERS
@@ -202,10 +202,57 @@ void MeshGroup::all_min(
   });
 }
 
+namespace {
+
+constexpr size_t MESH_MULTI_PEER_1W_MIN_BYTES = 2 * 1024 * 1024;
+constexpr size_t MESH_MULTI_PEER_MW_MIN_BYTES = 16 * 1024 * 1024;
+
+bool use_peer_threads(int size, int n_wires, size_t total_bytes) {
+  size_t min_bytes = n_wires == 1 ? MESH_MULTI_PEER_1W_MIN_BYTES
+                                  : MESH_MULTI_PEER_MW_MIN_BYTES;
+  return size > 2 && total_bytes >= min_bytes;
+}
+
+template <typename Fn>
+void dispatch_peers(
+    ThreadPool* pool,
+    int rank,
+    int size,
+    int n_wires,
+    int64_t total,
+    Fn&& fn) {
+  int num_peers = size - 1;
+  int64_t per_wire = (total + n_wires - 1) / n_wires;
+  dispatch_wires(pool, n_wires * num_peers, [&](int tid) {
+    int w = tid / num_peers;
+    int pidx = tid % num_peers;
+    int peer = (pidx < rank) ? pidx : (pidx + 1);
+    int64_t offset = std::min(total, w * per_wire);
+    int64_t n = std::min(per_wire, total - offset);
+    fn(w, peer, pidx, offset, n);
+  });
+}
+
+} // namespace
+
 void MeshGroup::all_gather(const void* input, void* output, size_t n_bytes) {
   auto in_ptr = static_cast<const char*>(input);
   auto out_ptr = static_cast<char*>(output);
-  split_wires(n_bytes * size_, n_bytes, [&](int w, int64_t offset, int64_t n) {
+  size_t total_bytes = n_bytes * size_;
+  if (use_peer_threads(size_, n_wires_, total_bytes)) {
+    dispatch_peers(
+        &pool_,
+        rank_,
+        size_,
+        n_wires_,
+        n_bytes,
+        [&](int w, int peer, int pidx, int64_t offset, int64_t n) {
+          meshes_[w].all_gather_peer(
+              in_ptr + offset, out_ptr + offset, n, n_bytes, peer, pidx == 0);
+        });
+    return;
+  }
+  split_wires(total_bytes, n_bytes, [&](int w, int64_t offset, int64_t n) {
     meshes_[w].all_gather(in_ptr + offset, out_ptr + offset, n, n_bytes);
   });
 }
@@ -259,6 +306,20 @@ void MeshGroup::all_reduce(
   auto in_ptr = static_cast<const T*>(input);
   auto out_ptr = static_cast<T*>(output);
   int64_t count = n_bytes / sizeof(T);
+  if (use_peer_threads(size_, n_wires_, n_bytes)) {
+    int64_t chunk = count / size_;
+    int64_t base = chunk * size_;
+    if (chunk > 0) {
+      T* shard = out_ptr + static_cast<int64_t>(rank_) * chunk;
+      reduce_scatter<T>(in_ptr, shard, chunk * sizeof(T), reduce_op);
+      all_gather(shard, out_ptr, chunk * sizeof(T));
+    }
+    if (base < count) {
+      meshes_[0].all_reduce(
+          in_ptr + base, out_ptr + base, count - base, reduce_op);
+    }
+    return;
+  }
   split_wires(n_bytes, count, [&](int w, int64_t offset, int64_t n) {
     if (size_ > 2 && n * sizeof(T) >= 64 * 1024) {
       // Large messages are bandwidth bound so use the reduce scatter + all
@@ -285,7 +346,34 @@ void MeshGroup::reduce_scatter(
   auto in_ptr = static_cast<const T*>(input);
   auto out_ptr = static_cast<T*>(output);
   int64_t count = n_bytes / sizeof(T);
-  split_wires(n_bytes * size_, count, [&](int w, int64_t offset, int64_t n) {
+  size_t total_bytes = n_bytes * size_;
+  if (use_peer_threads(size_, n_wires_, total_bytes)) {
+    int64_t per_wire = (count + n_wires_ - 1) / n_wires_;
+    std::vector<MeshImpl::ScatterReduceSync> syncs(n_wires_);
+    for (int w = 0; w < n_wires_; w++) {
+      int64_t offset = std::min(count, w * per_wire);
+      int64_t n = std::min(per_wire, count - offset);
+      syncs[w].init(n * sizeof(T), sizeof(T));
+    }
+    dispatch_peers(
+        &pool_,
+        rank_,
+        size_,
+        n_wires_,
+        count,
+        [&](int w, int peer, int, int64_t offset, int64_t n) {
+          meshes_[w].sum_scatter_peer(
+              in_ptr + offset,
+              out_ptr + offset,
+              n,
+              count,
+              peer,
+              syncs[w],
+              reduce_op);
+        });
+    return;
+  }
+  split_wires(total_bytes, count, [&](int w, int64_t offset, int64_t n) {
     meshes_[w].sum_scatter(
         in_ptr + offset, out_ptr + offset, n, count, reduce_op);
   });
