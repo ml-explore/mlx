@@ -65,6 +65,8 @@ Operations
    cummin
    cumprod
    cumsum
+   cumulative_prod
+   cumulative_sum
    count_nonzero
    degrees
    depends

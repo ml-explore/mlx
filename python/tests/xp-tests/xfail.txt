@@ -68,10 +68,6 @@ array_api_tests/test_signatures.py::test_func_signature[unique_inverse]
 array_api_tests/test_signatures.py::test_func_signature[unique_values]
 
 ## Missing arguments
-### Missing argument `include_initial`
-array_api_tests/test_signatures.py::test_func_signature[cumulative_sum]
-### Missing argument `include_initial`
-array_api_tests/test_signatures.py::test_func_signature[cumulative_prod]
 ### Missing argument `correction`
 array_api_tests/test_signatures.py::test_func_signature[std]
 ### Missing argument `correction`

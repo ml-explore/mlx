@@ -3156,6 +3156,40 @@ class TestOps(mlx_tests.MLXTestCase):
                     mx.eval(out)
                     self.assertEqual(out.shape, a.shape)
 
+    def test_cumulative_include_initial(self):
+        # cumulative_sum / cumulative_prod match numpy, including the Array API
+        # `include_initial` argument which prepends the identity along the axis.
+        a2d = np.arange(1, 7).reshape(2, 3)
+        for mx_fn, np_fn, ident in [
+            (mx.cumulative_sum, np.cumulative_sum, 0),
+            (mx.cumulative_prod, np.cumulative_prod, 1),
+        ]:
+            # flattened (axis unspecified)
+            a = np.array([1, 2, 3, 4])
+            self.assertEqual(
+                mx_fn(mx.array(a), include_initial=True).tolist(),
+                [ident] + np_fn(a).tolist(),
+            )
+            # along an axis, 2-D
+            for axis in (0, 1, -1):
+                self.assertEqual(
+                    mx_fn(mx.array(a2d), axis=axis, include_initial=True).tolist(),
+                    np_fn(a2d, axis=axis, include_initial=True).tolist(),
+                )
+            # default (include_initial=False) is unchanged
+            self.assertEqual(
+                mx_fn(mx.array(a2d), axis=1).tolist(),
+                np_fn(a2d, axis=1).tolist(),
+            )
+
+        # with reverse, the identity is appended instead of prepended
+        self.assertEqual(
+            mx.cumulative_sum(
+                mx.array([1, 2, 3]), reverse=True, include_initial=True
+            ).tolist(),
+            [6, 5, 3, 0],
+        )
+
     def test_scan_size_one_axis(self):
         # A size one axis can carry any stride and still be row contiguous, so
         # the scan must not take its row count from that stride.
