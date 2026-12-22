@@ -2,12 +2,14 @@
 
 #pragma once
 
+#include <cerrno>
 #include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <utility>
 
 #include <fcntl.h>
@@ -159,7 +161,7 @@ class FileWriter : public Writer {
 
   ~FileWriter() override {
     if (fd_ >= 0) {
-      close(fd_);
+      ::close(fd_);
     }
   }
 
@@ -183,10 +185,14 @@ class FileWriter : public Writer {
   size_t tell() override {
     check_open();
 #ifdef _WIN32
-    return _lseeki64(fd_, 0, SEEK_CUR);
+    auto pos = _lseeki64(fd_, 0, SEEK_CUR);
 #else
-    return lseek(fd_, 0, SEEK_CUR);
+    auto pos = lseek(fd_, 0, SEEK_CUR);
 #endif
+    if (pos < 0) {
+      throw_error(errno, "[tell] Unable to get the position in");
+    }
+    return pos;
   }
 
   void seek(int64_t off, std::ios_base::seekdir way = std::ios_base::beg)
@@ -201,23 +207,44 @@ class FileWriter : public Writer {
       origin = SEEK_CUR;
     }
 #ifdef _WIN32
-    _lseeki64(fd_, off, origin);
+    auto pos = _lseeki64(fd_, off, origin);
 #else
-    lseek(fd_, off, origin);
+    auto pos = lseek(fd_, off, origin);
 #endif
+    if (pos < 0) {
+      throw_error(errno, "[seek] Unable to seek in");
+    }
   }
 
   void write(const char* data, size_t n) override {
     check_open();
     while (n != 0) {
       auto m = ::write(fd_, data, std::min(n, static_cast<size_t>(INT32_MAX)));
+      int error = errno;
+      if (m < 0 && error == EINTR) {
+        continue;
+      }
       if (m <= 0) {
-        std::ostringstream msg;
-        msg << "[write] Unable to write " << n << " bytes to file.";
-        throw std::runtime_error(msg.str());
+        throw_error(
+            m < 0 ? error : EIO,
+            "[write] Unable to write " + std::to_string(n) + " bytes to");
       }
       data += m;
       n -= m;
+    }
+  }
+
+  // Flushes the data to the device and closes the file.
+  void close() {
+    check_open();
+    int sync_error = sync();
+    int closed = ::close(std::exchange(fd_, -1));
+    int close_error = errno;
+    if (sync_error != 0) {
+      throw_error(sync_error, "[close] Unable to flush");
+    }
+    if (closed != 0 && close_error != EINTR) {
+      throw_error(close_error, "[close] Unable to close");
     }
   }
 
@@ -230,6 +257,30 @@ class FileWriter : public Writer {
     if (!is_open()) {
       throw std::runtime_error("[write] File " + file_path_ + " is not open.");
     }
+  }
+
+  // Returns 0 or the errno of the failed flush.
+  int sync() const {
+#ifdef _WIN32
+    return _commit(fd_) == 0 ? 0 : errno;
+#else
+#ifdef __APPLE__
+    // fsync only moves the data to the drive; see fsync(2).
+    if (fcntl(fd_, F_FULLFSYNC) == 0) {
+      return 0;
+    }
+    if (int e = errno;
+        e != ENOTSUP && e != EOPNOTSUPP && e != EINVAL && e != ENOTTY) {
+      return e;
+    }
+#endif
+    return fsync(fd_) == 0 ? 0 : errno;
+#endif
+  }
+
+  [[noreturn]] void throw_error(int error, const std::string& what) const {
+    throw std::system_error(
+        error, std::generic_category(), what + " " + label());
   }
 
   int fd_{-1};
