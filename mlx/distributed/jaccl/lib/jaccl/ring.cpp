@@ -169,11 +169,12 @@ void RingGroup::all_min(
 }
 
 void RingGroup::all_gather(const void* input, void* output, size_t n_bytes) {
+  int wires = (n_bytes * size_ <= 32768) ? 1 : n_conns_;
   ring_.all_gather(
       static_cast<const char*>(input),
       static_cast<char*>(output),
       n_bytes,
-      n_conns_);
+      wires);
 }
 
 void RingGroup::sum_scatter(
