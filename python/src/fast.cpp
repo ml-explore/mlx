@@ -506,11 +506,11 @@ void init_fast(nb::module_& parent_module) {
                   By default, output arrays are uninitialized. Default: ``None``.
               verbose (bool, optional): Whether to print the full generated source code of the kernel
                   when it is run. Default: ``False``.
-              stream (mx.stream, optional): Stream to run the kernel on. Default: ``None``.
               structs (List[Buffer], optional): Constant struct arguments matching ``struct_inputs``.
                   Each entry may be any Python buffer-protocol object (e.g. ``bytes``,
                   ``bytearray``, ``memoryview``, or ``ctypes.Structure``) up to 4096 bytes,
                   bound via ``MTLComputeCommandEncoder::setBytes``. Default: ``None``.
+              stream (mx.stream, optional): Stream to run the kernel on. Default: ``None``.
 
             Returns:
               List[array]: The list of output arrays.)pbdoc");
@@ -552,6 +552,8 @@ void init_fast(nb::module_& parent_module) {
            * ``"math_mode"``: The Metal math mode: ``"safe"``, ``"relaxed"``,
              or ``"fast"``. ``"safe"`` preserves IEEE behavior for special
              values such as ``exp(-inf) == 0``. Default: ``"safe"``.
+        shared_memory (int, optional): Dynamic threadgroup memory size in bytes.
+           Bound as ``threadgroup uchar* threadgroup_memory [[threadgroup(0)]]``. Default: ``0``.
         max_total_threads_per_threadgroup (int, optional): Optional Metal
            ``[[max_total_threads_per_threadgroup(N)]]`` kernel attribute hint
            (improves register allocation on register-heavy kernels). Default: ``0`` (omitted).
@@ -559,8 +561,6 @@ void init_fast(nb::module_& parent_module) {
            as ``(param_name, c_type_name)`` pairs, emitted as
            ``const constant <c_type_name>* <param_name> [[buffer(i)]]`` and bound via
            ``setBytes`` (1 buffer slot per struct, zero array allocations). Default: ``None``.
-        shared_memory (int, optional): Dynamic threadgroup memory size in bytes.
-           Bound as ``threadgroup uchar* threadgroup_memory [[threadgroup(0)]]``. Default: ``0``.
 
       Returns:
         Callable ``metal_kernel``.
