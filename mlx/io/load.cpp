@@ -591,8 +591,12 @@ bool pread_uncached(int fd, size_t offset, size_t size, char* data) {
     if (m < 0 && errno == EINTR) {
       continue;
     }
-    if (m <= static_cast<ssize_t>(skip)) {
+    if (m <= 0) {
       return false;
+    }
+    // A short read can end before the requested data. Retry at its offset.
+    if (static_cast<size_t>(m) <= skip) {
+      return pread_all(fd, offset, size, data);
     }
     size_t n = std::min(size, m - skip);
     std::memcpy(data, buffer.get() + skip, n);
