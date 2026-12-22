@@ -1216,6 +1216,26 @@ class TestVmap(mlx_tests.MLXTestCase):
                 out = mx.vmap(lambda y: y.view(dtype), in_axes=in_axes)(x)
                 self.assertTrue(mx.array_equal(out, expected))
 
+    def test_vmap_as_strided(self):
+        def strided(shape, strides, offset=0):
+            return lambda x: mx.as_strided(x, shape, strides, offset)
+
+        a = mx.arange(60).reshape(3, 4, 5)
+        fn = strided((3, 2), (3, 2), 1)
+        for in_axes in [0, 1, 2]:
+            expected = mx.stack(
+                [fn(mx.take(a, i, axis=in_axes)) for i in range(a.shape[in_axes])]
+            )
+            out = mx.vmap(fn, in_axes=in_axes)(a)
+            self.assertTrue(mx.array_equal(out, expected))
+
+        fn = strided((2, 2), (1, 1))
+        out = mx.vmap(mx.vmap(fn, in_axes=1), in_axes=0)(a)
+        expected = mx.stack(
+            [mx.stack([fn(a[i, :, j]) for j in range(5)]) for i in range(3)]
+        )
+        self.assertTrue(mx.array_equal(out, expected))
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()
