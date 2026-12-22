@@ -20,7 +20,7 @@ RingGroup::RingGroup(
       side_channel_(std::move(sc)),
       left_(create_connections(left_devices)),
       right_(create_connections(right_devices)),
-      pool_(n_conns_ > 0 ? n_conns_ - 1 : 0) {
+      pool_(n_conns_ > 0 ? 2 * n_conns_ - 1 : 0) {
   if (left_.size() > RING_MAX_CONNS || right_.size() > RING_MAX_CONNS) {
     std::ostringstream msg;
     msg << "[jaccl] Up to " << RING_MAX_CONNS << " per direction supported but "
@@ -108,6 +108,10 @@ void RingGroup::allocate_buffers() {
     for (int i = 0; i < NUM_BUFFERS; i++) {
       for (int j = 0; j < n_conns_ * 2; j++) {
         send_buffers_.emplace_back(FRAME_SIZE * (1 << k));
+      }
+    }
+    for (int i = 0; i < RING_RECV_BUFFERS; i++) {
+      for (int j = 0; j < n_conns_ * 2; j++) {
         recv_buffers_.emplace_back(FRAME_SIZE * (1 << k));
       }
     }
@@ -119,17 +123,19 @@ void RingGroup::allocate_buffers() {
       for (int j = 0; j < n_conns_ * 2; j++) {
         int wire = j % n_conns_;
         int lr = j / n_conns_;
-        if (lr) {
-          send_buffers_[k * NUM_BUFFERS * n_conns_ * 2 + i * n_conns_ * 2 + j]
-              .register_to_protection_domain(left_[wire].protection_domain);
-          recv_buffers_[k * NUM_BUFFERS * n_conns_ * 2 + i * n_conns_ * 2 + j]
-              .register_to_protection_domain(right_[wire].protection_domain);
-        } else {
-          send_buffers_[k * NUM_BUFFERS * n_conns_ * 2 + i * n_conns_ * 2 + j]
-              .register_to_protection_domain(right_[wire].protection_domain);
-          recv_buffers_[k * NUM_BUFFERS * n_conns_ * 2 + i * n_conns_ * 2 + j]
-              .register_to_protection_domain(left_[wire].protection_domain);
-        }
+        send_buffers_[k * NUM_BUFFERS * n_conns_ * 2 + i * n_conns_ * 2 + j]
+            .register_to_protection_domain(
+                lr ? left_[wire].protection_domain
+                   : right_[wire].protection_domain);
+      }
+    }
+    for (int i = 0; i < RING_RECV_BUFFERS; i++) {
+      for (int j = 0; j < n_conns_ * 2; j++) {
+        int wire = j % n_conns_;
+        auto& buf = recv_buffers_
+            [k * RING_RECV_BUFFERS * n_conns_ * 2 + i * n_conns_ * 2 + j];
+        buf.register_to_protection_domain(left_[wire].protection_domain);
+        buf.register_to_protection_domain(right_[wire].protection_domain);
       }
     }
   }
