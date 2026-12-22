@@ -333,7 +333,11 @@ class RingImpl {
     in_send_offset[1] = ((rank_ + 1) % size_) * chunk;
     in_recv_offset[1] = ((rank_ + 2) % size_) * chunk;
 
-    int64_t n_steps = (size_per_wire + N - 1) / N;
+    int64_t dir_steps[MAX_DIR];
+    for (int lr = 0; lr < MAX_DIR; lr++) {
+      int64_t len = std::max<int64_t>(0, wire_end[lr] - wire_offset[lr]);
+      dir_steps[lr] = (len + N - 1) / N;
+    }
 
     int in_flight = 0;
     int send_count[MAX_DIR] = {0};
@@ -360,8 +364,12 @@ class RingImpl {
             std::max<int64_t>(0, n));
         recv_count[lr]++;
         deferred_recv[lr]--;
-        if (recv_count[lr] + (PIPELINE - 1) < n_steps) {
-          recv_from(sz, b, lr, lw);
+        int next_slice = recv_count[lr] + (PIPELINE - 1);
+        if (next_slice < dir_steps[lr]) {
+          int64_t next_off =
+              wire_offset[lr] + static_cast<int64_t>(next_slice) * N;
+          int64_t next_elems = std::min(N, wire_end[lr] - next_off);
+          recv_from(sz, b, lr, lw, next_elems * sizeof(T));
           in_flight++;
         }
       }
@@ -379,24 +387,29 @@ class RingImpl {
       }
 
       // Prefill the pipeline
-      int buff = 0;
-      while (buff < n_steps && buff < PIPELINE) {
+      for (int buff = 0; buff < PIPELINE; buff++) {
         for (int lr = 0; lr < MAX_DIR; lr++) {
-          recv_from(sz, buff, lr, lw);
+          if (buff < dir_steps[lr]) {
+            int64_t offset = wire_offset[lr] + static_cast<int64_t>(buff) * N;
+            int64_t elems = std::min(N, wire_end[lr] - offset);
+            recv_from(sz, buff, lr, lw, elems * sizeof(T));
+            in_flight++;
+          }
         }
         for (int lr = 0; lr < MAX_DIR; lr++) {
-          int64_t offset = wire_offset[lr] + send_count[lr] * N;
-          std::copy(
-              send_base + send_base_offset[lr] + offset,
-              send_base + send_base_offset[lr] +
-                  std::max(offset, std::min(offset + N, wire_end[lr])),
-              send_buffer(sz, buff, lr, lw).template begin<T>());
-          send_count[lr]++;
-          send_to(sz, buff, lr, lw);
+          if (send_count[lr] < dir_steps[lr]) {
+            int64_t offset =
+                wire_offset[lr] + static_cast<int64_t>(send_count[lr]) * N;
+            int64_t elems = std::min(N, wire_end[lr] - offset);
+            std::copy(
+                send_base + send_base_offset[lr] + offset,
+                send_base + send_base_offset[lr] + offset + elems,
+                send_buffer(sz, buff, lr, lw).template begin<T>());
+            send_count[lr]++;
+            send_to(sz, buff, lr, lw, elems * sizeof(T));
+            in_flight++;
+          }
         }
-
-        buff++;
-        in_flight += 2 * MAX_DIR;
       }
 
       // Main loop
@@ -411,15 +424,16 @@ class RingImpl {
           in_flight--;
 
           if (work_type == SEND_WR) {
-            if (send_count[lr] < n_steps) {
-              int64_t offset = wire_offset[lr] + send_count[lr] * N;
+            if (send_count[lr] < dir_steps[lr]) {
+              int64_t offset =
+                  wire_offset[lr] + static_cast<int64_t>(send_count[lr]) * N;
+              int64_t elems = std::min(N, wire_end[lr] - offset);
               std::copy(
                   send_base + send_base_offset[lr] + offset,
-                  send_base + send_base_offset[lr] +
-                      std::max(offset, std::min(offset + N, wire_end[lr])),
+                  send_base + send_base_offset[lr] + offset + elems,
                   send_buffer(sz, buff, lr, lw).template begin<T>());
               send_count[lr]++;
-              send_to(sz, buff, lr, lw);
+              send_to(sz, buff, lr, lw, elems * sizeof(T));
               in_flight++;
             }
             // A newly staged send may unblock deferred recvs.
@@ -482,11 +496,12 @@ class RingImpl {
     auto [sz, buffer_bytes] =
         buffer_size_from_message(size_per_wire * sizeof(T));
     int64_t N = buffer_bytes / sizeof(T);
-    int64_t n_steps = (size_per_wire + N - 1) / N;
 
     int in_flight = 0;
     int64_t send_limits[MAX_DIR];
     int64_t recv_limits[MAX_DIR];
+    int64_t send_steps[MAX_DIR];
+    int64_t recv_steps[MAX_DIR];
     int send_count[MAX_DIR] = {0};
     int recv_count[MAX_DIR] = {0};
     auto set_limits = [&]() {
@@ -495,6 +510,12 @@ class RingImpl {
             wire_end[lr], std::max<int64_t>(0, size - send_offset[lr]));
         recv_limits[lr] = std::min(
             wire_end[lr], std::max<int64_t>(0, size - recv_offset[lr]));
+        send_steps[lr] =
+            (std::max<int64_t>(0, send_limits[lr] - wire_offset[lr]) + N - 1) /
+            N;
+        recv_steps[lr] =
+            (std::max<int64_t>(0, recv_limits[lr] - wire_offset[lr]) + N - 1) /
+            N;
       }
     };
     set_limits();
@@ -505,24 +526,29 @@ class RingImpl {
       const T* send_base = (k == 0) ? in_ptr : out_ptr;
 
       // Prefill the pipeline
-      int buff = 0;
-      while (buff < n_steps && buff < PIPELINE) {
+      for (int buff = 0; buff < PIPELINE; buff++) {
         for (int lr = 0; lr < MAX_DIR; lr++) {
-          recv_from(sz, buff, lr, lw);
+          if (buff < recv_steps[lr]) {
+            int64_t offset = wire_offset[lr] + static_cast<int64_t>(buff) * N;
+            int64_t elems = std::min(N, recv_limits[lr] - offset);
+            recv_from(sz, buff, lr, lw, elems * sizeof(T));
+            in_flight++;
+          }
         }
         for (int lr = 0; lr < MAX_DIR; lr++) {
-          int64_t offset = wire_offset[lr] + send_count[lr] * N;
-          std::copy(
-              send_base + send_offset[lr] + offset,
-              send_base + send_offset[lr] +
-                  std::max(offset, std::min(offset + N, send_limits[lr])),
-              send_buffer(sz, buff, lr, lw).template begin<T>());
-          send_count[lr]++;
-          send_to(sz, buff, lr, lw);
+          if (send_count[lr] < send_steps[lr]) {
+            int64_t offset =
+                wire_offset[lr] + static_cast<int64_t>(send_count[lr]) * N;
+            int64_t elems = std::min(N, send_limits[lr] - offset);
+            std::copy(
+                send_base + send_offset[lr] + offset,
+                send_base + send_offset[lr] + offset + elems,
+                send_buffer(sz, buff, lr, lw).template begin<T>());
+            send_count[lr]++;
+            send_to(sz, buff, lr, lw, elems * sizeof(T));
+            in_flight++;
+          }
         }
-
-        buff++;
-        in_flight += 2 * MAX_DIR;
       }
 
       // Main loop
@@ -538,20 +564,22 @@ class RingImpl {
 
           in_flight--;
 
-          if (work_type == SEND_WR && send_count[lr] < n_steps) {
-            int64_t offset = wire_offset[lr] + send_count[lr] * N;
+          if (work_type == SEND_WR && send_count[lr] < send_steps[lr]) {
+            int64_t offset =
+                wire_offset[lr] + static_cast<int64_t>(send_count[lr]) * N;
+            int64_t elems = std::min(N, send_limits[lr] - offset);
             std::copy(
                 send_base + send_offset[lr] + offset,
-                send_base + send_offset[lr] +
-                    std::max(offset, std::min(offset + N, send_limits[lr])),
+                send_base + send_offset[lr] + offset + elems,
                 send_buffer(sz, buff, lr, lw).template begin<T>());
-            send_to(sz, buff, lr, lw);
+            send_to(sz, buff, lr, lw, elems * sizeof(T));
             in_flight++;
             send_count[lr]++;
           }
 
           else if (work_type == RECV_WR) {
-            int64_t offset = wire_offset[lr] + recv_count[lr] * N;
+            int64_t offset =
+                wire_offset[lr] + static_cast<int64_t>(recv_count[lr]) * N;
             // The base operand is this rank's own input for the chunk; the all
             // gather passes copy and ignore it.
             recv_op(
@@ -560,8 +588,12 @@ class RingImpl {
                 out_ptr + recv_offset[lr] + offset,
                 std::min(N, recv_limits[lr] - offset));
             recv_count[lr]++;
-            if (recv_count[lr] + (PIPELINE - 1) < n_steps) {
-              recv_from(sz, buff, lr, lw);
+            int next_slice = recv_count[lr] + (PIPELINE - 1);
+            if (next_slice < recv_steps[lr]) {
+              int64_t next_off =
+                  wire_offset[lr] + static_cast<int64_t>(next_slice) * N;
+              int64_t next_elems = std::min(N, recv_limits[lr] - next_off);
+              recv_from(sz, buff, lr, lw, next_elems * sizeof(T));
               in_flight++;
             }
           }
@@ -623,11 +655,12 @@ class RingImpl {
     // Prefill the pipeline
     int buff = 0;
     while (read_offset < limit && buff < PIPELINE) {
+      int64_t chunk_bytes = std::min(N, limit - read_offset);
       std::copy(
           in_ptr + read_offset,
-          in_ptr + std::min(read_offset + N, limit),
+          in_ptr + read_offset + chunk_bytes,
           send_buffer(sz, buff, dir, lw).begin<char>());
-      send_to(sz, buff, dir, lw);
+      send_to(sz, buff, dir, lw, chunk_bytes);
 
       buff++;
       read_offset += N;
@@ -648,11 +681,12 @@ class RingImpl {
         in_flight--;
 
         if (read_offset < limit) {
+          int64_t chunk_bytes = std::min(N, limit - read_offset);
           std::copy(
               in_ptr + read_offset,
-              in_ptr + std::min(read_offset + N, limit),
+              in_ptr + read_offset + chunk_bytes,
               send_buffer(sz, buff, dir, lw).begin<char>());
-          send_to(sz, buff, dir, lw);
+          send_to(sz, buff, dir, lw, chunk_bytes);
 
           read_offset += N;
           in_flight++;
@@ -702,7 +736,8 @@ class RingImpl {
     // Prefill the pipeline
     int buff = 0;
     while (write_offset + N * buff < limit && buff < PIPELINE) {
-      recv_from(sz, buff, dir, lw);
+      int64_t chunk_bytes = std::min(N, limit - (write_offset + N * buff));
+      recv_from(sz, buff, dir, lw, chunk_bytes);
 
       buff++;
       in_flight++;
@@ -729,8 +764,9 @@ class RingImpl {
             out_ptr + write_offset);
         write_offset += N;
 
-        if (write_offset + (PIPELINE - 1) * N < limit) {
-          recv_from(sz, buff, dir, lw);
+        int64_t next_off = write_offset + (PIPELINE - 1) * N;
+        if (next_off < limit) {
+          recv_from(sz, buff, dir, lw, std::min(N, limit - next_off));
 
           in_flight++;
         }
@@ -739,18 +775,20 @@ class RingImpl {
   }
 
  private:
-  void send_to(int sz, int buff, int left_right, int wire) {
+  void send_to(int sz, int buff, int left_right, int wire, size_t n_bytes) {
     auto& conns = left_right ? left_ : right_;
     conns[wire].post_send(
         send_buffer(sz, buff, left_right, wire),
-        SEND_WR << 16 | buff << 8 | left_right);
+        SEND_WR << 16 | buff << 8 | left_right,
+        n_bytes);
   }
 
-  void recv_from(int sz, int buff, int left_right, int wire) {
+  void recv_from(int sz, int buff, int left_right, int wire, size_t n_bytes) {
     auto& conns = left_right ? right_ : left_;
     conns[wire].post_recv(
         recv_buffer(sz, buff, left_right, wire),
-        RECV_WR << 16 | buff << 8 | left_right);
+        RECV_WR << 16 | buff << 8 | left_right,
+        n_bytes);
   }
 
   SharedBuffer& send_buffer(int sz, int buff, int left_right, int wire) {
