@@ -62,6 +62,10 @@ class MeshImpl {
     int reduce_chunk = 0;
     int reduce_rank = 0;
 
+    // Only copy to local_staging when in aliases out and another rank writes
+    // to out before our rank is reduced.
+    const bool need_staging = (in == out && rank_ != 0);
+
     // Total number of chunks
     int64_t total_chunks = (total + N - 1) / N;
 
@@ -71,9 +75,11 @@ class MeshImpl {
       int64_t elems = std::min(N, total - read_offset);
       post_recv_all(sz, buff, elems * sizeof(T));
 
-      // Copy the local data to send buffer and staging buffer
-      std::copy(
-          in + read_offset, in + read_offset + elems, local_staging(buff));
+      // Copy the local data to send buffer (and staging buffer if needed)
+      if (need_staging) {
+        std::copy(
+            in + read_offset, in + read_offset + elems, local_staging(buff));
+      }
       std::copy(
           in + read_offset,
           in + read_offset + elems,
@@ -147,12 +153,15 @@ class MeshImpl {
         int b = reduce_chunk % PIPELINE;
         int64_t elems = std::min(N, total - w);
 
-        // Data is read from the staging area
+        // Data is read from staging area (if needed) or directly from in
         if (reduce_rank == rank_) {
+          const T* local_src = need_staging ? local_staging(b) : (in + w);
           if (reduce_rank == 0) {
-            std::copy_n(local_staging(b), elems, out + w);
+            if (local_src != out + w) {
+              std::copy_n(local_src, elems, out + w);
+            }
           } else {
-            reduce_op(local_staging(b), out + w, elems);
+            reduce_op(local_src, out + w, elems);
           }
 
           // Refill local_staging(b) for the next own-rank chunk and bump
@@ -160,9 +169,11 @@ class MeshImpl {
           int64_t next_local_chunk =
               static_cast<int64_t>(reduce_chunk) + PIPELINE;
           if (next_local_chunk < total_chunks) {
-            int64_t off = next_local_chunk * N;
-            int64_t next_elems = std::min(N, total - off);
-            std::copy(in + off, in + off + next_elems, local_staging(b));
+            if (need_staging) {
+              int64_t off = next_local_chunk * N;
+              int64_t next_elems = std::min(N, total - off);
+              std::copy(in + off, in + off + next_elems, local_staging(b));
+            }
             recv_end[rank_]++;
           }
         }
@@ -355,17 +366,18 @@ class MeshImpl {
     }
     bool inplace = (our_chunk == out);
 
-    // Counters to maintain the state of transfers
+    // Counters to maintain the state of transfers (independent send pacing per
+    // peer)
     int in_flight = 0;
-    int64_t read_offset = 0;
-    int completed_send_count[PIPELINE] = {0};
+    int64_t send_offset[MESH_MAX_PEERS] = {0};
     int64_t write_offset[MESH_MAX_PEERS] = {0};
     int64_t recv_chunk_idx[MESH_MAX_PEERS] = {0};
 
     // Prefill the pipeline
     int buff = 0;
-    while (read_offset < total && buff < PIPELINE) {
-      int64_t elems = std::min(N, total - read_offset);
+    int64_t prefill_offset = 0;
+    while (prefill_offset < total && buff < PIPELINE) {
+      int64_t elems = std::min(N, total - prefill_offset);
       scatter_post_recv_all(sz, buff, elems * sizeof(T));
       // Stage the chunk destined for each peer p (our input chunk p) into that
       // peer's send buffer.
@@ -373,15 +385,16 @@ class MeshImpl {
         if (p == rank_) {
           continue;
         }
-        const T* src = in + static_cast<int64_t>(p) * stride + read_offset;
+        const T* src = in + static_cast<int64_t>(p) * stride + prefill_offset;
         std::copy(
             src, src + elems, scatter_send_buffer(sz, buff, p).begin<T>());
+        send_offset[p] = prefill_offset + N;
       }
       scatter_post_send_all(sz, buff, elems * sizeof(T));
 
       buff++;
       in_flight += 2 * num_peers;
-      read_offset += N;
+      prefill_offset += N;
     }
 
     // Main loop
@@ -397,29 +410,17 @@ class MeshImpl {
 
         in_flight--;
 
-        // Send completed. Once every peer received this buffer, refill it with
-        // the next slice of each peer's chunk and post the next sends.
-        if (work_type == SEND_WR && read_offset < total) {
-          completed_send_count[buff]++;
-          if (completed_send_count[buff] == num_peers) {
-            int64_t elems = std::min(N, total - read_offset);
-            for (int p = 0; p < size_; p++) {
-              if (p == rank_) {
-                continue;
-              }
-              const T* src =
-                  in + static_cast<int64_t>(p) * stride + read_offset;
-              std::copy(
-                  src,
-                  src + elems,
-                  scatter_send_buffer(sz, buff, p).begin<T>());
-            }
-            scatter_post_send_all(sz, buff, elems * sizeof(T));
-
-            completed_send_count[buff] = 0;
-            in_flight += num_peers;
-            read_offset += N;
-          }
+        // Send completed for peer `rank`. Refill that peer's send buffer
+        // immediately without waiting on other peers.
+        if (work_type == SEND_WR && send_offset[rank] < total) {
+          int64_t off = send_offset[rank];
+          int64_t elems = std::min(N, total - off);
+          const T* src = in + static_cast<int64_t>(rank) * stride + off;
+          std::copy(
+              src, src + elems, scatter_send_buffer(sz, buff, rank).begin<T>());
+          scatter_send_to(sz, rank, buff, elems * sizeof(T));
+          send_offset[rank] = off + N;
+          in_flight++;
         }
 
         // Recv completed. Reduce the peer's contribution into our chunk and, if

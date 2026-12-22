@@ -260,7 +260,7 @@ void MeshGroup::all_reduce(
   auto out_ptr = static_cast<T*>(output);
   int64_t count = n_bytes / sizeof(T);
   split_wires(n_bytes, count, [&](int w, int64_t offset, int64_t n) {
-    if (size_ > 2 && n * sizeof(T) > 32 * 1024) {
+    if (size_ > 2 && n * sizeof(T) >= 64 * 1024) {
       // Large messages are bandwidth bound so use the reduce scatter + all
       // gather path which moves size_x less data per link than the fully
       // connected all_reduce.
