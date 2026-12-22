@@ -376,9 +376,25 @@ inline float hypot(float x, float y) {
   return metal::select(metal::select(h3, h2, is_h2), h1, is_h1);
 }
 
+inline float abs(complex64_t x) {
+  return ::hypot(x.real, x.imag);
+}
+
+inline float conj(float x) {
+  return x;
+}
+
+inline complex64_t conj(complex64_t x) {
+  return {x.real, -x.imag};
+}
+
 ///////////////////////////////////////////////////////////////////////////////
-// SIMD shuffle ops
+// SIMD ops
 ///////////////////////////////////////////////////////////////////////////////
+
+inline complex64_t simd_sum(complex64_t x) {
+  return metal::simd_sum(float2(x));
+}
 
 inline uint64_t simd_shuffle_down(uint64_t data, uint16_t delta) {
   return as_type<uint64_t>(

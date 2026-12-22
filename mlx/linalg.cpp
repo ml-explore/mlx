@@ -274,7 +274,9 @@ std::pair<array, array> qr(const array& a, StreamOrDevice s /* = {} */) {
 
 std::vector<array>
 svd(const array& a, bool compute_uv, StreamOrDevice s /* = {} */) {
-  check_cpu_stream(s, "[linalg::svd]");
+  if (!metal::is_available()) {
+    check_cpu_stream(s, "[linalg::svd]");
+  }
   check_float_or_complex(a.dtype(), "[linalg::svd]");
 
   if (a.ndim() < 2) {
@@ -310,6 +312,13 @@ svd(const array& a, bool compute_uv, StreamOrDevice s /* = {} */) {
   auto vt_shape = a.shape();
   vt_shape[rank - 2] = n;
   vt_shape[rank - 1] = n;
+
+  if ((m == 0 || n == 0) && to_stream(s).device == Device::gpu) {
+    return {
+        broadcast_to(astype(eye(m, s), a.dtype(), s), u_shape, s),
+        zeros(s_shape, s_dtype, s),
+        broadcast_to(astype(eye(n, s), a.dtype(), s), vt_shape, s)};
+  }
 
   return array::make_arrays(
       {u_shape, s_shape, vt_shape},

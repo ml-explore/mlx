@@ -244,8 +244,8 @@ void init_linalg(nb::module_& parent_module) {
           keepdims (bool, optional): If ``True``, the normed axes are left in
             the result as dimensions with size one. Default: ``False``.
           ord (int, float or str, optional): Order of the norm. Default: ``"fro"``.
-            The orders ``2``, ``-2`` and ``"nuc"`` use SVD and require a CPU
-            stream.
+            The orders ``2``, ``-2`` and ``"nuc"`` use :func:`svd` with
+            ``compute_uv=False``.
           stream (Stream, optional): Stream or device. Defaults to ``None``
             in which case the default stream of the default device is used.
 
@@ -309,6 +309,10 @@ void init_linalg(nb::module_& parent_module) {
         This function supports arrays with at least 2 dimensions. When the input
         has more than two dimensions, the function iterates over all indices of the first
         a.ndim - 2 dimensions and for each combination SVD is applied to the last two indices.
+
+        Metal supports ``float32`` and ``complex64``. It returns NaNs for
+        matrices with non-finite entries or if the iteration fails to
+        converge. Use ``stream=mx.cpu`` for ``float64``.
 
         Args:
             a (array): Input array.

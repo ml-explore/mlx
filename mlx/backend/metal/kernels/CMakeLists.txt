@@ -58,6 +58,7 @@ build_kernel(rms_norm)
 build_kernel(rope)
 build_kernel(scaled_dot_product_attention sdpa_blocked.h sdpa_vector.h)
 build_kernel(scaled_dot_product_attention_vjp)
+build_kernel(svd svd.h)
 build_kernel(gated_delta_update gated_delta_update.h)
 build_kernel(gated_delta_update_vjp gated_delta_update_vjp.h)
 if(MLX_METAL_VERSION GREATER_EQUAL 320)
@@ -88,6 +89,7 @@ set(STEEL_HEADERS
     steel/utils/type_traits.h
     steel/utils/integral_constant.h)
 
+build_kernel(svd_bidiagonal svd.h ${STEEL_HEADERS})
 build_kernel(cholesky ${STEEL_HEADERS})
 if(MLX_METAL_HAS_MPP)
   build_kernel(cholesky_mpp)
