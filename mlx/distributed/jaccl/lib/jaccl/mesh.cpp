@@ -311,8 +311,47 @@ void MeshGroup::all_reduce(
     int64_t base = chunk * size_;
     if (chunk > 0) {
       T* shard = out_ptr + static_cast<int64_t>(rank_) * chunk;
-      reduce_scatter<T>(in_ptr, shard, chunk * sizeof(T), reduce_op);
-      all_gather(shard, out_ptr, chunk * sizeof(T));
+      int64_t per_wire = (chunk + n_wires_ - 1) / n_wires_;
+      std::vector<MeshImpl::ScatterReduceSync> syncs(n_wires_);
+      for (int w = 0; w < n_wires_; w++) {
+        int64_t offset = std::min(chunk, w * per_wire);
+        int64_t n = std::min(per_wire, chunk - offset);
+        syncs[w].init(n * sizeof(T), sizeof(T));
+      }
+      int num_peers = size_ - 1;
+      dispatch_peers(
+          &pool_,
+          rank_,
+          size_,
+          n_wires_,
+          chunk,
+          [&](int w, int peer, int, int64_t offset, int64_t n) {
+            MeshImpl::AgPrepost ag;
+            ag.peer_data = reinterpret_cast<char*>(
+                out_ptr + static_cast<int64_t>(peer) * chunk + offset);
+            ag.total = n * sizeof(T);
+            meshes_[w].sum_scatter_peer(
+                in_ptr + offset,
+                shard + offset,
+                n,
+                chunk,
+                peer,
+                syncs[w],
+                reduce_op,
+                &ag);
+            syncs[w].phase_done.fetch_add(1, std::memory_order_release);
+            while (syncs[w].phase_done.load(std::memory_order_acquire) <
+                   num_peers) {
+            }
+            meshes_[w].all_gather_peer(
+                reinterpret_cast<const char*>(shard + offset),
+                reinterpret_cast<char*>(out_ptr + offset),
+                n * sizeof(T),
+                chunk * sizeof(T),
+                peer,
+                /*do_local_copy=*/false,
+                &ag);
+          });
     }
     if (base < count) {
       meshes_[0].all_reduce(
