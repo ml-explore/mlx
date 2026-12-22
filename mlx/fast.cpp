@@ -804,6 +804,13 @@ array scaled_dot_product_attention(
     throw std::invalid_argument(msg.str());
   }
 
+  if (keys.shape(-2) != values.shape(-2)) {
+    std::ostringstream msg;
+    msg << "[scaled_dot_product_attention] keys and values must have matching sequence lengths, got "
+        << keys.shape(-2) << " and " << values.shape(-2) << ".";
+    throw std::invalid_argument(msg.str());
+  }
+
   // n_heads % n_kv_heads == 0; n_heads >= 1, n_kv_heads >= 1.
   if (n_q_heads % n_kv_heads != 0) {
     std::ostringstream msg;
