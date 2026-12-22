@@ -6,6 +6,7 @@
 
 #include "mlx/backend/metal/metal.h"
 #include "mlx/linalg.h"
+#include "mlx/ops_impl.h"
 #include "mlx/primitives.h"
 #include "mlx/utils.h"
 
@@ -439,11 +440,7 @@ array pinv(const array& a, StreamOrDevice s /* = {} */) {
   auto rS =
       where(greater(S, cutoff, s), reciprocal(S, s), array(0.0f, a.dtype()), s);
 
-  array scaled_v = multiply(V, rS, s);
-  if (auto stream = to_stream(s); stream.device == Device::gpu) {
-    return PinvMatmul::apply(scaled_v, U, stream);
-  }
-  return matmul(scaled_v, U, s);
+  return matmul(multiply(V, rS, s), U, /* allow_tf32 = */ false, s);
 }
 
 array cholesky_inv(

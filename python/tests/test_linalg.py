@@ -754,27 +754,26 @@ class TestLinalg(mlx_tests.MLXTestCase):
             )
 
     def test_pseudo_inverse(self):
-        mx.set_default_device(mx.cpu)
         A = mx.array([[1, 2, 3], [6, -5, 4], [-9, 8, 7]], dtype=mx.float32)
-        A_plus = mx.linalg.pinv(A)
+        A_plus = mx.linalg.pinv(A, stream=mx.cpu)
         self.assertTrue(mx.allclose(A @ A_plus @ A, A, rtol=0, atol=1e-5))
 
         # Multiple matrices
         B = A - 100
         AB = mx.stack([A, B])
-        pinvs = mx.linalg.pinv(AB)
+        pinvs = mx.linalg.pinv(AB, stream=mx.cpu)
         for M, M_plus in zip(AB, pinvs):
             self.assertTrue(mx.allclose(M @ M_plus @ M, M, rtol=0, atol=1e-3))
 
         # Test singular matrix
         A = mx.array([[4.0, 1.0], [4.0, 1.0]])
-        A_plus = mx.linalg.pinv(A)
+        A_plus = mx.linalg.pinv(A, stream=mx.cpu)
         self.assertTrue(mx.allclose(A @ A_plus @ A, A))
 
         # Zero-size inputs. The result takes the shape of the transposed input.
         for shape in [(0, 0), (0, 3), (3, 0), (0, 2, 2), (2, 0, 0), (0, 4, 3)]:
             A_np = np.zeros(shape, dtype=np.float32)
-            A_plus = mx.linalg.pinv(mx.array(A_np))
+            A_plus = mx.linalg.pinv(mx.array(A_np), stream=mx.cpu)
             mx.eval(A_plus)
             self.assertEqual(A_plus.shape, np.linalg.pinv(A_np).shape)
 

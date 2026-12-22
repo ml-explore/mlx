@@ -11,10 +11,10 @@
 #include <stdexcept>
 
 #include "mlx/backend/common/utils.h"
-#include "mlx/config.h"
 #include "mlx/fft.h"
 #include "mlx/linalg.h"
 #include "mlx/ops.h"
+#include "mlx/ops_impl.h"
 #include "mlx/primitives.h"
 #include "mlx/utils.h"
 
@@ -3290,32 +3290,17 @@ std::pair<std::vector<array>, std::vector<int>> Matmul::vmap(
   };
   auto a = maybe_move_ax(inputs[0], axes[0]);
   auto b = maybe_move_ax(inputs[1], axes[1]);
-  return {{matmul(a, b, stream())}, {0}};
+  return {{matmul(a, b, allow_tf32_, stream())}, {0}};
+}
+
+bool Matmul::is_equivalent(const Primitive& other) const {
+  return allow_tf32_ == static_cast<const Matmul&>(other).allow_tf32_;
 }
 
 std::vector<Shape> Matmul::output_shapes(const std::vector<array>& inputs) {
   auto out_shape = inputs[0].shape();
   out_shape.back() = inputs[1].shape(-1);
   return {std::move(out_shape)};
-}
-
-array PinvMatmul::apply(const array& a, const array& b, Stream s) {
-  Shape shape = a.shape();
-  shape.back() = b.shape(-1);
-  return array(shape, a.dtype(), std::make_shared<PinvMatmul>(s), {a, b});
-}
-
-void PinvMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
-  // Matmul selects its kernel at evaluation time.
-  auto guard = config::scoped_update({{"MLX_ENABLE_TF32", 0}});
-  Matmul::eval_gpu(inputs, out);
-}
-
-std::pair<std::vector<array>, std::vector<int>> PinvMatmul::vmap(
-    const std::vector<array>& inputs,
-    const std::vector<int>& axes) {
-  auto [a, b, axis] = vmap_binary_op(inputs, axes, stream());
-  return {{apply(a, b, stream())}, {axis}};
 }
 
 std::vector<array> Maximum::vjp(

@@ -1482,7 +1482,8 @@ class LogSumExp : public UnaryPrimitive {
 
 class Matmul : public UnaryPrimitive {
  public:
-  explicit Matmul(Stream stream) : UnaryPrimitive(stream) {}
+  explicit Matmul(Stream stream, bool allow_tf32 = true)
+      : UnaryPrimitive(stream), allow_tf32_(allow_tf32) {}
 
   void eval_cpu(const std::vector<array>& inputs, array& out) override;
   void eval_gpu(const std::vector<array>& inputs, array& out) override;
@@ -1490,18 +1491,14 @@ class Matmul : public UnaryPrimitive {
   DEFINE_GRADS()
   DEFINE_VMAP()
   DEFINE_NAME(Matmul)
-  DEFINE_DEFAULT_IS_EQUIVALENT()
+  bool is_equivalent(const Primitive& other) const override;
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
-};
+  auto state() const {
+    return allow_tf32_;
+  }
 
-class PinvMatmul : public Matmul {
- public:
-  using Matmul::Matmul;
-  static array apply(const array& a, const array& b, Stream s);
-  void eval_gpu(const std::vector<array>& inputs, array& out) override;
-
-  DEFINE_VMAP()
-  DEFINE_NAME(PinvMatmul)
+ private:
+  bool allow_tf32_;
 };
 
 class Maximum : public UnaryPrimitive {

@@ -951,6 +951,7 @@ void steel_matmul_axpby(
     bool transpose_a,
     bool transpose_b,
     std::vector<array>& copies,
+    bool allow_tf32,
     Shape batch_shape /* = {} */,
     Strides A_batch_stride /* = {} */,
     Strides B_batch_stride /* = {} */,
@@ -1010,7 +1011,7 @@ void steel_matmul_axpby(
   int64_t matrix_size = static_cast<int64_t>(M) * N;
   bool use_nax = metal::is_nax_available() &&
       !issubdtype(a.dtype(), complexfloating) &&
-      (env::enable_tf32() || a.dtype() != float32);
+      (a.dtype() != float32 || (allow_tf32 && env::enable_tf32()));
   char devc = d.get_architecture().back();
   int min_tmn_threshold = (devc == 's' || devc == 'd') ? 2048 : 1024;
 
@@ -1771,7 +1772,8 @@ void Matmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       /* std::vector<array>& copies = */ copies,
       /* Shape batch_shape = */ std::move(batch_shape),
       /* Strides A_batch_stride = */ std::move(A_batch_stride),
-      /* Strides B_batch_stride = */ std::move(B_batch_stride));
+      /* Strides B_batch_stride = */ std::move(B_batch_stride),
+      /* bool allow_tf32 = */ allow_tf32_);
 }
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -1932,6 +1934,7 @@ void AddMM::eval_gpu(const std::vector<array>& inputs, array& out) {
       /* bool transpose_a = */ transpose_a,
       /* bool transpose_b = */ transpose_b,
       /* std::vector<array>& copies = */ copies,
+      /* bool allow_tf32 = */ true,
       /* Shape batch_shape = */ batch_shape,
       /* Strides A_batch_stride = */ A_batch_stride,
       /* Strides B_batch_stride = */ B_batch_stride,
