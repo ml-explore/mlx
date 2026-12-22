@@ -168,8 +168,10 @@ void RingGroup::all_min(
   });
 }
 
+constexpr size_t RING_MULTI_WIRE_MIN_BYTES = 256 * 1024;
+
 void RingGroup::all_gather(const void* input, void* output, size_t n_bytes) {
-  int wires = (n_bytes * size_ <= 32768) ? 1 : n_conns_;
+  int wires = (n_bytes * size_ < RING_MULTI_WIRE_MIN_BYTES) ? 1 : n_conns_;
   ring_.all_gather(
       static_cast<const char*>(input),
       static_cast<char*>(output),
@@ -197,7 +199,8 @@ void RingGroup::send(const void* input, size_t n_bytes, int dst) {
         << "but tried to send to " << dst << " from " << rank_ << std::endl;
     throw std::runtime_error(msg.str());
   }
-  ring_.send(static_cast<const char*>(input), n_bytes, dst, n_conns_);
+  int wires = (n_bytes < RING_MULTI_WIRE_MIN_BYTES) ? 1 : n_conns_;
+  ring_.send(static_cast<const char*>(input), n_bytes, dst, wires);
 }
 
 void RingGroup::recv(void* output, size_t n_bytes, int src) {
@@ -209,7 +212,8 @@ void RingGroup::recv(void* output, size_t n_bytes, int src) {
         << "but tried to recv from " << src << " to " << rank_ << std::endl;
     throw std::runtime_error(msg.str());
   }
-  ring_.recv(static_cast<char*>(output), n_bytes, src, n_conns_);
+  int wires = (n_bytes < RING_MULTI_WIRE_MIN_BYTES) ? 1 : n_conns_;
+  ring_.recv(static_cast<char*>(output), n_bytes, src, wires);
 }
 
 void RingGroup::barrier() {
@@ -227,8 +231,13 @@ void RingGroup::all_reduce(
   auto out_ptr = static_cast<T*>(output);
   int64_t count = n_bytes / sizeof(T);
 
-  if (n_bytes <= 32768 || count < size_ * 2 * n_conns_) {
+  if (n_bytes <= 32768 || count < size_ * 2) {
     ring_.all_reduce<1, T, ReduceOp>(in_ptr, out_ptr, count, 1, reduce_op);
+    return;
+  }
+
+  if (n_bytes < RING_MULTI_WIRE_MIN_BYTES || count < size_ * 2 * n_conns_) {
+    ring_.all_reduce<2, T, ReduceOp>(in_ptr, out_ptr, count, 1, reduce_op);
     return;
   }
 
@@ -255,7 +264,8 @@ void RingGroup::reduce_scatter(
 
   // Mirror the all_reduce heuristics: use a single wire for small messages and
   // scale up to n_conns_ wires for large ones where bandwidth dominates.
-  if (total < size_ * 2 * n_conns_ || n_bytes <= 65536) {
+  if (total < size_ * 2 * n_conns_ ||
+      n_bytes * size_ < RING_MULTI_WIRE_MIN_BYTES) {
     ring_.reduce_scatter<T, ReduceOp>(in_ptr, out_ptr, total, 1, reduce_op);
     return;
   }
