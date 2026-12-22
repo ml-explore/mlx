@@ -92,14 +92,13 @@ std::string write_signature(
     kernel_source += ">\n";
   }
   if (max_total_threads_per_threadgroup > 0) {
-    kernel_source += "[[kernel, max_total_threads_per_threadgroup(";
-    kernel_source += std::to_string(max_total_threads_per_threadgroup);
-    kernel_source += ")]] void ";
+    kernel_source += fmt::format(
+        "[[kernel, max_total_threads_per_threadgroup({})]] void {}(\n",
+        max_total_threads_per_threadgroup,
+        func_name);
   } else {
-    kernel_source += "[[kernel]] void ";
+    kernel_source += fmt::format("[[kernel]] void {}(\n", func_name);
   }
-  kernel_source += func_name;
-  kernel_source += "(\n";
 
   std::vector<std::string> params;
   int index = 0;
@@ -108,28 +107,37 @@ std::string write_signature(
     const auto& name = input_names[i];
     const auto& arr = inputs[i];
     auto dtype = get_type_string(arr.dtype());
-    std::string location =
+    const char* location =
         arr.size() < max_constant_array_size ? "constant" : "device";
-    std::string ref = arr.ndim() == 0 ? "&" : "*";
+    char ref = arr.ndim() == 0 ? '&' : '*';
     params.push_back(
-        "  const " + location + " " + dtype + ref + " " + name + " [[buffer(" +
-        std::to_string(index++) + ")]]");
+        fmt::format(
+            "  const {} {}{} {} [[buffer({})]]",
+            location,
+            dtype,
+            ref,
+            name,
+            index++));
     // Add input shape, strides and ndim if present in the source
     if (arr.ndim() > 0) {
       if (std::get<0>(shape_infos[i])) {
         params.push_back(
-            "  const constant int* " + name + "_shape [[buffer(" +
-            std::to_string(index++) + ")]]");
+            fmt::format(
+                "  const constant int* {}_shape [[buffer({})]]",
+                name,
+                index++));
       }
       if (std::get<1>(shape_infos[i])) {
         params.push_back(
-            "  const constant int64_t* " + name + "_strides [[buffer(" +
-            std::to_string(index++) + ")]]");
+            fmt::format(
+                "  const constant int64_t* {}_strides [[buffer({})]]",
+                name,
+                index++));
       }
       if (std::get<2>(shape_infos[i])) {
         params.push_back(
-            "  const constant int& " + name + "_ndim [[buffer(" +
-            std::to_string(index++) + ")]]");
+            fmt::format(
+                "  const constant int& {}_ndim [[buffer({})]]", name, index++));
       }
     }
   }
@@ -138,17 +146,23 @@ std::string write_signature(
     const auto& name = output_names[i];
     auto type_string = get_type_string(output_dtypes[i]);
     if (atomic_outputs) {
-      type_string = "atomic<" + type_string + ">";
+      params.push_back(
+          fmt::format(
+              "  device atomic<{}>* {} [[buffer({})]]",
+              type_string,
+              name,
+              index++));
+    } else {
+      params.push_back(
+          fmt::format(
+              "  device {}* {} [[buffer({})]]", type_string, name, index++));
     }
-    params.push_back(
-        "  device " + type_string + "* " + name + " [[buffer(" +
-        std::to_string(index++) + ")]]");
   }
   // Add constant struct parameters (bound via setBytes)
   for (const auto& [name, c_type] : struct_inputs) {
     params.push_back(
-        "  const constant " + c_type + "* " + name + " [[buffer(" +
-        std::to_string(index++) + ")]]");
+        fmt::format(
+            "  const constant {}* {} [[buffer({})]]", c_type, name, index++));
   }
   // Add Metal built-in attributes (including optional threadgroup_memory)
   for (const auto& attr : attributes) {
@@ -282,7 +296,7 @@ CustomKernelFunction metal_kernel(
   }
   for (const auto& [attr, dtype] : metal_attributes) {
     if (source.find(attr) != std::string::npos) {
-      attributes.push_back("  " + dtype + " " + attr + " [[" + attr + "]]");
+      attributes.push_back(fmt::format("  {} {} [[{}]]", dtype, attr, attr));
     }
   }
 
