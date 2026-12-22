@@ -208,14 +208,9 @@ class MeshImpl {
       char* out_ptr,
       int64_t n_bytes,
       int64_t stride) {
-    // Copy our data to the appropriate place. Skip when in place (the scatter
-    // gather all reduce passes our own reduced shard which already lives at
-    // out_ptr + rank_ * stride).
     char* data = out_ptr;
     char* our_data = out_ptr + rank_ * stride;
-    if (in_ptr != our_data) {
-      std::memcpy(our_data, in_ptr, n_bytes);
-    }
+    int64_t copy_offset = (in_ptr == our_data) ? n_bytes : 0;
 
     // Fully connected all gather
     auto [sz, N] = buffer_size_from_message(n_bytes);
@@ -230,14 +225,15 @@ class MeshImpl {
     int completed_send_count[PIPELINE] = {0};
     int64_t write_offset[MESH_MAX_PEERS] = {0};
 
-    // Prefill the pipeline
+    // Prefill the pipeline (read directly from in_ptr so RDMA starts
+    // immediately)
     int buff = 0;
     while (read_offset < total && buff < PIPELINE) {
       int64_t chunk_bytes = std::min(N, total - read_offset);
       post_recv_all(sz, buff, chunk_bytes);
       std::copy(
-          our_data + read_offset,
-          our_data + read_offset + chunk_bytes,
+          in_ptr + read_offset,
+          in_ptr + read_offset + chunk_bytes,
           send_buffer(sz, buff).begin<char>());
       post_send_all(sz, buff, chunk_bytes);
 
@@ -248,10 +244,18 @@ class MeshImpl {
 
     // Main loop
     //
-    // Keep going until we have no longer data in flight.
+    // Keep going until we have no longer data in flight. Overlap local copy
+    // with idle RDMA poll spins.
+    constexpr int64_t COPY_CHUNK = 64 * 1024;
     while (in_flight > 0) {
       ibv_wc wc[WC_NUM];
       int n = poll(connections_, WC_NUM, wc);
+      if (n == 0 && copy_offset < total) {
+        int64_t len = std::min(COPY_CHUNK, total - copy_offset);
+        std::memcpy(our_data + copy_offset, in_ptr + copy_offset, len);
+        copy_offset += len;
+        continue;
+      }
       for (int i = 0; i < n; i++) {
         int work_type = wc[i].wr_id >> 16;
         int buff = (wc[i].wr_id >> 8) & 0xff;
@@ -265,8 +269,8 @@ class MeshImpl {
           if (completed_send_count[buff] == num_peers) {
             int64_t chunk_bytes = std::min(N, total - read_offset);
             std::copy(
-                our_data + read_offset,
-                our_data + read_offset + chunk_bytes,
+                in_ptr + read_offset,
+                in_ptr + read_offset + chunk_bytes,
                 send_buffer(sz, buff).begin<char>());
             post_send_all(sz, buff, chunk_bytes);
 
@@ -291,6 +295,11 @@ class MeshImpl {
           }
         }
       }
+    }
+
+    if (copy_offset < total) {
+      std::memcpy(
+          our_data + copy_offset, in_ptr + copy_offset, total - copy_offset);
     }
   }
 
@@ -323,14 +332,35 @@ class MeshImpl {
     int64_t total = static_cast<int64_t>(count);
     int num_peers = size_ - 1;
 
-    // Seed the output with our own chunk.
-    std::copy_n(our_chunk, total, out);
+    if (num_peers == 0) {
+      if (our_chunk != out) {
+        std::copy_n(our_chunk, total, out);
+      }
+      return;
+    }
+
+    // Track whether each chunk has been seeded with our_chunk (fused into the
+    // first arriving peer's reduction to avoid an upfront copy pass).
+    int64_t total_chunks = (total + N - 1) / N;
+    uint8_t seeded_stack[512];
+    std::vector<uint8_t> seeded_heap;
+    uint8_t* seeded = seeded_stack;
+    if (our_chunk != out) {
+      if (total_chunks <= 512) {
+        std::memset(seeded_stack, 0, total_chunks);
+      } else {
+        seeded_heap.assign(total_chunks, 0);
+        seeded = seeded_heap.data();
+      }
+    }
+    bool inplace = (our_chunk == out);
 
     // Counters to maintain the state of transfers
     int in_flight = 0;
     int64_t read_offset = 0;
     int completed_send_count[PIPELINE] = {0};
     int64_t write_offset[MESH_MAX_PEERS] = {0};
+    int64_t recv_chunk_idx[MESH_MAX_PEERS] = {0};
 
     // Prefill the pipeline
     int buff = 0;
@@ -395,12 +425,23 @@ class MeshImpl {
         // Recv completed. Reduce the peer's contribution into our chunk and, if
         // there is more data to fetch from that peer, post another recv.
         else if (work_type == RECV_WR) {
-          int64_t elems = std::min(N, total - write_offset[rank]);
-          reduce_op(
-              scatter_recv_buffer(sz, buff, rank).begin<T>(),
-              out + write_offset[rank],
-              elems);
-          write_offset[rank] += N;
+          int64_t off = write_offset[rank];
+          int64_t elems = std::min(N, total - off);
+          int64_t cidx = recv_chunk_idx[rank]++;
+          if (!inplace && !seeded[cidx]) {
+            seeded[cidx] = 1;
+            reduce_op(
+                our_chunk + off,
+                scatter_recv_buffer(sz, buff, rank).begin<T>(),
+                out + off,
+                elems);
+          } else {
+            reduce_op(
+                scatter_recv_buffer(sz, buff, rank).begin<T>(),
+                out + off,
+                elems);
+          }
+          write_offset[rank] = off + N;
           int64_t next_off = write_offset[rank] + N * (PIPELINE - 1);
           if (next_off < total) {
             int64_t next_elems = std::min(N, total - next_off);
