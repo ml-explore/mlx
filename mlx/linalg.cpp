@@ -439,7 +439,7 @@ array pinv(const array& a, StreamOrDevice s /* = {} */) {
   auto rS =
       where(greater(S, cutoff, s), reciprocal(S, s), array(0.0f, a.dtype()), s);
 
-  auto scaled_v = multiply(V, rS, s);
+  array scaled_v = multiply(V, rS, s);
   if (auto stream = to_stream(s); stream.device == Device::gpu) {
     return PinvMatmul::apply(scaled_v, U, stream);
   }

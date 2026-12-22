@@ -3300,10 +3300,9 @@ std::vector<Shape> Matmul::output_shapes(const std::vector<array>& inputs) {
 }
 
 array PinvMatmul::apply(const array& a, const array& b, Stream s) {
-  auto shape = a.shape();
+  Shape shape = a.shape();
   shape.back() = b.shape(-1);
-  return array(
-      std::move(shape), a.dtype(), std::make_shared<PinvMatmul>(s), {a, b});
+  return array(shape, a.dtype(), std::make_shared<PinvMatmul>(s), {a, b});
 }
 
 void PinvMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
