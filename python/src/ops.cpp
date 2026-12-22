@@ -3994,6 +3994,116 @@ void init_ops(nb::module_& m) {
           array: The output array.
       )pbdoc");
   m.def(
+      "cumulative_sum",
+      [](const mx::array& a,
+         std::optional<int> axis,
+         bool reverse,
+         bool inclusive,
+         std::optional<mx::Dtype> dtype,
+         bool include_initial,
+         mx::StreamOrDevice s) {
+        auto out = axis ? mx::cumsum(a, *axis, reverse, inclusive, dtype, s)
+                        : mx::cumsum(a, reverse, inclusive, dtype, s);
+        if (!include_initial) {
+          return out;
+        }
+        int ax = axis.value_or(0);
+        if (ax < 0) {
+          ax += out.ndim();
+        }
+        auto shape = out.shape();
+        shape[ax] = 1;
+        auto initial = mx::zeros(shape, out.dtype(), s);
+        return reverse ? mx::concatenate({out, initial}, ax, s)
+                       : mx::concatenate({initial, out}, ax, s);
+      },
+      nb::arg(),
+      "axis"_a = nb::none(),
+      nb::kw_only(),
+      "reverse"_a = false,
+      "inclusive"_a = true,
+      "dtype"_a = nb::none(),
+      "include_initial"_a = false,
+      "stream"_a = nb::none(),
+      nb::sig(
+          "def cumulative_sum(a: array, /, axis: int | None = None, *, reverse: bool = False, inclusive: bool = True, dtype: Dtype | None = None, include_initial: bool = False, stream: StreamOrDevice = None) -> array"),
+      R"pbdoc(
+        Return the cumulative sum of the elements along the given axis.
+
+        Matches the Array API ``cumulative_sum``. When ``include_initial`` is
+        ``True`` the identity (``0``) is prepended along ``axis`` (appended when
+        ``reverse`` is ``True``), so the output is one longer along that axis.
+
+        Args:
+          a (array): Input array.
+          axis (int, optional): Optional axis to compute the cumulative sum
+            over. If unspecified the cumulative sum of the flattened array is
+            returned.
+          reverse (bool): Perform the cumulative sum in reverse.
+          inclusive (bool): The i-th element of the output includes the i-th
+            element of the input.
+          dtype (Dtype, optional): Cast the input to this type before summing.
+          include_initial (bool): Prepend the identity (``0``) along ``axis``.
+
+        Returns:
+          array: The output array.
+      )pbdoc");
+  m.def(
+      "cumulative_prod",
+      [](const mx::array& a,
+         std::optional<int> axis,
+         bool reverse,
+         bool inclusive,
+         std::optional<mx::Dtype> dtype,
+         bool include_initial,
+         mx::StreamOrDevice s) {
+        auto out = axis ? mx::cumprod(a, *axis, reverse, inclusive, dtype, s)
+                        : mx::cumprod(a, reverse, inclusive, dtype, s);
+        if (!include_initial) {
+          return out;
+        }
+        int ax = axis.value_or(0);
+        if (ax < 0) {
+          ax += out.ndim();
+        }
+        auto shape = out.shape();
+        shape[ax] = 1;
+        auto initial = mx::ones(shape, out.dtype(), s);
+        return reverse ? mx::concatenate({out, initial}, ax, s)
+                       : mx::concatenate({initial, out}, ax, s);
+      },
+      nb::arg(),
+      "axis"_a = nb::none(),
+      nb::kw_only(),
+      "reverse"_a = false,
+      "inclusive"_a = true,
+      "dtype"_a = nb::none(),
+      "include_initial"_a = false,
+      "stream"_a = nb::none(),
+      nb::sig(
+          "def cumulative_prod(a: array, /, axis: int | None = None, *, reverse: bool = False, inclusive: bool = True, dtype: Dtype | None = None, include_initial: bool = False, stream: StreamOrDevice = None) -> array"),
+      R"pbdoc(
+        Return the cumulative product of the elements along the given axis.
+
+        Matches the Array API ``cumulative_prod``. When ``include_initial`` is
+        ``True`` the identity (``1``) is prepended along ``axis`` (appended when
+        ``reverse`` is ``True``), so the output is one longer along that axis.
+
+        Args:
+          a (array): Input array.
+          axis (int, optional): Optional axis to compute the cumulative product
+            over. If unspecified the cumulative product of the flattened array
+            is returned.
+          reverse (bool): Perform the cumulative product in reverse.
+          inclusive (bool): The i-th element of the output includes the i-th
+            element of the input.
+          dtype (Dtype, optional): Cast the input to this type before multiplying.
+          include_initial (bool): Prepend the identity (``1``) along ``axis``.
+
+        Returns:
+          array: The output array.
+      )pbdoc");
+  m.def(
       "cummax",
       [](const mx::array& a,
          std::optional<int> axis,
@@ -6542,8 +6652,6 @@ void init_ops(nb::module_& m) {
   m.attr("atan2") = m.attr("arctan2");
   m.attr("bitwise_left_shift") = m.attr("left_shift");
   m.attr("bitwise_right_shift") = m.attr("right_shift");
-  m.attr("cumulative_prod") = m.attr("cumprod");
-  m.attr("cumulative_sum") = m.attr("cumsum");
   m.attr("empty") = m.attr("zeros");
   m.attr("empty_like") = m.attr("zeros_like");
   m.attr("pow") = m.attr("power");
