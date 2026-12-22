@@ -1,7 +1,9 @@
 // Copyright © 2026 Apple Inc.
 
+#include <sys/mman.h>
 #include <unistd.h>
 #include <algorithm>
+#include <cstdio>
 #include <cstdlib>
 #include <memory>
 #include <vector>
@@ -333,4 +335,74 @@ TEST_CASE("test a user buffer is not wired") {
   }
   // Releasing the buffer must not touch the residency accounting.
   CHECK_EQ(residency().wired_size(), baseline);
+}
+
+TEST_CASE("test Metal cache pressure with file-backed buffers") {
+  LimitGuard guard(0, get_memory_limit());
+  const auto baseline = get_active_memory();
+  const auto working_set =
+      metal::device(Device::gpu).mtl_device()->recommendedMaxWorkingSetSize();
+  constexpr int size = 256 * MB;
+  if (working_set + 2 * size >= get_memory_limit()) {
+    return;
+  }
+
+  // Reach the GC threshold without reading the file into memory.
+  std::unique_ptr<FILE, decltype(&fclose)> file(tmpfile(), fclose);
+  REQUIRE(file);
+  REQUIRE_EQ(ftruncate(fileno(file.get()), size), 0);
+  std::vector<allocator::Data> mappings;
+  while (get_active_memory() < working_set) {
+    auto ptr = mmap(
+        nullptr,
+        size,
+        PROT_READ | PROT_WRITE,
+        MAP_PRIVATE,
+        fileno(file.get()),
+        0);
+    REQUIRE_NE(ptr, MAP_FAILED);
+    auto buffer = allocator::make_buffer(ptr, size);
+    if (!buffer.ptr()) {
+      munmap(ptr, size);
+      FAIL("Metal could not wrap the mapping");
+    }
+    mappings.emplace_back(buffer, [ptr](allocator::Buffer b) {
+      allocator::release(b);
+      munmap(ptr, size);
+    });
+  }
+  CHECK_EQ(get_active_memory(), baseline + mappings.size() * size);
+  CHECK_GE(get_peak_memory(), get_active_memory());
+
+  auto cache_after_miss = [] {
+    clear_cache();
+    auto& alloc = allocator::allocator();
+    alloc.free(alloc.malloc(2 * MB));
+    auto miss = allocator::malloc(4 * MB);
+    return get_cache_memory();
+  };
+  CHECK_EQ(cache_after_miss(), 2 * MB);
+
+  clear_cache();
+  {
+    auto a = allocator::malloc(64 * MB);
+    auto b = allocator::malloc(64 * MB);
+    auto c = allocator::malloc(64 * MB);
+  }
+  {
+    auto miss = allocator::malloc(4 * MB);
+    CHECK_EQ(get_cache_memory(), 128 * MB);
+  }
+
+  set_cache_limit(0);
+  CHECK_EQ(cache_after_miss(), 0);
+  set_cache_limit(8 * MB);
+  CHECK_EQ(cache_after_miss(), 2 * MB);
+  auto limit = set_memory_limit(get_active_memory() - 1);
+  CHECK(allocator::over_memory_limit());
+  CHECK_EQ(cache_after_miss(), 0);
+  set_memory_limit(limit);
+  mappings.clear();
+  CHECK_EQ(get_active_memory(), baseline);
+  clear_cache();
 }

@@ -59,6 +59,8 @@ class MetalAllocator : public allocator::Allocator {
   MetalAllocator(Device& d);
   ~MetalAllocator();
 
+  bool can_keep_cache(size_t required, size_t size);
+
   void update_over_memory_limit() {
     over_memory_limit_.store(
         active_memory_ > block_limit_, std::memory_order_relaxed);
@@ -78,6 +80,8 @@ class MetalAllocator : public allocator::Allocator {
   size_t block_limit_;
   size_t gc_limit_;
   size_t active_memory_{0};
+  size_t user_memory_{0};
+  int skip_vm_checks_{0};
   size_t peak_memory_{0};
   size_t max_pool_size_;
   size_t wired_limit_{0};

@@ -5,6 +5,7 @@
 #include "mlx/backend/metal/resident.h"
 #include "mlx/memory.h"
 
+#include <mach/mach.h>
 #include <mach/vm_page_size.h>
 #include <unistd.h>
 #include <cassert>
@@ -90,6 +91,7 @@ size_t MetalAllocator::set_cache_limit(size_t limit) {
 size_t MetalAllocator::set_memory_limit(size_t limit) {
   std::unique_lock lk(mutex_);
   std::swap(limit, block_limit_);
+  skip_vm_checks_ = 0;
   update_over_memory_limit();
   gc_limit_ = std::min(
       block_limit_,
@@ -108,6 +110,32 @@ size_t MetalAllocator::set_wired_limit(size_t limit) {
   residency_sets_.resize(wired_limit_);
   return limit;
 };
+
+bool MetalAllocator::can_keep_cache(size_t required, size_t size) {
+  if (required > block_limit_ || required - user_memory_ >= gc_limit_) {
+    return false;
+  }
+  if (skip_vm_checks_) {
+    --skip_vm_checks_;
+    return false;
+  }
+
+  // Include resident file pages as well as the process footprint.
+  task_vm_info_data_t info{};
+  auto count = TASK_VM_INFO_COUNT;
+  auto result = task_info(
+      mach_task_self(),
+      TASK_VM_INFO,
+      reinterpret_cast<task_info_t>(&info),
+      &count);
+  if (result != KERN_SUCCESS ||
+      info.phys_footprint + info.external >= gc_limit_) {
+    // Under sustained pressure, retry once every 64 eligible misses.
+    skip_vm_checks_ = 63;
+    return false;
+  }
+  return info.phys_footprint + info.external < gc_limit_ - size;
+}
 
 Buffer MetalAllocator::malloc(size_t size) {
   // Metal doesn't like empty buffers
@@ -141,10 +169,19 @@ Buffer MetalAllocator::malloc(size_t size) {
         std::numeric_limits<size_t>::max() - active_memory_ - cache_size);
     size_t mem_required = active_memory_ + cache_size + size;
 
-    // If we have a lot of memory pressure try to reclaim memory from the cache
-    if (mem_required >= gc_limit_ || num_resources_ >= resource_limit_) {
-      num_resources_ -=
-          buffer_cache_.release_cached_buffers(mem_required - gc_limit_);
+    if (mem_required > gc_limit_ || num_resources_ >= resource_limit_) {
+      auto reclaim =
+          mem_required > gc_limit_ ? mem_required - gc_limit_ : cache_size;
+
+      // User buffers can map large files with few resident pages. Keep up
+      // to 128 MiB if only these buffers put us over the GC limit.
+      const auto keep = std::min<size_t>(cache_size, 128 << 20);
+      if (cache_size && reclaim > cache_size - keep &&
+          num_resources_ < resource_limit_ &&
+          can_keep_cache(mem_required, size)) {
+        reclaim = cache_size - keep;
+      }
+      num_resources_ -= buffer_cache_.release_cached_buffers(reclaim);
     }
 
     // Allocate new buffer if needed
@@ -239,6 +276,7 @@ Buffer MetalAllocator::make_buffer(void* ptr, size_t size) {
   // mapping would read the whole file and keep it in memory.
   std::unique_lock lk(mutex_);
   assert(buf->length() <= std::numeric_limits<size_t>::max() - active_memory_);
+  user_memory_ += buf->length();
   active_memory_ += buf->length();
   update_over_memory_limit();
   peak_memory_ = std::max(peak_memory_, active_memory_);
@@ -253,6 +291,9 @@ void MetalAllocator::release(Buffer buffer) {
   }
   std::unique_lock lk(mutex_);
   assert(buf->length() <= active_memory_);
+  assert(buf->length() <= user_memory_);
+  user_memory_ -= buf->length();
+  skip_vm_checks_ = 0;
   active_memory_ -= buf->length();
   update_over_memory_limit();
   num_resources_--;
