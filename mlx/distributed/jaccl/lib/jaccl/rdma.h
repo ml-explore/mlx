@@ -45,8 +45,10 @@ struct is_container<
 inline std::pair<int, int64_t> buffer_size_from_message(int64_t msg) {
   if (__builtin_available(macOS 26.3, iOS 26.3, tvOS 26.3, visionOS 26.3, *)) {
     for (int k = BUFFER_SIZES - 1; k > 0; k--) {
-      if (msg >= FRAME_SIZE * (1 << k)) {
-        return {k, FRAME_SIZE * (1 << k)};
+      int64_t buf_sz = FRAME_SIZE * (1 << k);
+      int64_t min_msg = (k >= 5) ? (buf_sz * 4) : buf_sz;
+      if (msg >= min_msg) {
+        return {k, buf_sz};
       }
     }
   }
