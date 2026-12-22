@@ -1494,6 +1494,16 @@ class Matmul : public UnaryPrimitive {
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
 };
 
+class PinvMatmul : public Matmul {
+ public:
+  using Matmul::Matmul;
+  static array apply(const array& a, const array& b, Stream s);
+  void eval_gpu(const std::vector<array>& inputs, array& out) override;
+
+  DEFINE_VMAP()
+  DEFINE_NAME(PinvMatmul)
+};
+
 class Maximum : public UnaryPrimitive {
  public:
   explicit Maximum(Stream stream) : UnaryPrimitive(stream) {}

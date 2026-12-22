@@ -387,7 +387,9 @@ array cholesky(
 }
 
 array pinv(const array& a, StreamOrDevice s /* = {} */) {
-  check_cpu_stream(s, "[linalg::pinv]");
+  if (!metal::is_available()) {
+    check_cpu_stream(s, "[linalg::pinv]");
+  }
   check_float(a.dtype(), "[linalg::pinv]");
 
   if (a.ndim() < 2) {
@@ -437,7 +439,11 @@ array pinv(const array& a, StreamOrDevice s /* = {} */) {
   auto rS =
       where(greater(S, cutoff, s), reciprocal(S, s), array(0.0f, a.dtype()), s);
 
-  return matmul(multiply(V, rS, s), U, s);
+  auto scaled_v = multiply(V, rS, s);
+  if (auto stream = to_stream(s); stream.device == Device::gpu) {
+    return PinvMatmul::apply(scaled_v, U, stream);
+  }
+  return matmul(scaled_v, U, s);
 }
 
 array cholesky_inv(

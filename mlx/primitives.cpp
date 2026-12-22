@@ -11,6 +11,7 @@
 #include <stdexcept>
 
 #include "mlx/backend/common/utils.h"
+#include "mlx/config.h"
 #include "mlx/fft.h"
 #include "mlx/linalg.h"
 #include "mlx/ops.h"
@@ -3296,6 +3297,26 @@ std::vector<Shape> Matmul::output_shapes(const std::vector<array>& inputs) {
   auto out_shape = inputs[0].shape();
   out_shape.back() = inputs[1].shape(-1);
   return {std::move(out_shape)};
+}
+
+array PinvMatmul::apply(const array& a, const array& b, Stream s) {
+  auto shape = a.shape();
+  shape.back() = b.shape(-1);
+  return array(
+      std::move(shape), a.dtype(), std::make_shared<PinvMatmul>(s), {a, b});
+}
+
+void PinvMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
+  // Matmul selects its kernel at evaluation time.
+  auto guard = config::scoped_update({{"MLX_ENABLE_TF32", 0}});
+  Matmul::eval_gpu(inputs, out);
+}
+
+std::pair<std::vector<array>, std::vector<int>> PinvMatmul::vmap(
+    const std::vector<array>& inputs,
+    const std::vector<int>& axes) {
+  auto [a, b, axis] = vmap_binary_op(inputs, axes, stream());
+  return {{apply(a, b, stream())}, {axis}};
 }
 
 std::vector<array> Maximum::vjp(

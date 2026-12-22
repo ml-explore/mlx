@@ -407,6 +407,7 @@ struct PrimitiveFactory {
       SERIALIZE_PRIMITIVE(LogSumExp),
       SERIALIZE_PRIMITIVE(MaskedScatter),
       SERIALIZE_PRIMITIVE(Matmul),
+      SERIALIZE_PRIMITIVE(PinvMatmul),
       SERIALIZE_PRIMITIVE(Maximum),
       SERIALIZE_PRIMITIVE(Minimum),
       SERIALIZE_PRIMITIVE(Multiply),

@@ -457,6 +457,9 @@ void init_linalg(nb::module_& parent_module) {
         When the input has more than two dimensions, the inverse is computed for each
         matrix in the last two dimensions of ``a``.
 
+        Metal uses full ``float32`` precision even when TF32 is enabled.
+        Use ``stream=mx.cpu`` for ``float64``.
+
         Args:
             a (array): Input array.
             stream (Stream, optional): Stream or device. Defaults to ``None``
