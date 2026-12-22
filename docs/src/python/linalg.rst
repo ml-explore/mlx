@@ -10,6 +10,7 @@ Linear Algebra
 
     inv
     tri_inv
+    matrix_power
     norm
     vector_norm
     matrix_norm

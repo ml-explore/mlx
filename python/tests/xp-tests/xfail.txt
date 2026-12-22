@@ -9,7 +9,6 @@ array_api_tests/test_linalg.py::test_eigvals
 array_api_tests/test_linalg.py::test_inv
 array_api_tests/test_linalg.py::test_linalg_matmul
 array_api_tests/test_linalg.py::test_matmul
-array_api_tests/test_linalg.py::test_matrix_power
 array_api_tests/test_linalg.py::test_matrix_rank
 array_api_tests/test_linalg.py::test_pinv
 array_api_tests/test_linalg.py::test_qr
@@ -24,10 +23,12 @@ array_api_tests/test_linalg.py::test_vecdot
 array_api_tests/test_linalg.py::test_eigvals
 ### Fails on Metal: ords 2, -2 and "nuc" use SVD, which is CPU-only.
 array_api_tests/test_linalg.py::test_matrix_norm
+### linalg.inv (used for n < 0) is CPU only and float32/float64 only.
+### The test calls mx.eye with complex64, which fails on the GPU.
+array_api_tests/test_linalg.py::test_matrix_power
 
 # test_has_names.py
 ## Missing Functions
-array_api_tests/test_has_names.py::test_has_names[linalg-matrix_power]
 array_api_tests/test_has_names.py::test_has_names[linalg-matrix_rank]
 array_api_tests/test_has_names.py::test_has_names[linalg-svdvals]
 array_api_tests/test_has_names.py::test_has_names[elementwise-copysign]
@@ -48,7 +49,6 @@ array_api_tests/test_signatures.py::test_extension_func_signature[linalg.det]
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.eigh]
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.eigvalsh]
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.inv]
-array_api_tests/test_signatures.py::test_extension_func_signature[linalg.matrix_power]
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.matrix_rank]
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.pinv]
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.qr]

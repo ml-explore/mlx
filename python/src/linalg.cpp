@@ -374,6 +374,34 @@ void init_linalg(nb::module_& parent_module) {
             array: ``ainv`` such that ``dot(a, ainv) = dot(ainv, a) = eye(a.shape[0])``
       )pbdoc");
   m.def(
+      "matrix_power",
+      &mx::linalg::matrix_power,
+      nb::arg(),
+      nb::arg(),
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      nb::sig(
+          "def matrix_power(a: array, n: int, /, *, stream: StreamOrDevice = None) -> array"),
+      R"pbdoc(
+        Raise a square matrix to an integer power.
+
+        This function supports arrays with at least 2 dimensions. When the input
+        has more than two dimensions, the power is computed for each matrix in
+        the last two dimensions of ``a``.
+
+        If ``n`` is ``0``, the result is the identity matrix. If ``n`` is
+        negative, the result is the inverse of ``a`` raised to ``-n``.
+
+        Args:
+            a (array): Input array.
+            n (int): The exponent.
+            stream (Stream, optional): Stream or device. Defaults to ``None``
+              in which case the default stream of the default device is used.
+
+        Returns:
+            array: ``a`` raised to the power ``n``.
+      )pbdoc");
+  m.def(
       "cholesky",
       &mx::linalg::cholesky,
       "a"_a,
