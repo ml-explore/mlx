@@ -2297,6 +2297,32 @@ void init_ops(nb::module_& m) {
             array: The boolean output scalar indicating if the arrays are close.
       )pbdoc");
   m.def(
+      "isin",
+      &mx::isin,
+      nb::arg(),
+      nb::arg(),
+      nb::kw_only(),
+      "invert"_a = false,
+      "stream"_a = nb::none(),
+      nb::sig(
+          "def isin(element: array, test_elements: array, /, *, invert: bool = False, stream: StreamOrDevice = None) -> array"),
+      R"pbdoc(
+        Test whether each element of ``element`` is in ``test_elements``.
+
+        Supports numpy-style broadcasting of the output over ``element``'s shape.
+
+        Args:
+            element (array): Input array.
+            test_elements (array): The values to test against. It is flattened
+              before the comparison.
+            invert (bool): If ``True``, return the elements *not* in
+              ``test_elements``. Default: ``False``.
+
+        Returns:
+            array: A boolean array with the same shape as ``element``, true
+            where the element is in ``test_elements``.
+      )pbdoc");
+  m.def(
       "all",
       [](const mx::array& a,
          const IntOrVec& axis,
