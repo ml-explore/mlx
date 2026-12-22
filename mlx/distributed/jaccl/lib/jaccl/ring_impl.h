@@ -189,14 +189,13 @@ class RingImpl {
 
   void
   all_gather(const char* in_ptr, char* out_ptr, int64_t n_bytes, int n_wires) {
-    // Copy our data to the appropriate place
-    std::memcpy(out_ptr + rank_ * n_bytes, in_ptr, n_bytes);
-
     // Split the all gather across the available wires. Each wire handles a
-    // contiguous slice of every rank's data in both directions.
+    // contiguous slice of every rank's data in both directions, and overlaps
+    // its local self-copy with idle RDMA poll spins.
     size_t n_bytes_per_wire = (n_bytes + (2 * n_wires) - 1) / (2 * n_wires);
     dispatch_wires(pool_, n_wires, [&](int lw) {
       all_gather_wire(
+          in_ptr,
           out_ptr,
           n_bytes,
           static_cast<int64_t>(n_bytes_per_wire),
@@ -215,6 +214,7 @@ class RingImpl {
   // This function only ever touches left_[lw] / right_[lw] and the buffers that
   // belong to wire lw so several wires can run concurrently.
   void all_gather_wire(
+      const char* in_ptr,
       char* out_ptr,
       int64_t n_bytes,
       int64_t n_bytes_per_wire,
@@ -238,6 +238,25 @@ class RingImpl {
         ((rank_ + size_ - 1) % size_) * n_bytes,
         ((rank_ + 1) % size_) * n_bytes};
 
+    char* our_data = out_ptr + rank_ * n_bytes;
+    int64_t copy_pos[2] = {wire_offset[0], wire_offset[1]};
+    if (in_ptr == our_data) {
+      copy_pos[0] = wire_end[0];
+      copy_pos[1] = wire_end[1];
+    }
+    constexpr int64_t COPY_CHUNK = 64 * 1024;
+    auto idle_copy = [&]() -> bool {
+      for (int lr = 0; lr < 2; lr++) {
+        if (copy_pos[lr] < wire_end[lr]) {
+          int64_t len = std::min(COPY_CHUNK, wire_end[lr] - copy_pos[lr]);
+          std::memcpy(our_data + copy_pos[lr], in_ptr + copy_pos[lr], len);
+          copy_pos[lr] += len;
+          return true;
+        }
+      }
+      return false;
+    };
+
     ring_pass<2, char>(
         lw,
         n_bytes * size_,
@@ -248,9 +267,20 @@ class RingImpl {
         wire_end,
         send_offset,
         recv_offset,
+        in_ptr,
         out_ptr,
-        out_ptr,
-        CopyOp{});
+        CopyOp{},
+        /*in_is_local=*/true,
+        idle_copy);
+
+    for (int lr = 0; lr < 2; lr++) {
+      if (copy_pos[lr] < wire_end[lr]) {
+        std::memcpy(
+            our_data + copy_pos[lr],
+            in_ptr + copy_pos[lr],
+            wire_end[lr] - copy_pos[lr]);
+      }
+    }
   }
 
   // Standalone ring reduce scatter.
@@ -477,7 +507,17 @@ class RingImpl {
   // slice. send_offset and recv_offset are the starting windows, updated in
   // place so callers can chain passes. stride is the elements a window moves
   // per step and total is the wrap around modulus.
-  template <int MAX_DIR, typename T, typename RecvOp>
+  struct NoIdleOp {
+    bool operator()() const {
+      return false;
+    }
+  };
+
+  template <
+      int MAX_DIR,
+      typename T,
+      typename RecvOp,
+      typename IdleOp = NoIdleOp>
   inline void ring_pass(
       int lw,
       int64_t size,
@@ -490,7 +530,9 @@ class RingImpl {
       int64_t (&recv_offset)[MAX_DIR],
       const T* in_ptr,
       T* out_ptr,
-      RecvOp recv_op) {
+      RecvOp recv_op,
+      bool in_is_local = false,
+      IdleOp idle_op = NoIdleOp{}) {
     constexpr int PIPELINE = 2;
     constexpr int WC_NUM = PIPELINE * 2 * MAX_DIR;
     auto [sz, buffer_bytes] =
@@ -540,9 +582,12 @@ class RingImpl {
             int64_t offset =
                 wire_offset[lr] + static_cast<int64_t>(send_count[lr]) * N;
             int64_t elems = std::min(N, send_limits[lr] - offset);
+            const T* src = (k == 0 && in_is_local)
+                ? (in_ptr + offset)
+                : (send_base + send_offset[lr] + offset);
             std::copy(
-                send_base + send_offset[lr] + offset,
-                send_base + send_offset[lr] + offset + elems,
+                src,
+                src + elems,
                 send_buffer(sz, buff, lr, lw).template begin<T>());
             send_count[lr]++;
             send_to(sz, buff, lr, lw, elems * sizeof(T));
@@ -557,6 +602,10 @@ class RingImpl {
       while (in_flight > 0) {
         ibv_wc wc[WC_NUM];
         int n = poll_wire(lw, WC_NUM, wc);
+        if (n == 0) {
+          idle_op();
+          continue;
+        }
         for (int i = 0; i < n; i++) {
           int work_type = wc[i].wr_id >> 16;
           int buff = (wc[i].wr_id >> 8) & 0xff;
@@ -568,9 +617,12 @@ class RingImpl {
             int64_t offset =
                 wire_offset[lr] + static_cast<int64_t>(send_count[lr]) * N;
             int64_t elems = std::min(N, send_limits[lr] - offset);
+            const T* src = (k == 0 && in_is_local)
+                ? (in_ptr + offset)
+                : (send_base + send_offset[lr] + offset);
             std::copy(
-                send_base + send_offset[lr] + offset,
-                send_base + send_offset[lr] + offset + elems,
+                src,
+                src + elems,
                 send_buffer(sz, buff, lr, lw).template begin<T>());
             send_to(sz, buff, lr, lw, elems * sizeof(T));
             in_flight++;
