@@ -60,28 +60,22 @@ struct buffer_info {
   std::string format;
   std::vector<Py_ssize_t> shape;
   std::vector<Py_ssize_t> strides;
+  mx::array array;
 
   buffer_info(
       std::string format,
       std::vector<Py_ssize_t> shape_in,
-      std::vector<Py_ssize_t> strides_in)
+      std::vector<Py_ssize_t> strides_in,
+      mx::array array)
       : format(std::move(format)),
         shape(std::move(shape_in)),
-        strides(std::move(strides_in)) {}
+        strides(std::move(strides_in)),
+        array(std::move(array)) {}
 
   buffer_info(const buffer_info&) = delete;
   buffer_info& operator=(const buffer_info&) = delete;
-
-  buffer_info(buffer_info&& other) noexcept {
-    (*this) = std::move(other);
-  }
-
-  buffer_info& operator=(buffer_info&& rhs) noexcept {
-    format = std::move(rhs.format);
-    shape = std::move(rhs.shape);
-    strides = std::move(rhs.strides);
-    return *this;
-  }
+  buffer_info(buffer_info&&) noexcept = default;
+  buffer_info& operator=(buffer_info&&) noexcept = default;
 };
 
 extern "C" inline int getbuffer(PyObject* obj, Py_buffer* view, int flags) {
@@ -97,27 +91,46 @@ extern "C" inline int getbuffer(PyObject* obj, Py_buffer* view, int flags) {
     return -1;
   }
 
+  auto requested = [flags](int f) { return (flags & f) == f; };
+  const char* error = nullptr;
+  if ((requested(PyBUF_C_CONTIGUOUS) || !requested(PyBUF_STRIDES)) &&
+      !a.flags().row_contiguous) {
+    error = "array is not C-contiguous";
+  } else if (requested(PyBUF_F_CONTIGUOUS) && !a.flags().col_contiguous) {
+    error = "array is not Fortran contiguous";
+  } else if (
+      requested(PyBUF_ANY_CONTIGUOUS) && !a.flags().row_contiguous &&
+      !a.flags().col_contiguous) {
+    error = "array is not contiguous";
+  }
+  if (error) {
+    PyErr_SetString(PyExc_BufferError, error);
+    return -1;
+  }
+
   std::vector<Py_ssize_t> shape(a.shape().begin(), a.shape().end());
   std::vector<Py_ssize_t> strides(a.strides().begin(), a.strides().end());
   for (auto& s : strides) {
     s *= a.itemsize();
   }
-  buffer_info* info =
-      new buffer_info(buffer_format(a), std::move(shape), std::move(strides));
+  buffer_info* info = new buffer_info(
+      buffer_format(a), std::move(shape), std::move(strides), a);
 
   view->obj = obj;
-  view->ndim = a.ndim();
   view->internal = info;
-  view->buf = a.data<void>();
+  view->buf = info->array.data<void>();
   view->itemsize = a.itemsize();
   view->len = a.nbytes();
   view->readonly = false;
-  if ((flags & PyBUF_FORMAT) == PyBUF_FORMAT) {
+  if (requested(PyBUF_FORMAT)) {
     view->format = const_cast<char*>(info->format.c_str());
   }
-  if ((flags & PyBUF_STRIDES) == PyBUF_STRIDES) {
-    view->strides = info->strides.data();
+  if (requested(PyBUF_ND)) {
+    view->ndim = a.ndim();
     view->shape = info->shape.data();
+  }
+  if (requested(PyBUF_STRIDES)) {
+    view->strides = info->strides.data();
   }
   Py_INCREF(view->obj);
   return 0;
