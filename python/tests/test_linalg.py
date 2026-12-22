@@ -1475,6 +1475,12 @@ class TestLinalg(mlx_tests.MLXTestCase):
         self.assertEqual(result.dtype, mx.float32)
         self.assertTrue(np.allclose(result, expected))
 
+        small = a.astype(mx.uint8)
+        self.assertEqual(mx.linalg.trace(small).dtype, mx.uint32)
+        self.assertEqualArray(
+            mx.linalg.trace(small, dtype=mx.uint8), mx.array([15, 51], mx.uint8)
+        )
+
         with self.assertRaises(TypeError):
             mx.linalg.trace(a, 1)
 

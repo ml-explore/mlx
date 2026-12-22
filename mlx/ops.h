@@ -633,6 +633,12 @@ inline array sum(const array& a, StreamOrDevice s = {}) {
 MLX_API array
 sum(const array& a,
     const std::vector<int>& axes,
+    bool keepdims,
+    Dtype dtype,
+    StreamOrDevice s = {});
+MLX_API array
+sum(const array& a,
+    const std::vector<int>& axes,
     bool keepdims = false,
     StreamOrDevice s = {});
 
@@ -747,6 +753,12 @@ inline array prod(const array& a, StreamOrDevice s = {}) {
 }
 
 /** The product of the elements of an array along the given axes. */
+MLX_API array prod(
+    const array& a,
+    const std::vector<int>& axes,
+    bool keepdims,
+    Dtype dtype,
+    StreamOrDevice s = {});
 MLX_API array prod(
     const array& a,
     const std::vector<int>& axes,

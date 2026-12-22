@@ -2666,16 +2666,20 @@ void init_ops(nb::module_& m) {
       [](const mx::array& a,
          const IntOrVec& axis,
          bool keepdims,
+         std::optional<mx::Dtype> dtype,
          mx::StreamOrDevice s) {
-        return mx::sum(a, get_reduce_axes(axis, a.ndim()), keepdims, s);
+        auto axes = get_reduce_axes(axis, a.ndim());
+        return dtype ? mx::sum(a, axes, keepdims, *dtype, s)
+                     : mx::sum(a, axes, keepdims, s);
       },
       "array"_a,
       "axis"_a = nb::none(),
       "keepdims"_a = false,
       nb::kw_only(),
+      "dtype"_a = nb::none(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def sum(a: array, /, axis: None | int | Sequence[int] = None, keepdims: bool = False, *, stream: StreamOrDevice = None) -> array"),
+          "def sum(a: array, /, axis: None | int | Sequence[int] = None, keepdims: bool = False, *, dtype: Dtype | None = None, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Sum reduce the array over the given axes.
 
@@ -2686,6 +2690,8 @@ void init_ops(nb::module_& m) {
               to reducing over the entire array.
             keepdims (bool, optional): Keep reduced axes as
               singleton dimensions, defaults to `False`.
+            dtype (Dtype, optional): Specifies the data type of the output.
+              The input is cast to this type before reduction.
 
         Returns:
             array: The output array with the corresponding axes reduced.
@@ -2730,18 +2736,22 @@ void init_ops(nb::module_& m) {
       [](const mx::array& a,
          const IntOrVec& axis,
          bool keepdims,
+         std::optional<mx::Dtype> dtype,
          mx::StreamOrDevice s) {
-        return mx::prod(a, get_reduce_axes(axis, a.ndim()), keepdims, s);
+        auto axes = get_reduce_axes(axis, a.ndim());
+        return dtype ? mx::prod(a, axes, keepdims, *dtype, s)
+                     : mx::prod(a, axes, keepdims, s);
       },
       nb::arg(),
       "axis"_a = nb::none(),
       "keepdims"_a = false,
       nb::kw_only(),
+      "dtype"_a = nb::none(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def prod(a: array, /, axis: None | int | Sequence[int] = None, keepdims: bool = False, *, stream: StreamOrDevice = None) -> array"),
+          "def prod(a: array, /, axis: None | int | Sequence[int] = None, keepdims: bool = False, *, dtype: Dtype | None = None, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
-        An product reduction over the given axes.
+        A product reduction over the given axes.
 
         Args:
             a (array): Input array.
@@ -2750,6 +2760,8 @@ void init_ops(nb::module_& m) {
               to reducing over the entire array.
             keepdims (bool, optional): Keep reduced axes as
               singleton dimensions, defaults to `False`.
+            dtype (Dtype, optional): Specifies the data type of the output.
+              The input is cast to this type before reduction.
 
         Returns:
             array: The output array with the corresponding axes reduced.

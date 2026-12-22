@@ -1222,6 +1222,12 @@ TEST_CASE("test reduction ops") {
     CHECK(array_equal(sum(x, 1), array({3.0f, 6.0f}, {2})).item<bool>());
   }
 
+  {
+    auto x = array({1.5f, 2.5f, 3.5f, 4.5f}, {2, 2});
+    CHECK_EQ(sum(x, {0, 1}, false, int32).item<int>(), 10);
+    CHECK_EQ(prod(x, {0, 1}, false, uint8).dtype(), uint8);
+  }
+
   // Test unsigned sum
   {
     const int num_elems = 1000;
