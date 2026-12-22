@@ -1,5 +1,6 @@
 // Copyright © 2023-2026 Apple Inc.
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -7,11 +8,9 @@
 #include <filesystem>
 #include <fstream>
 #include <limits>
-#include <optional>
 #include <random>
 #include <sstream>
 #include <thread>
-#include <unordered_map>
 #include <vector>
 
 #ifdef _WIN32
@@ -20,6 +19,7 @@
 
 #ifdef __APPLE__
 #include <mach/mach.h>
+#include <sys/stat.h>
 #endif // __APPLE__
 
 #include "mlx/backend/cuda/cuda.h"
@@ -548,22 +548,23 @@ bool pread_all(int fd, size_t offset, size_t size, char* buffer) {
 
 #ifdef __APPLE__
 
-// The files open for loading. A file can have many readers but counts once.
-struct OpenFiles {
-  struct File {
-    int readers{0};
-    int64_t size{0};
-  };
-  std::mutex mtx;
-  std::unordered_map<std::string, File> files;
-  // Whether to read through the file cache. Reset when another file opens.
-  std::optional<bool> cached;
-};
+std::atomic<uint64_t> open_file_bytes{0};
 
-OpenFiles& open_files() {
-  // Leak - see Scheduler singleton comment in scheduler.cpp.
-  static OpenFiles* files = new OpenFiles;
-  return *files;
+// A cached read needs space for both the file and the loaded data.
+bool should_skip_cache(uint64_t bytes) {
+  // Each call to mach_host_self() adds a port right, so call it once.
+  static const mach_port_t host = mach_host_self();
+  vm_statistics64_data_t stats{};
+  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+  auto status = host_statistics64(
+      host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&stats), &count);
+  if (status != KERN_SUCCESS) {
+    return false;
+  }
+  // The free count includes speculative pages, which hold file data.
+  auto free_pages =
+      stats.free_count - std::min(stats.free_count, stats.speculative_count);
+  return bytes >= uint64_t(free_pages) * vm_kernel_page_size / 2;
 }
 
 // A misaligned file offset or buffer can send the whole read through the
@@ -611,62 +612,16 @@ bool pread_uncached(int fd, size_t offset, size_t size, char* data) {
 
 } // namespace
 
-#ifdef __APPLE__
-
-// A cached read leaves a second copy of the file in memory. When memory is
-// short, macOS can keep that copy and compress the memory of other apps. Use
-// the file cache only if two copies of all open files fit in free memory.
-bool ParallelFileReader::use_uncached_io() {
-  auto& open = open_files();
-  std::lock_guard<std::mutex> lock(open.mtx);
-  if (nocache_.has_value()) {
-    return *nocache_;
-  }
-  if (!open.cached) {
-    // Each call to mach_host_self() adds a port right, so call it once.
-    static const mach_port_t host = mach_host_self();
-    vm_statistics64_data_t stats{};
-    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
-    auto status = host_statistics64(
-        host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&stats), &count);
-    // The free count includes speculative pages, which hold file data.
-    auto free_pages =
-        int64_t(stats.free_count) - int64_t(stats.speculative_count);
-    int64_t remaining = free_pages * int64_t(vm_kernel_page_size) / 2;
-    for (const auto& [path, file] : open.files) {
-      if (file.size >= remaining) {
-        remaining = 0;
-        break;
-      }
-      remaining -= file.size;
-    }
-    open.cached = status != KERN_SUCCESS || remaining > 0;
-  }
-  if (*open.cached) {
-    return false;
-  }
-  // F_NOCACHE stays set for the lifetime of this open file.
-  nocache_ = fcntl(fd_, F_NOCACHE, 1) == 0;
-  return *nocache_;
-}
-
-#endif // __APPLE__
-
 ParallelFileReader::ParallelFileReader(std::string file_path)
     : fd_(open_for_read(file_path)), label_(std::move(file_path)) {
 #ifdef __APPLE__
-  if (fd_ >= 0) {
-    auto& open = open_files();
-    std::lock_guard<std::mutex> lock(open.mtx);
-    auto& file = open.files[label_];
-    if (file.readers++ == 0) {
-      auto size = lseek(fd_, 0, SEEK_END);
-      if (size >= 0) {
-        file.size = size;
-        lseek(fd_, 0, SEEK_SET);
-      }
-      open.cached.reset();
-    }
+  struct stat info{};
+  if (fd_ >= 0 && fstat(fd_, &info) == 0 && info.st_size > 0) {
+    file_size_ = info.st_size;
+    auto previous =
+        open_file_bytes.fetch_add(file_size_, std::memory_order_relaxed);
+    nocache_ = should_skip_cache(previous + file_size_) &&
+        fcntl(fd_, F_NOCACHE, 1) == 0;
   }
 #endif // __APPLE__
 }
@@ -677,12 +632,7 @@ ParallelFileReader::~ParallelFileReader() {
   }
   close(fd_);
 #ifdef __APPLE__
-  auto& open = open_files();
-  std::lock_guard<std::mutex> lock(open.mtx);
-  auto file = open.files.find(label_);
-  if (--file->second.readers == 0) {
-    open.files.erase(file);
-  }
+  open_file_bytes.fetch_sub(file_size_, std::memory_order_relaxed);
 #endif // __APPLE__
 }
 
@@ -715,7 +665,7 @@ void ParallelFileReader::read(char* data, size_t n) {
 void ParallelFileReader::read(char* data, size_t n, size_t offset) {
   auto readfn = pread_all;
 #ifdef __APPLE__
-  if (n && use_uncached_io()) {
+  if (nocache_) {
     readfn = pread_uncached;
   }
 #endif

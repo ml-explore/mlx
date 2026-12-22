@@ -6,7 +6,6 @@
 #include <functional>
 #include <memory>
 #include <mutex>
-#include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -135,8 +134,8 @@ class ParallelFileReader : public Reader {
   ThreadPool& thread_pool();
 
 #ifdef __APPLE__
-  bool use_uncached_io();
-  std::optional<bool> nocache_;
+  uint64_t file_size_{0};
+  bool nocache_{false};
 #endif
 
   int fd_;
