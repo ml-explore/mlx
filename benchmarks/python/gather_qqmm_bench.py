@@ -43,7 +43,7 @@ def gather_qqmm(x, weight, scales, global_scale_x, global_scale_w, rhs, sorted_)
         weight,
         scales,
         rhs_indices=rhs,
-        mode="nvfp4",
+        mode_x="nvfp4",
         global_scale_x=global_scale_x,
         global_scale_w=global_scale_w,
         sorted_indices=sorted_,

@@ -3768,6 +3768,22 @@ QuantizationMode string_to_quantization_mode(
   throw std::invalid_argument(msg);
 }
 
+std::pair<int, int> quantization_params_from_mode(QuantizationMode mode) {
+  switch (mode) {
+    case QuantizationMode::Affine:
+      return {64, 4};
+    case QuantizationMode::Nvfp4:
+      return {16, 4};
+    case QuantizationMode::Mxfp4:
+      return {32, 4};
+    case QuantizationMode::Mxfp8:
+      return {32, 8};
+    case QuantizationMode::Fp8:
+      return {128, 8};
+  }
+  throw std::invalid_argument("Invalid quantization mode.");
+}
+
 std::pair<std::vector<array>, std::vector<int>> QuantizedMatmul::vmap(
     const std::vector<array>& inputs,
     const std::vector<int>& axes) {
@@ -3895,8 +3911,9 @@ std::vector<Shape> QuantizedMatmul::output_shapes(
 
 bool QQMatmul::is_equivalent(const Primitive& other) const {
   const QQMatmul& qm_other = static_cast<const QQMatmul&>(other);
-  return group_size_ == qm_other.group_size_ && bits_ == qm_other.bits_ &&
-      mode_ == qm_other.mode_;
+  return mode_x_ == qm_other.mode_x_ && mode_w_ == qm_other.mode_w_ &&
+      has_global_scale_x_ == qm_other.has_global_scale_x_ &&
+      has_global_scale_w_ == qm_other.has_global_scale_w_;
 }
 
 std::vector<Shape> QQMatmul::output_shapes(const std::vector<array>& inputs) {
@@ -3907,53 +3924,53 @@ std::vector<Shape> QQMatmul::output_shapes(const std::vector<array>& inputs) {
 }
 
 std::vector<array> QQMatmul::vjp(
-    const std::vector<array>& primals, // non quantized x, non quantized w, if
-                                       // nvfp4 global_scale_x, global_scale_w
-    const std::vector<array>& cotangents, // non quantized upstream grads
+    const std::vector<array>& primals,
+    const std::vector<array>& cotangents,
     const std::vector<int>& argnums,
     const std::vector<array>&) {
-  bool is_nvfp4 = mode_ == QuantizationMode::Nvfp4;
-  assert(primals.size() == 2 || (is_nvfp4 && primals.size() == 4));
+  size_t expected_size = 2 + has_global_scale_x_ + has_global_scale_w_;
+  assert(primals.size() == expected_size);
 
   std::vector<array> vjps;
   auto& cotan = cotangents[0];
   auto& s = stream();
-  // primal[1] -- non quantized w (N, K)
-  // primal[0] -- non quantized activations (M, K)
-  // cotan -- non quantized grads (M, N)
-  auto qmode = quantization_mode_to_string(mode_);
-  std::optional<array> cotan_amax = (primals.size() == 4)
+  auto mode_x = quantization_mode_to_string(mode_x_);
+  auto mode_w = quantization_mode_to_string(mode_w_);
+
+  std::optional<array> global_scale_x;
+  std::optional<array> global_scale_w;
+  size_t idx = 2;
+  if (has_global_scale_x_) {
+    global_scale_x = primals[idx++];
+  }
+  if (has_global_scale_w_) {
+    global_scale_w = primals[idx++];
+  }
+
+  std::optional<array> cotan_amax = has_global_scale_x_
       ? std::make_optional(astype(max(abs(cotan, s), s), float32, s))
       : std::nullopt;
 
-  auto get_primal_scale = [&](int idx) {
-    return (primals.size() == 4) ? std::make_optional(primals[idx])
-                                 : std::nullopt;
-  };
-
   for (auto arg : argnums) {
-    if (arg == 0) { // gradient wrt to x
-      // We transpose weights -> quantize along N
+    if (arg == 0) {
       vjps.push_back(qqmm(
-          cotan, //  M X N
-          swapaxes(primals[1], -1, -2, s), // assuming that w is 2D
+          cotan,
+          swapaxes(primals[1], -1, -2, s),
           {},
-          group_size_,
-          bits_,
-          qmode,
+          mode_x,
+          mode_w,
           cotan_amax,
-          get_primal_scale(3), // global_scale_w (for w.T)
+          global_scale_w,
           s));
-    } else if (arg == 1) { // gradient wrt to weights
+    } else if (arg == 1) {
       vjps.push_back(qqmm(
-          swapaxes(cotan, -1, -2, s), // (N, M)
-          swapaxes(primals[0], -1, -2, s), // (K, M)
+          swapaxes(cotan, -1, -2, s),
+          swapaxes(primals[0], -1, -2, s),
           {},
-          group_size_,
-          bits_,
-          qmode,
+          mode_x,
+          mode_x,
           cotan_amax,
-          get_primal_scale(2), // global_scale_x (for x.T)
+          global_scale_x,
           s));
     } else {
       vjps.push_back(zeros_like(primals[arg], s));
@@ -4130,8 +4147,11 @@ std::vector<Shape> GatherQMM::output_shapes(const std::vector<array>& inputs) {
 
 bool GatherQQMM::is_equivalent(const Primitive& other) const {
   const GatherQQMM& qm_other = static_cast<const GatherQQMM&>(other);
-  return group_size_ == qm_other.group_size_ && bits_ == qm_other.bits_ &&
-      mode_ == qm_other.mode_;
+  return mode_x_ == qm_other.mode_x_ && mode_w_ == qm_other.mode_w_ &&
+      has_global_scale_x_ == qm_other.has_global_scale_x_ &&
+      has_global_scale_w_ == qm_other.has_global_scale_w_ &&
+      left_sorted_ == qm_other.left_sorted_ &&
+      right_sorted_ == qm_other.right_sorted_;
 }
 
 std::vector<Shape> GatherQQMM::output_shapes(const std::vector<array>& inputs) {
