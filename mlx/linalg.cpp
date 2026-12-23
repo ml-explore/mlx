@@ -6,6 +6,7 @@
 
 #include "mlx/backend/metal/metal.h"
 #include "mlx/linalg.h"
+#include "mlx/ops_impl.h"
 #include "mlx/primitives.h"
 #include "mlx/utils.h"
 
@@ -444,7 +445,9 @@ array cholesky(
 }
 
 array pinv(const array& a, StreamOrDevice s /* = {} */) {
-  check_cpu_stream(s, "[linalg::pinv]");
+  if (!metal::is_available()) {
+    check_cpu_stream(s, "[linalg::pinv]");
+  }
   check_float(a.dtype(), "[linalg::pinv]");
 
   if (a.ndim() < 2) {
@@ -494,7 +497,7 @@ array pinv(const array& a, StreamOrDevice s /* = {} */) {
   auto rS =
       where(greater(S, cutoff, s), reciprocal(S, s), array(0.0f, a.dtype()), s);
 
-  return matmul(multiply(V, rS, s), U, s);
+  return matmul(multiply(V, rS, s), U, /* allow_tf32 = */ false, s);
 }
 
 array matrix_rank(

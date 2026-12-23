@@ -777,6 +777,16 @@ class TestLinalg(mlx_tests.MLXTestCase):
             mx.eval(A_plus)
             self.assertEqual(A_plus.shape, np.linalg.pinv(A_np).shape)
 
+    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
+    def test_pseudo_inverse_metal(self):
+        a = mx.array([[[1, 2, 3], [4, 5, 6]], [[1, 2, 3], [2, 4, 6]]], mx.float32)
+        with mx.stream(mx.gpu), mx.config.scoped_update(MLX_ENABLE_TF32=1):
+            for x in (a, mx.swapaxes(a, -1, -2), mx.zeros((2, 0, 3))):
+                expected = np.linalg.pinv(np.asarray(x))
+                assert_allclose(mx.linalg.pinv(x), expected, atol=1e-5)
+                assert_allclose(mx.vmap(mx.linalg.pinv)(x), expected, atol=1e-5)
+            self.assertEqual(mx.config.get("MLX_ENABLE_TF32", 0), 1)
+
     def test_cholesky_inv(self):
         mx.random.seed(7)
 

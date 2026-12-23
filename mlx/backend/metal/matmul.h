@@ -95,6 +95,7 @@ void steel_matmul_axpby(
     bool transpose_a,
     bool transpose_b,
     std::vector<array>& copies,
+    bool allow_tf32,
     Shape batch_shape = {},
     Strides A_batch_stride = {},
     Strides B_batch_stride = {},
@@ -119,7 +120,8 @@ inline void steel_matmul(
     std::vector<array>& copies,
     Shape batch_shape = {},
     Strides A_batch_stride = {},
-    Strides B_batch_stride = {}) {
+    Strides B_batch_stride = {},
+    bool allow_tf32 = true) {
   return steel_matmul_axpby<false>(
       /* const Stream& s = */ s,
       /* metal::Device& d = */ d,
@@ -136,6 +138,7 @@ inline void steel_matmul(
       /* bool transpose_a = */ transpose_a,
       /* bool transpose_b = */ transpose_b,
       /* std::vector<array>& copies = */ copies,
+      /* bool allow_tf32 = */ allow_tf32,
       /* Shape batch_shape = */ batch_shape,
       /* Strides A_batch_stride = */ A_batch_stride,
       /* Strides B_batch_stride = */ B_batch_stride);

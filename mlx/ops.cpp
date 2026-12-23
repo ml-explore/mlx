@@ -13,6 +13,7 @@
 #include "mlx/backend/metal/metal.h"
 #include "mlx/fast_primitives.h"
 #include "mlx/ops.h"
+#include "mlx/ops_impl.h"
 #include "mlx/primitives.h"
 #include "mlx/transforms.h"
 #include "mlx/transforms_impl.h"
@@ -315,9 +316,11 @@ array linspace(
       s);
 }
 
-// Private API used by python bindings.
-MLX_API array
-astype(array a, Dtype dtype, bool force_copy, StreamOrDevice s = {}) {
+array astype(
+    array a,
+    Dtype dtype,
+    bool force_copy,
+    StreamOrDevice s /* = {} */) {
   if (dtype == a.dtype() && !force_copy) {
     return a;
   }
@@ -3794,10 +3797,15 @@ array round(const array& a, int decimals, StreamOrDevice s /* = {} */) {
   return astype(result, a.dtype(), s);
 }
 
+array matmul(const array& a, const array& b, StreamOrDevice s /* = {} */) {
+  return matmul(a, b, /* allow_tf32 = */ true, s);
+}
+
 array matmul(
     const array& in_a,
     const array& in_b,
-    StreamOrDevice s /* = {} */) {
+    bool allow_tf32,
+    StreamOrDevice s) {
   auto a = in_a;
   auto b = in_b;
   if (a.ndim() == 0 || b.ndim() == 0) {
@@ -3857,7 +3865,7 @@ array matmul(
   auto out = array(
       std::move(out_shape),
       out_type,
-      std::make_shared<Matmul>(to_stream(s)),
+      std::make_shared<Matmul>(to_stream(s), allow_tf32),
       {a, b});
 
   if (flattened_a) {
