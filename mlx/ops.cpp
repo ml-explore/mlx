@@ -3356,6 +3356,15 @@ array signbit(const array& a, StreamOrDevice s /* = {} */) {
   return array(a.shape(), bool_, std::make_shared<SignBit>(to_stream(s)), {a});
 }
 
+array copysign(const array& a, const array& b, StreamOrDevice s /* = {} */) {
+  auto dtype = at_least_float(promote_types(a.dtype(), b.dtype()));
+  if (issubdtype(dtype, complexfloating)) {
+    throw std::invalid_argument("[copysign] Not supported for complex types.");
+  }
+  auto magnitude = abs(astype(a, dtype, s), s);
+  return where(signbit(b, s), negative(magnitude, s), magnitude, s);
+}
+
 array logical_not(const array& a, StreamOrDevice s /* = {} */) {
   return array(
       a.shape(),

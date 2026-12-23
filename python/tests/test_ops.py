@@ -1261,6 +1261,26 @@ class TestOps(mlx_tests.MLXTestCase):
         with self.assertRaisesRegex(ValueError, "complex"):
             mx.signbit(mx.array(1, dtype=mx.complex64))
 
+    def test_copysign(self):
+        a = np.array([0.0, -0.0, 2.0, -3.0, np.inf, -np.inf, np.nan], np.float32)
+        b = np.array([0.0, -0.0, 1.0, -1.0, np.inf, -np.inf], np.float32)[:, None]
+        expected = np.copysign(a, b)
+        for dtype in [mx.float16, mx.bfloat16, mx.float32]:
+            result = mx.copysign(mx.array(a, dtype), mx.array(b, dtype))
+            self.assertEqual(result.dtype, dtype)
+            np.testing.assert_array_equal(result.astype(mx.float32), expected)
+            np.testing.assert_array_equal(
+                mx.signbit(result[:, :-1]), np.signbit(expected[:, :-1])
+            )
+
+        self.assertEqual(mx.copysign(mx.array(2.0), -0.0).item(), -2.0)
+        self.assertEqual(mx.copysign(-2.0, mx.array(0.0)).item(), 2.0)
+        result = mx.copysign(mx.array([1], mx.float16), mx.array([-1], mx.float32))
+        self.assertEqual(result.dtype, mx.float32)
+
+        with self.assertRaisesRegex(ValueError, "complex"):
+            mx.copysign(mx.array(1j), 1.0)
+
     def test_logical_not(self):
         a = mx.array([-1.0, 1.0, 0.0, 1.0, -2.0, 3.0])
         result = mx.logical_not(a)
