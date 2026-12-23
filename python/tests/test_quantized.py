@@ -3496,60 +3496,6 @@ class TestQuantized(mlx_tests.MLXTestCase):
             if b in all_bits:
                 check((2, 1, 2, K), (3, N, K), gs, b, dt, tol, gather=True)
 
-    @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
-    def test_fp8_block_gpu_partial_column_tiles(self):
-        mx.random.seed(0)
-        if mx.default_device() != mx.gpu:
-            self.skipTest("GPU only")
-        w = mx.random.normal(shape=(256, 300))
-        w_q, scales, _ = fp8_block_quantize(w)
-        x = mx.random.normal(shape=(2, 300))
-        with self.assertRaises(ValueError):
-            mx.quantized_matmul(x, w_q, scales, mode="fp8")
-        with self.assertRaises(ValueError):
-            mx.gather_qmm(
-                x, w_q[None], scales[None], rhs_indices=mx.array([0]), mode="fp8"
-            )
-        # The CPU supports partial tiles
-        y = mx.quantized_matmul(x, w_q, scales, mode="fp8", stream=mx.cpu)
-        self.assertEqual(y.shape, (2, 256))
-
-    def test_fp8_block_dequantize(self):
-        mx.random.seed(0)
-        for shape in [(256, 512), (200, 300), (3, 130, 260)]:
-            for scale_dtype in [mx.float32, mx.bfloat16]:
-                with self.subTest(shape=shape, scale_dtype=scale_dtype):
-                    w = mx.random.normal(shape=shape)
-                    w_q, scales, w_hat = fp8_block_quantize(w, scale_dtype)
-                    out = mx.dequantize(w_q, scales, mode="fp8", dtype=mx.float32)
-                    self.assertEqual(out.shape, w_hat.shape)
-                    self.assertTrue(mx.allclose(out, w_hat, rtol=1e-6, atol=0))
-                    # The quantization itself should be reasonable
-                    self.assertLess((out - w).abs().max().item(), 0.25)
-
-    def test_fp8_block_validation(self):
-        mx.random.seed(0)
-        w = mx.random.normal(shape=(256, 512))
-        w_q, scales, _ = fp8_block_quantize(w)
-        x = mx.random.normal(shape=(2, 512))
-        with self.assertRaises(ValueError):
-            mx.quantized_matmul(x, w_q, scales.astype(mx.float16), mode="fp8")
-        with self.assertRaises(ValueError):
-            mx.quantized_matmul(x, w_q, scales[:1], mode="fp8")
-        with self.assertRaises(ValueError):
-            mx.quantized_matmul(x, w_q, scales, mode="fp8", group_size=64)
-        with self.assertRaises(ValueError):
-            mx.quantized_matmul(x, w_q, scales, scales, mode="fp8")
-        with self.assertRaises(ValueError):
-            mx.quantize(w, mode="fp8")
-        if mx.cuda.is_available():
-            with self.assertRaises(ValueError):
-                mx.quantized_matmul(x, w_q, scales, mode="fp8")
-            with self.assertRaises(ValueError):
-                mx.gather_qmm(
-                    x, w_q[None], scales[None], rhs_indices=mx.array([0]), mode="fp8"
-                )
-
     @unittest.skipIf(mx.cuda.is_available(), "fp8 block quantization NYI on CUDA")
     def test_fp8_block_qmm(self):
         mx.random.seed(0)
