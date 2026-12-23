@@ -338,8 +338,6 @@ std::shared_ptr<T> deserialize_primitive(Reader& is, Stream s) {
 }
 
 struct PrimitiveFactory {
-  static constexpr const char* matmul_no_tf32 = "Matmul allow_tf32=false";
-
   std::unordered_map<std::string, PrimitiveSerializer> factory = {
       SERIALIZE_PRIMITIVE(Abs),
       SERIALIZE_PRIMITIVE(Add),
@@ -490,11 +488,6 @@ struct PrimitiveFactory {
     if (auto it = name_remap.find(name); it != name_remap.end()) {
       name = it->second;
     }
-    // Keep the original Matmul encoding without a state byte.
-    if (name == "Matmul") {
-      bool allow_tf32 = static_cast<const Matmul&>(*p).state();
-      return serialize(os, allow_tf32 ? name : matmul_no_tf32);
-    }
     serialize(os, name);
     if (auto it = factory.find(name); it != factory.end()) {
       it->second.serialize(os, *p);
@@ -517,9 +510,6 @@ struct PrimitiveFactory {
   std::shared_ptr<Primitive> load(Reader& is) {
     auto stream = resolve_stream(deserialize<Stream>(is));
     auto name = deserialize<std::string>(is);
-    if (name == "Matmul" || name == matmul_no_tf32) {
-      return std::make_shared<Matmul>(stream, name == "Matmul");
-    }
     if (auto it = factory.find(name); it != factory.end()) {
       return it->second.deserialize(is, stream);
     } else {

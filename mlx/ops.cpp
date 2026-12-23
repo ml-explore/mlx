@@ -299,9 +299,11 @@ array linspace(
       s);
 }
 
-// Private API used by python bindings.
-MLX_API array
-astype(array a, Dtype dtype, bool force_copy, StreamOrDevice s = {}) {
+array astype(
+    array a,
+    Dtype dtype,
+    bool force_copy,
+    StreamOrDevice s /* = {} */) {
   if (dtype == a.dtype() && !force_copy) {
     return a;
   }
