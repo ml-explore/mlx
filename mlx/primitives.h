@@ -151,8 +151,6 @@ class MLX_API UnaryPrimitive : public Primitive {
   UnaryPrimitive& operator=(UnaryPrimitive&& other) = delete;
 };
 
-// Fp8 is block scaled fp8 e4m3: one floating point scale per
-// [group_size, group_size] tile of the matrix.
 enum class QuantizationMode { Affine, Mxfp4, Mxfp8, Nvfp4, Fp8 };
 
 std::string quantization_mode_to_string(QuantizationMode mode);

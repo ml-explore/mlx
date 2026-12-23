@@ -111,10 +111,10 @@ void validate_quantized_input(
     std::string_view tag,
     const array& w,
     const array& scales,
+    QuantizationMode qmode,
     int group_size,
     int bits,
-    const std::optional<array>& biases = std::nullopt,
-    bool block_scales = false) {
+    const std::optional<array>& biases = std::nullopt) {
   if (w.dtype() != uint32) {
     std::ostringstream msg;
     msg << "[" << tag << "] The weight matrix should be uint32 "
@@ -140,7 +140,7 @@ void validate_quantized_input(
     throw std::invalid_argument(msg.str());
   }
 
-  if (block_scales) {
+  if (qmode == QuantizationMode::Fp8) {
     auto num_tiles = [group_size](int n) {
       return (n + group_size - 1) / group_size;
     };
@@ -153,16 +153,15 @@ void validate_quantized_input(
           << " with bits=" << bits;
       throw std::invalid_argument(msg.str());
     }
-    return;
-  }
-
-  if (w.shape(-1) * 32 / bits != scales.shape(-1) * group_size) {
-    std::ostringstream msg;
-    msg << "[" << tag << "] The shapes of the weight and scales are "
-        << "incompatible based on bits and group_size. w.shape() == "
-        << w.shape() << " and scales.shape() == " << scales.shape()
-        << " with group_size=" << group_size << " and bits=" << bits;
-    throw std::invalid_argument(msg.str());
+  } else {
+    if (w.shape(-1) * 32 / bits != scales.shape(-1) * group_size) {
+      std::ostringstream msg;
+      msg << "[" << tag << "] The shapes of the weight and scales are "
+          << "incompatible based on bits and group_size. w.shape() == "
+          << w.shape() << " and scales.shape() == " << scales.shape()
+          << " with group_size=" << group_size << " and bits=" << bits;
+      throw std::invalid_argument(msg.str());
+    }
   }
 }
 
@@ -173,11 +172,10 @@ std::pair<int, int> extract_quantized_matmul_dims(
     const array& scales,
     const std::optional<array>& biases,
     bool transpose,
+    QuantizationMode qmode,
     int group_size,
-    int bits,
-    bool block_scales = false) {
-  validate_quantized_input(
-      tag, w, scales, group_size, bits, biases, block_scales);
+    int bits) {
+  validate_quantized_input(tag, w, scales, qmode, group_size, bits, biases);
 
   int x_inner_dims = x.shape(-1);
 
@@ -5123,48 +5121,6 @@ void validate_global_scale(
   }
 }
 
-void validate_fp8_block_params(
-    std::string_view tag,
-    QuantizationMode qmode,
-    int group_size,
-    int bits) {
-  if (qmode != QuantizationMode::Fp8) {
-    return;
-  }
-  if (group_size != 128 || bits != 8) {
-    std::ostringstream msg;
-    msg << "[" << tag << "] 'fp8' quantization requires group size 128 and "
-        << "8 bits but got group_size=" << group_size << " and bits=" << bits
-        << ".";
-    throw std::invalid_argument(msg.str());
-  }
-}
-
-void validate_fp8_block_gpu(
-    std::string_view tag,
-    QuantizationMode qmode,
-    const array& w,
-    int group_size,
-    int bits,
-    StreamOrDevice s) {
-  if (qmode != QuantizationMode::Fp8 || to_stream(s).device != Device::gpu) {
-    return;
-  }
-  if (cu::is_available()) {
-    std::ostringstream msg;
-    msg << "[" << tag << "] 'fp8' quantization is not supported on CUDA yet.";
-    throw std::invalid_argument(msg.str());
-  }
-  int cols = w.shape(-1) * 32 / bits;
-  if (cols % group_size != 0) {
-    std::ostringstream msg;
-    msg << "[" << tag << "] 'fp8' quantization on the GPU requires the last "
-        << "dimension of the matrix to be a multiple of " << group_size
-        << " but got " << cols << ".";
-    throw std::invalid_argument(msg.str());
-  }
-}
-
 array quantized_matmul(
     const array& x,
     const array& w,
@@ -5183,8 +5139,6 @@ array quantized_matmul(
   auto [group_size, bits] =
       quantization_params_from_mode(qmode, group_size_, bits_);
   // Check and extract the quantized matrix shape against x
-  validate_fp8_block_params("quantized_matmul", qmode, group_size, bits);
-  validate_fp8_block_gpu("quantized_matmul", qmode, w, group_size, bits, s);
   auto [w_inner_dims, w_outer_dims] = extract_quantized_matmul_dims(
       "quantized_matmul",
       x,
@@ -5192,9 +5146,9 @@ array quantized_matmul(
       scales,
       biases,
       transpose,
+      qmode,
       group_size,
-      bits,
-      qmode == QuantizationMode::Fp8);
+      bits);
 
   if (qmode == QuantizationMode::Affine) {
     dtype = promote_types(x.dtype(), dtype);
@@ -5239,16 +5193,11 @@ array quantized_matmul(
 
 void validate_qqmm_mode(std::string_view tag, QuantizationMode qmode) {
   // Affine mode needs biases, and qqmm does not take them.
-  if (qmode == QuantizationMode::Affine) {
+  if (qmode != QuantizationMode::Nvfp4 && qmode != QuantizationMode::Mxfp4 &&
+      qmode != QuantizationMode::Mxfp8) {
     std::ostringstream msg;
     msg << "[" << tag << "] Only 'nvfp4', 'mxfp4' and 'mxfp8' quantization "
         << "modes are supported but received 'affine'.";
-    throw std::invalid_argument(msg.str());
-  }
-  if (qmode == QuantizationMode::Fp8) {
-    std::ostringstream msg;
-    msg << "[" << tag << "] Only 'nvfp4', 'mxfp4' and 'mxfp8' quantization "
-        << "modes are supported but received 'fp8'.";
     throw std::invalid_argument(msg.str());
   }
 }
@@ -5279,7 +5228,7 @@ void validate_qqmm_inputs(
     }
     // if scales are provided, check compatibility with quantized w
     else {
-      validate_quantized_input("qqmm", w, *scales_w, group_size, bits);
+      validate_quantized_input("qqmm", w, *scales_w, qmode, group_size, bits);
     }
   }
   // if w is not quantized, dtype must be in {f16, bf16, fp32}
@@ -5317,6 +5266,7 @@ std::pair<int, int> extract_qqmm_dims(
     const array& x,
     const array& w,
     const std::optional<array>& scales_w,
+    QuantizationMode qmode,
     int group_size,
     int bits) {
   if (w.dtype() != uint32) {
@@ -5338,6 +5288,7 @@ std::pair<int, int> extract_qqmm_dims(
         *scales_w,
         std::nullopt,
         /* transpose = */ true,
+        qmode,
         group_size,
         bits);
   }
@@ -5376,7 +5327,7 @@ array qqmm(
       x, w, scales_w, group_size, bits, global_scale_x, global_scale_w, qmode);
   // validate and extract shapes
   auto [w_inner_dims, w_outer_dims] =
-      extract_qqmm_dims(x, w, scales_w, group_size, bits);
+      extract_qqmm_dims(x, w, scales_w, qmode, group_size, bits);
   std::vector<array> inputs = {
       x,
       w,
@@ -5913,6 +5864,10 @@ array dequantize(
     StreamOrDevice s /* = {} */) {
   auto [out_type, qmode] =
       validate_mode_with_type("dequantize", scales, biases, dtype, mode);
+  if (qmode == QuantizationMode::Fp8) {
+    throw std::invalid_argument(
+        "[dequantize] Dequantizing 'fp8' is not supported yet.");
+  }
   auto [group_size, bits] =
       quantization_params_from_mode(qmode, group_size_, bits_);
   if (bits <= 0) {
@@ -5936,19 +5891,6 @@ array dequantize(
     throw std::invalid_argument(msg.str());
   }
   validate_global_scale("dequantize", qmode, global_scale);
-
-  if (qmode == QuantizationMode::Fp8) {
-    validate_fp8_block_params("dequantize", qmode, group_size, bits);
-    validate_quantized_input(
-        "dequantize", w, scales, group_size, bits, std::nullopt, true);
-    // Expand the tile scales to the unpacked matrix and scale the elements
-    auto wf = from_fp8(view(w, uint8, s), float32, s);
-    auto sc = astype(scales, float32, s);
-    sc = repeat(sc, group_size, -2, s);
-    sc = repeat(sc, group_size, -1, s);
-    sc = slice(sc, Shape(sc.ndim(), 0), wf.shape(), s);
-    return astype(multiply(wf, sc, s), out_type, s);
-  }
 
   if (qmode == QuantizationMode::Affine) {
     return astype(
@@ -6034,18 +5976,8 @@ array gather_qmm(
       validate_mode_with_type("gather_qmm", scales, biases, std::nullopt, mode);
   auto [group_size, bits] =
       quantization_params_from_mode(qmode, group_size_, bits_);
-  validate_fp8_block_params("gather_qmm", qmode, group_size, bits);
-  validate_fp8_block_gpu("gather_qmm", qmode, w, group_size, bits, s);
   auto [w_inner_dims, w_outer_dims] = extract_quantized_matmul_dims(
-      "gather_qmm",
-      x,
-      w,
-      scales,
-      biases,
-      transpose,
-      group_size,
-      bits,
-      qmode == QuantizationMode::Fp8);
+      "gather_qmm", x, w, scales, biases, transpose, qmode, group_size, bits);
   if (global_scale) {
     if (qmode != QuantizationMode::Nvfp4) {
       throw std::invalid_argument(
@@ -6170,7 +6102,7 @@ array gather_qqmm(
   }
 
   auto [w_inner_dims, w_outer_dims] =
-      extract_qqmm_dims(x, w, scales_w, group_size, bits);
+      extract_qqmm_dims(x, w, scales_w, qmode, group_size, bits);
   auto out_shape = lhs_indices.shape();
   out_shape.push_back(x.shape(-2));
   out_shape.push_back(w_outer_dims);

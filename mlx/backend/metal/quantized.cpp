@@ -86,7 +86,7 @@ inline array ensure_row_contiguous_matrix(
   return x_copy;
 }
 
-int get_qmv_batch_limit(int D, int O, metal::Device& d) {
+inline int get_qmv_batch_limit(int D, int O, metal::Device& d) {
   auto arch_size = d.get_architecture().back();
   auto arch_gen = d.get_architecture_gen();
   if (arch_gen >= 17 && arch_size != 'd') {
@@ -483,7 +483,7 @@ void qmv(
   std::string kname;
   kname.reserve(64);
   std::string type_string = get_type_string(x.dtype());
-  bool fast = (K % qmv_fast_k_alignment(bits) == 0) && mode != "fp8";
+  bool fast = (K % qmv_fast_k_alignment(bits) == 0);
   bool partial_rows = fast && (N % bn != 0);
   // A narrower output tile reduces register pressure for large
   // floating-point quantized matrix-vector products on M5 Max GPUs.
