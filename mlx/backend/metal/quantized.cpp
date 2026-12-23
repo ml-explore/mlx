@@ -1410,8 +1410,8 @@ void qmm(
       (!global_scale || !biases) &&
       "qmm cannot have both biases and global scale");
 
-  bool has_nax_kernel =
-      metal::is_nax_available() && (transpose || mode == "affine");
+  bool has_nax_kernel = metal::is_nax_available() &&
+      (transpose || mode == "affine") && mode != "fp8";
   bool nax_aligned = (K % 64 == 0) && (transpose || N % 64 == 0);
   if (has_nax_kernel && nax_aligned &&
       (env::enable_tf32() || x.dtype() != float32)) {
@@ -1516,7 +1516,16 @@ void qmm(
   compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
 }
 
-bool use_qmm_nax_splitk(const array& x, int M, int N, int K, int group_size) {
+bool use_qmm_nax_splitk(
+    const array& x,
+    int M,
+    int N,
+    int K,
+    const std::string& mode,
+    int group_size) {
+  if (mode == "fp8") {
+    return false;
+  }
   // Use split-k for transposed weights with aligned N and K.
   if (!metal::is_nax_available() ||
       (x.dtype() == float32 && !env::enable_tf32() || (N % 64 != 0) ||
@@ -1719,7 +1728,7 @@ void qmm_splitk(
     const Stream& s,
     const std::string& mode) {
   // The split-K NAX route.
-  if (use_qmm_nax_splitk(x, M, N, K, group_size)) {
+  if (use_qmm_nax_splitk(x, M, N, K, mode, group_size)) {
     return qmm_splitk_nax(
         x,
         w,
@@ -1876,7 +1885,7 @@ void gather_qmm(
     const Stream& s,
     const std::string& mode) {
   if (metal::is_nax_available() && transpose && (K % 64 == 0) &&
-      (env::enable_tf32() || x.dtype() != float32)) {
+      mode != "fp8" && (env::enable_tf32() || x.dtype() != float32)) {
     return gather_qmm_nax(
         /* const array& x = */ x,
         /* const array& w = */ w,
@@ -2260,7 +2269,7 @@ void gather_qmm_rhs(
     metal::Device& d,
     const Stream& s,
     const std::string& mode) {
-  if (metal::is_nax_available() &&
+  if (metal::is_nax_available() && mode != "fp8" &&
       (env::enable_tf32() || x_.dtype() != float32)) {
     return gather_qmm_rhs_nax(
         /* const array& x_ = */ x_,
@@ -2506,7 +2515,7 @@ void dispatch_qmm_t(
 
   // For mid rows use NAX qmm when output is large enough.
   if (non_batched && (M >= 8) && (M < vector_limit) && (M * N >= 16384) &&
-      use_qmm_nax_splitk(x, M, N, K, group_size)) {
+      use_qmm_nax_splitk(x, M, N, K, mode, group_size)) {
     qmm_splitk_nax(
         x,
         w,
@@ -2661,9 +2670,11 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     return;
   }
 
-  // Run of the mill qvm
-  if (K < 1024) {
-    qvm(x,
+  // Qvm with large dimension so route to a split K kernel for more parallelism
+  // TODO: Fix qvm_splitk for fp8.
+  if (K >= 1024 && mode_ != QuantizationMode::Fp8) {
+    qvm_splitk(
+        x,
         w,
         scales,
         biases,
@@ -2680,9 +2691,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     return;
   }
 
-  // Qvm with large dimension so route to a split K kernel for more parallelism
-  qvm_splitk(
-      x,
+  // Run of the mill qvm
+  qvm(x,
       w,
       scales,
       biases,
@@ -2696,7 +2706,6 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       d,
       s,
       mode);
-  return;
 }
 
 void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {

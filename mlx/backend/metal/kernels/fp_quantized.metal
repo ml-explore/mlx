@@ -255,12 +255,14 @@ instantiate_qmv_fast_narrow(bfloat16_t)
   instantiate_quantized_all(type, mxfp4, 32, 4, 0) \
   instantiate_quantized_all(type, mxfp8, 32, 8, 0) \
   instantiate_quantized_all(type, nvfp4, 16, 4, 0) \
-  instantiate_quantized_all(type, nvfp4, 16, 4, 1)
+  instantiate_quantized_all(type, nvfp4, 16, 4, 1) \
+  instantiate_quantized_all(type, fp8, 128, 8, 0)
 
 #define instantiate_quantized_all_quants_no_global_scale(type)       \
   instantiate_quantized_all_missing_global_scale(type, mxfp4, 32, 4) \
   instantiate_quantized_all_missing_global_scale(type, mxfp8, 32, 8) \
-  instantiate_quantized_all_missing_global_scale(type, nvfp4, 16, 4)
+  instantiate_quantized_all_missing_global_scale(type, nvfp4, 16, 4) \
+  instantiate_quantized_all_missing_global_scale(type, fp8, 128, 8)
 
 instantiate_quantized_all_quants(float)
 instantiate_quantized_all_quants(float16_t)
