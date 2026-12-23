@@ -27,21 +27,18 @@ inline constexpr short get_bytes_per_pack() {
   return wsize / 8;
 }
 
-// The fp8 mode (group size 128) is block scaled: instead of one uint8 scale
-// per group of a row it has one float scale per [group_size, group_size] tile
-// of the matrix, so the scale of element (r, c) is
-// scales[r / group_size, c / group_size].
+// The fp8 blockwise quantization uses float as scales.
 template <int group_size>
-MLX_MTL_CONST bool is_block_scaled = (group_size == 128);
+MLX_MTL_CONST bool is_fp8_blockwise = (group_size == 128);
 
 template <int group_size>
 using fp_scale_t =
-    metal::conditional_t<is_block_scaled<group_size>, float, uint8_t>;
+    metal::conditional_t<is_fp8_blockwise<group_size>, float, uint8_t>;
 
 template <int group_size>
-inline int scales_per_row(int size) {
-  if constexpr (is_block_scaled<group_size>) {
-    return (size + group_size - 1) / group_size;
+inline int num_scales_per_row(int size) {
+  if constexpr (is_fp8_blockwise<group_size>) {
+    return ceildiv(size, group_size);
   } else {
     return size / group_size;
   }
@@ -49,8 +46,8 @@ inline int scales_per_row(int size) {
 
 template <int group_size>
 inline int num_scale_rows(int rows) {
-  if constexpr (is_block_scaled<group_size>) {
-    return (rows + group_size - 1) / group_size;
+  if constexpr (is_fp8_blockwise<group_size>) {
+    return ceildiv(rows, group_size);
   } else {
     return rows;
   }
@@ -58,7 +55,7 @@ inline int num_scale_rows(int rows) {
 
 template <int group_size>
 inline int scale_row_offset(int base_row, int row, int stride) {
-  if constexpr (is_block_scaled<group_size>) {
+  if constexpr (is_fp8_blockwise<group_size>) {
     return ((base_row + row) / group_size - base_row / group_size) * stride;
   } else {
     return row * stride;
@@ -67,7 +64,7 @@ inline int scale_row_offset(int base_row, int row, int stride) {
 
 template <int group_size>
 inline int scale_row_start(int row, int stride) {
-  if constexpr (is_block_scaled<group_size>) {
+  if constexpr (is_fp8_blockwise<group_size>) {
     return (row / group_size) * stride;
   } else {
     return row * stride;
@@ -75,7 +72,7 @@ inline int scale_row_start(int row, int stride) {
 }
 
 template <typename T, int group_size>
-static inline T dequantize_scale(uint8_t s) {
+inline T dequantize_fp8_scale(uint8_t s) {
   if constexpr (group_size == 16) {
     // Use nv scale
     return T(*(thread fp8_e4m3*)(&s));
@@ -86,10 +83,10 @@ static inline T dequantize_scale(uint8_t s) {
 
 template <typename T, int group_size>
 inline T load_scale(const device fp_scale_t<group_size>* s) {
-  if constexpr (is_block_scaled<group_size>) {
+  if constexpr (is_fp8_blockwise<group_size>) {
     return T(*s);
   } else {
-    return dequantize_scale<T, group_size>(*s);
+    return dequantize_fp8_scale<T, group_size>(*s);
   }
 }
 
@@ -225,7 +222,7 @@ struct QuantizedBlockLoader {
       (n_reads * pack_factor) <= group_size,
       "The number of reads per thread must be less than the group size.");
   static_assert(
-      !is_block_scaled<group_size> || group_size % BROWS == 0,
+      !is_fp8_blockwise<group_size> || group_size % BROWS == 0,
       "The rows of a tile must share their block scales.");
   static_assert(
       group_size % (n_reads * pack_factor) == 0,
@@ -265,11 +262,11 @@ struct QuantizedBlockLoader {
             bj * bytes_per_pack),
         scales(
             scales_ +
-            (is_block_scaled<group_size> ? 0 : bi * src_ld / group_size) +
+            (is_fp8_blockwise<group_size> ? 0 : bi * src_ld / group_size) +
             (bj * pack_factor) / group_size) {}
 
   float read_scale() const thread {
-    if constexpr (is_block_scaled<group_size>) {
+    if constexpr (is_fp8_blockwise<group_size>) {
       return *scales;
     } else {
       return float(load_scale<T, group_size>(scales));
@@ -319,7 +316,7 @@ struct QuantizedBlockLoader {
       } else {
         scales += scale_step;
       }
-    } else if (is_block_scaled<group_size>) {
+    } else if (is_fp8_blockwise<group_size>) {
       group_step_cnt++;
       if (group_step_cnt == group_size / BROWS) {
         group_step_cnt = 0;
@@ -370,7 +367,7 @@ struct Fp4HalfLoader {
         scales(scales_ + bi * src_ld / group_size + 2 * bj / group_size) {}
 
   void load_unsafe() const thread {
-    const half2 s = half2(dequantize_scale<half, group_size>(*scales));
+    const half2 s = half2(dequantize_fp8_scale<half, group_size>(*scales));
     for (short i = 0; i < n_words; i++) {
       const uint q = ((const device uint*)src)[i];
       half2 v0 =
@@ -444,7 +441,7 @@ METAL_FUNC void fp_qmv_quad_impl(
 
   // Adjust positions
   const int in_vec_size_w = in_vec_size / pack_factor;
-  const int in_vec_size_g = scales_per_row<group_size>(in_vec_size);
+  const int in_vec_size_g = num_scales_per_row<group_size>(in_vec_size);
   const int out_row = tid.y * quads_per_simd * results_per_quadgroup + quad_gid;
 
   w += out_row * in_vec_size_w + quad_lid * packs_per_thread;
@@ -514,7 +511,7 @@ METAL_FUNC void fp_qmv_fast_impl(
 
   // Adjust positions
   const int in_vec_size_w = in_vec_size * bytes_per_pack / pack_factor;
-  const int in_vec_size_g = scales_per_row<group_size>(in_vec_size);
+  const int in_vec_size_g = num_scales_per_row<group_size>(in_vec_size);
   const int out_row = tid.y * (num_simdgroups * results_per_simdgroup) +
       simd_gid * results_per_simdgroup;
 
@@ -602,7 +599,7 @@ METAL_FUNC void fp_qmv_impl(
 
   // Adjust positions
   const int in_vec_size_w = in_vec_size * bytes_per_pack / pack_factor;
-  const int in_vec_size_g = scales_per_row<group_size>(in_vec_size);
+  const int in_vec_size_g = num_scales_per_row<group_size>(in_vec_size);
   const int out_row = tid.y * (num_simdgroups * results_per_simdgroup) +
       simd_gid * results_per_simdgroup;
   const int used_out_row = min(out_vec_size - results_per_simdgroup, out_row);
@@ -761,7 +758,7 @@ METAL_FUNC void fp_qmv_wide_impl(
   constexpr int results_per_simdgroup = SIMD_SIZE / k_lanes;
   constexpr int pack_factor = get_pack_factor<32, bits>();
   constexpr int bytes_per_pack = get_bytes_per_pack<32>();
-  constexpr int chunk = is_block_scaled<group_size> ? 32 : group_size;
+  constexpr int chunk = is_fp8_blockwise<group_size> ? 32 : group_size;
   constexpr int nf4 = chunk / 4; // float4 lanes per quant group
 
   typedef float U;
@@ -779,8 +776,10 @@ METAL_FUNC void fp_qmv_wide_impl(
   const int in_vec_size_w = in_vec_size * bytes_per_pack / pack_factor;
   const int in_vec_size_g = in_vec_size / chunk;
   const device uint8_t* wrow = (const device uint8_t*)w + row * in_vec_size_w;
-  const device auto* srow = scales +
-      scale_row_start<group_size>(row, scales_per_row<group_size>(in_vec_size));
+  const device auto* srow =
+      scales +
+      scale_row_start<group_size>(
+          row, num_scales_per_row<group_size>(in_vec_size));
 
   // One device pointer per streamed vector; the clamp keeps an out-of-range
   // tail slot reading a valid row (it is never written below).
@@ -907,7 +906,7 @@ METAL_FUNC void fp_qvm_impl(
 
   // Adjust positions
   const int out_vec_size_w = out_vec_size * bytes_per_pack / pack_factor;
-  const int out_vec_size_g = scales_per_row<group_size>(out_vec_size);
+  const int out_vec_size_g = num_scales_per_row<group_size>(out_vec_size);
   // 32 * (tid.y * 2 + simd_gid)
   int out_col = pack_factor * tn * (tid.y * num_simdgroups + simd_gid);
   ws += out_col * bytes_per_pack / pack_factor + simd_lid * out_vec_size_w;
@@ -1655,7 +1654,7 @@ template <
   static_assert(
       (group_size == 16 && bits == 4) ||
           (group_size == 32 && (bits == 4 || bits == 8)) ||
-          is_block_scaled<group_size>,
+          is_fp8_blockwise<group_size>,
       "qmv_mma reads nvfp4, mxfp4, mxfp8 and fp8");
 
   using Frag = mlx::steel::BaseMMAFrag<float, 8, 8>;
@@ -1670,13 +1669,13 @@ template <
   const short fn = coord.x;
   const short fm = coord.y;
   const int row_bytes = K / pack_factor;
-  const int row_scales = scales_per_row<group_size>(K);
+  const int row_scales = num_scales_per_row<group_size>(K);
 
   const int y_col = tid.x * BN;
   auto wl = (const device uint8_t*)w +
       (y_col + fm) * static_cast<int64_t>(row_bytes) + 16 * fn / pack_factor;
   scales +=
-      (is_block_scaled<group_size> ? (y_col + fm) / group_size : y_col + fm) *
+      (is_fp8_blockwise<group_size> ? (y_col + fm) / group_size : y_col + fm) *
           static_cast<int64_t>(row_scales) +
       16 * fn / group_size;
   x += fn * static_cast<int64_t>(K) + 16 * fm;
@@ -1725,8 +1724,8 @@ template <
       if constexpr (group_size == 16) {
         const ushort s = *(const device ushort*)st;
         sc[t] = half2(
-            dequantize_scale<half, group_size>(s & 0xff),
-            dequantize_scale<half, group_size>(s >> 8));
+            dequantize_fp8_scale<half, group_size>(s & 0xff),
+            dequantize_fp8_scale<half, group_size>(s >> 8));
       } else {
         sc[t] =
             load_scale<float, group_size>(st) * (bits == 4 ? 16384.0f : 256.0f);
@@ -2594,9 +2593,9 @@ template <
 
   // Compute the block
   const int K_w = K * bytes_per_pack / pack_factor;
-  const int K_g = scales_per_row<group_size>(K);
+  const int K_g = num_scales_per_row<group_size>(K);
   const int N_w = N * bytes_per_pack / pack_factor;
-  const int N_g = scales_per_row<group_size>(N);
+  const int N_g = num_scales_per_row<group_size>(N);
   const int K_it = K / BK;
   const size_t stride_w = transpose ? N * K_w : K * N_w;
   const size_t stride_s =
