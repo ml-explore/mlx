@@ -1,6 +1,7 @@
 // Copyright © 2023-2026 Apple Inc.
 
 #include <cstring>
+#include <type_traits>
 
 #include "mlx/backend/common/quantized.h"
 #include "mlx/backend/common/unary.h"
@@ -478,12 +479,12 @@ void _qmm_dispatch(
   }
 }
 
-template <typename T, int group_size, int bits>
+template <typename T, typename Scale, int group_size, int bits>
 void fp_qmm(
     T* result,
     const T* x,
     const uint32_t* w,
-    const uint8_t* scales,
+    const Scale* scales,
     int M,
     int N,
     int K,
@@ -494,7 +495,8 @@ void fp_qmm(
 
   for (int m = 0; m < M; m++) {
     const uint8_t* w_local = (const uint8_t*)w;
-    const uint8_t* scales_local = scales;
+    const Scale* scales_local = scales;
+    int scale_cols = (N + group_size - 1) / group_size;
 
     std::fill(acc, acc + N, 0.0f);
 
@@ -503,9 +505,15 @@ void fp_qmm(
       float xi = *x++;
 
       for (int n = 0; n < N; n += group_size) {
-        float scale = dequantize_scale<float, group_size>(*scales_local++) *
-            inv_scale_enc;
-        for (int ng = 0; ng < packs_in_group; ng++) {
+        float scale;
+        if constexpr (std::is_same_v<Scale, float>) {
+          scale = scales[(k / group_size) * scale_cols + n / group_size];
+        } else {
+          scale = dequantize_scale<float, group_size>(*scales_local++) *
+              inv_scale_enc;
+        }
+        int packs_in_n_group = std::min(packs_in_group, (N - n) / pack_factor);
+        for (int ng = 0; ng < packs_in_n_group; ng++) {
           if constexpr (bits == 4) {
             (*result_local++) += xi * scale * FP4_LUT[w_local[0] & 0xf];
             (*result_local++) += xi * scale * FP4_LUT[(w_local[0] >> 4) & 0xf];
@@ -522,12 +530,12 @@ void fp_qmm(
   }
 }
 
-template <typename T, int group_size, int bits>
+template <typename T, typename Scale, int group_size, int bits>
 void fp_qmm_t(
     T* result,
     const T* x,
     const uint32_t* w,
-    const uint8_t* scales,
+    const Scale* scales,
     int M,
     int N,
     int K,
@@ -537,17 +545,24 @@ void fp_qmm_t(
 
   for (int m = 0; m < M; m++) {
     const uint8_t* w_local = (const uint8_t*)w;
-    const uint8_t* scales_local = scales;
+    const Scale* scales_local = scales;
+    int scale_cols = (K + group_size - 1) / group_size;
 
     for (int n = 0; n < N; n++) {
       const T* x_local = x;
       float sum = 0.0f;
       for (int k = 0; k < K; k += group_size) {
-        float scale = dequantize_scale<float, group_size>(*scales_local++) *
-            inv_scale_enc;
+        float scale;
+        if constexpr (std::is_same_v<Scale, float>) {
+          scale = scales[(n / group_size) * scale_cols + k / group_size];
+        } else {
+          scale = dequantize_scale<float, group_size>(*scales_local++) *
+              inv_scale_enc;
+        }
 
+        int packs_in_k_group = std::min(packs_in_group, (K - k) / pack_factor);
         float gsum = 0.0f;
-        for (int kw = 0; kw < packs_in_group; kw++) {
+        for (int kw = 0; kw < packs_in_k_group; kw++) {
           if constexpr (bits == 4) {
             gsum += static_cast<float>(*x_local++) * FP4_LUT[w_local[0] & 0xf];
             gsum += static_cast<float>(*x_local++) *
@@ -590,12 +605,12 @@ simd::Simd<float, S> fp_extract_bits_simd(const uint32_t* w) {
   }
 }
 
-template <typename T, int group_size, int bits>
+template <typename T, typename Scale, int group_size, int bits>
 void fp_qmm_t_simd(
     T* result,
     const T* x,
     const uint32_t* w,
-    const uint8_t* scales,
+    const Scale* scales,
     int M,
     int N,
     int K,
@@ -609,14 +624,20 @@ void fp_qmm_t_simd(
 
   for (int m = 0; m < M; m++) {
     const uint32_t* w_local = w;
-    const uint8_t* scales_local = scales;
+    const Scale* scales_local = scales;
+    int scale_cols = (K + group_size - 1) / group_size;
 
     for (int n = 0; n < N; n++) {
       simd::Simd<float, S> acc(0);
       auto x_local = x;
       for (int k = 0; k < K; k += group_size) {
-        float scale = dequantize_scale<float, group_size>(*scales_local++) *
-            inv_scale_enc;
+        float scale;
+        if constexpr (std::is_same_v<Scale, float>) {
+          scale = scales[(n / group_size) * scale_cols + k / group_size];
+        } else {
+          scale = dequantize_scale<float, group_size>(*scales_local++) *
+              inv_scale_enc;
+        }
 
         simd::Simd<float, S> g_acc(0);
         for (int kw = 0; kw < packs_in_group; kw += packs_per_simd) {
@@ -637,12 +658,12 @@ void fp_qmm_t_simd(
   }
 }
 
-template <typename T, int group_size, int bits>
+template <typename T, typename Scale, int group_size, int bits>
 void fp_qmm_dispatch_transpose(
     T* result,
     const T* x,
     const uint32_t* w,
-    const uint8_t* scales,
+    const Scale* scales,
     int M,
     int N,
     int K,
@@ -652,19 +673,29 @@ void fp_qmm_dispatch_transpose(
   if (transposed_w) {
     // the simd size must be a multiple of the number of elements per word
     if constexpr (simd::max_size<T> % 8 == 0) {
-      fp_qmm_t_simd<T, group_size, bits>(
-          result, x, w, scales, M, N, K, inv_scale_enc);
+      if constexpr (std::is_same_v<Scale, float>) {
+        if (K % group_size == 0) {
+          fp_qmm_t_simd<T, Scale, group_size, bits>(
+              result, x, w, scales, M, N, K, inv_scale_enc);
+        } else {
+          fp_qmm_t<T, Scale, group_size, bits>(
+              result, x, w, scales, M, N, K, inv_scale_enc);
+        }
+      } else {
+        fp_qmm_t_simd<T, Scale, group_size, bits>(
+            result, x, w, scales, M, N, K, inv_scale_enc);
+      }
     } else {
-      fp_qmm_t<T, group_size, bits>(
+      fp_qmm_t<T, Scale, group_size, bits>(
           result, x, w, scales, M, N, K, inv_scale_enc);
     }
   } else {
-    fp_qmm<T, group_size, bits>(
+    fp_qmm<T, Scale, group_size, bits>(
         result, x, w, scales, M, N, K, acc, inv_scale_enc);
   }
 }
 
-template <typename T, int group_size, int bits>
+template <typename T, typename Scale, int group_size, int bits>
 void fp_qmm_dispatch_mode(
     array& out,
     const array& x,
@@ -683,9 +714,9 @@ void fp_qmm_dispatch_mode(
   auto out_ptr = out.data<T>();
   auto x_ptr = x.data<T>();
   auto w_ptr = w.data<uint32_t>();
-  auto scales_ptr = scales.data<uint8_t>();
+  auto scales_ptr = scales.data<Scale>();
   for (int i = 0; i < batch_size; i++) {
-    fp_qmm_dispatch_transpose<T, group_size, bits>(
+    fp_qmm_dispatch_transpose<T, Scale, group_size, bits>(
         out_ptr + i * M * N,
         x_ptr + elem_to_loc(i * M * K, x.shape(), x.strides()),
         w_ptr + elem_to_loc(i * w_els, w.shape(), w.strides()),
@@ -696,132 +727,6 @@ void fp_qmm_dispatch_mode(
         transposed_w,
         acc.data<float>(),
         inv_scale_enc);
-  }
-}
-
-// Block scaled fp8 ("fp8" mode): e4m3 elements with one floating point scale
-// per [tile, tile] block of the unpacked matrix, so the scale of element
-// (r, c) is scales[r / tile, c / tile]. Edge tiles may be partial.
-template <typename T>
-void fp8_block_qmm_t(
-    T* result,
-    const T* x,
-    const uint8_t* w,
-    const float* scales,
-    int M,
-    int N,
-    int K,
-    int tile) {
-  int scale_cols = (K + tile - 1) / tile;
-  for (int m = 0; m < M; m++) {
-    for (int n = 0; n < N; n++) {
-      const uint8_t* w_row = w + static_cast<size_t>(n) * K;
-      const float* scales_row =
-          scales + static_cast<size_t>(n / tile) * scale_cols;
-      float sum = 0.0f;
-      for (int k = 0; k < K; k += tile) {
-        int k_end = std::min(k + tile, K);
-        float gsum = 0.0f;
-        for (int kk = k; kk < k_end; kk++) {
-          gsum += static_cast<float>(x[kk]) *
-              static_cast<float>(detail::FromFP8{}(w_row[kk]));
-        }
-        sum += scales_row[k / tile] * gsum;
-      }
-      result[n] = static_cast<T>(sum);
-    }
-    result += N;
-    x += K;
-  }
-}
-
-template <typename T>
-void fp8_block_qmm(
-    T* result,
-    const T* x,
-    const uint8_t* w,
-    const float* scales,
-    int M,
-    int N,
-    int K,
-    int tile,
-    float* acc) {
-  int scale_cols = (N + tile - 1) / tile;
-  for (int m = 0; m < M; m++) {
-    std::fill(acc, acc + N, 0.0f);
-    for (int k = 0; k < K; k++) {
-      const uint8_t* w_row = w + static_cast<size_t>(k) * N;
-      const float* scales_row =
-          scales + static_cast<size_t>(k / tile) * scale_cols;
-      float xi = static_cast<float>(x[k]);
-      for (int n = 0; n < N; n++) {
-        acc[n] += xi * scales_row[n / tile] *
-            static_cast<float>(detail::FromFP8{}(w_row[n]));
-      }
-    }
-    for (int n = 0; n < N; n++) {
-      result[n] = static_cast<T>(acc[n]);
-    }
-    result += N;
-    x += K;
-  }
-}
-
-// Evaluates one (x, w) pair per entry of the index arrays. When the indices
-// are null the batches of x, w and scales are walked in order.
-template <typename T>
-void fp8_block_qmm_dispatch_typed(
-    array& out,
-    const array& x,
-    const array& w,
-    const array& scales,
-    const array* lhs_indices,
-    const array* rhs_indices,
-    int tile,
-    bool transposed_w,
-    array& acc) {
-  int K = x.shape(-1);
-  int M = x.ndim() > 1 ? x.shape(-2) : 1;
-  int N = out.shape(-1);
-  bool gather = lhs_indices != nullptr;
-  bool batched_w = gather || w.ndim() > 2;
-  size_t w_els = batched_w ? w.shape(-1) * w.shape(-2) : 0;
-  size_t g_els = batched_w ? scales.shape(-1) * scales.shape(-2) : 0;
-  size_t batch_size = gather ? lhs_indices->size() : x.size() / (K * M);
-
-  auto out_ptr = out.data<T>();
-  auto x_ptr = x.data<T>();
-  auto w_ptr = w.data<uint32_t>();
-  auto scales_ptr = scales.data<float>();
-  for (size_t i = 0; i < batch_size; i++) {
-    size_t x_idx = i;
-    size_t w_idx = i;
-    if (gather) {
-      x_idx = lhs_indices->data<uint32_t>()[elem_to_loc(
-          i, lhs_indices->shape(), lhs_indices->strides())];
-      w_idx = rhs_indices->data<uint32_t>()[elem_to_loc(
-          i, rhs_indices->shape(), rhs_indices->strides())];
-    }
-    auto x_i = x_ptr + elem_to_loc(x_idx * M * K, x.shape(), x.strides());
-    auto w_i = reinterpret_cast<const uint8_t*>(
-        w_ptr + elem_to_loc(w_idx * w_els, w.shape(), w.strides()));
-    auto scales_i = scales_ptr +
-        elem_to_loc(w_idx * g_els, scales.shape(), scales.strides());
-    if (transposed_w) {
-      fp8_block_qmm_t<T>(
-          out_ptr + i * M * N, x_i, w_i, scales_i, M, N, K, tile);
-    } else {
-      fp8_block_qmm<T>(
-          out_ptr + i * M * N,
-          x_i,
-          w_i,
-          scales_i,
-          M,
-          N,
-          K,
-          tile,
-          acc.data<float>());
-    }
   }
 }
 
@@ -838,16 +743,16 @@ void fp_qmm_dispatch_typed(
     array& acc,
     float inv_scale_enc) {
   if (mode == QuantizationMode::Fp8) {
-    fp8_block_qmm_dispatch_typed<T>(
-        out, x, w, scales, nullptr, nullptr, group_size, transposed_w, acc);
+    fp_qmm_dispatch_mode<T, float, 128, 8>(
+        out, x, w, scales, transposed_w, acc, inv_scale_enc);
   } else if (bits == 8) {
-    fp_qmm_dispatch_mode<T, 32, 8>(
+    fp_qmm_dispatch_mode<T, uint8_t, 32, 8>(
         out, x, w, scales, transposed_w, acc, inv_scale_enc);
   } else if (group_size == 32) {
-    fp_qmm_dispatch_mode<T, 32, 4>(
+    fp_qmm_dispatch_mode<T, uint8_t, 32, 4>(
         out, x, w, scales, transposed_w, acc, inv_scale_enc);
   } else {
-    fp_qmm_dispatch_mode<T, 16, 4>(
+    fp_qmm_dispatch_mode<T, uint8_t, 16, 4>(
         out, x, w, scales, transposed_w, acc, inv_scale_enc);
   }
 }
@@ -1020,7 +925,7 @@ void _bs_qmm_dispatch(
           "[quantized_matmul] only floating types are supported");
   }
 }
-template <typename T, int group_size, int bits>
+template <typename T, typename Scale, int group_size, int bits>
 void fp_bs_qmm_dispatch_mode(
     array& out,
     const array& x,
@@ -1040,7 +945,7 @@ void fp_bs_qmm_dispatch_mode(
   auto out_ptr = out.data<T>();
   auto x_ptr = x.data<T>();
   auto w_ptr = w.data<uint32_t>();
-  auto scales_ptr = scales.data<uint8_t>();
+  auto scales_ptr = scales.data<Scale>();
   auto lhs_indices_ptr = lhs_indices.data<uint32_t>();
   auto rhs_indices_ptr = rhs_indices.data<uint32_t>();
 
@@ -1049,7 +954,7 @@ void fp_bs_qmm_dispatch_mode(
         i, lhs_indices.shape(), lhs_indices.strides())];
     int w_idx = rhs_indices_ptr[elem_to_loc(
         i, rhs_indices.shape(), rhs_indices.strides())];
-    fp_qmm_dispatch_transpose<T, group_size, bits>(
+    fp_qmm_dispatch_transpose<T, Scale, group_size, bits>(
         out_ptr + i * M * N,
         x_ptr + elem_to_loc(x_idx * M * K, x.shape(), x.strides()),
         w_ptr + elem_to_loc(w_idx * w_els, w.shape(), w.strides()),
@@ -1077,24 +982,16 @@ void fp_bs_qmm_dispatch_typed(
     bool transposed_w,
     array& acc) {
   if (mode == QuantizationMode::Fp8) {
-    fp8_block_qmm_dispatch_typed<T>(
-        out,
-        x,
-        w,
-        scales,
-        &lhs_indices,
-        &rhs_indices,
-        group_size,
-        transposed_w,
-        acc);
+    fp_bs_qmm_dispatch_mode<T, float, 128, 8>(
+        out, x, w, scales, lhs_indices, rhs_indices, transposed_w, acc);
   } else if (bits == 8) {
-    fp_bs_qmm_dispatch_mode<T, 32, 8>(
+    fp_bs_qmm_dispatch_mode<T, uint8_t, 32, 8>(
         out, x, w, scales, lhs_indices, rhs_indices, transposed_w, acc);
   } else if (group_size == 32) {
-    fp_bs_qmm_dispatch_mode<T, 32, 4>(
+    fp_bs_qmm_dispatch_mode<T, uint8_t, 32, 4>(
         out, x, w, scales, lhs_indices, rhs_indices, transposed_w, acc);
   } else {
-    fp_bs_qmm_dispatch_mode<T, 16, 4>(
+    fp_bs_qmm_dispatch_mode<T, uint8_t, 16, 4>(
         out, x, w, scales, lhs_indices, rhs_indices, transposed_w, acc);
   }
 }
