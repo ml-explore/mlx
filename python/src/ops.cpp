@@ -301,6 +301,31 @@ void init_ops(nb::module_& m) {
             array: The sign of ``a``.
       )pbdoc");
   m.def(
+      "copysign",
+      [](const ScalarOrArray& a_,
+         const ScalarOrArray& b_,
+         mx::StreamOrDevice s) {
+        auto [a, b] = to_arrays(a_, b_);
+        return mx::copysign(a, b, s);
+      },
+      nb::arg(),
+      nb::arg(),
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      nb::sig(
+          "def copysign(a: scalar | array, b: scalar | array, /, *, stream: StreamOrDevice = None) -> array"),
+      R"pbdoc(
+        Return the magnitude of each element of ``a`` with the sign of ``b``.
+
+        Args:
+            a (array or scalar): Input magnitudes.
+            b (array or scalar): Input signs. Must be broadcastable with ``a``.
+
+        Returns:
+            array: The signed magnitudes.
+      )pbdoc");
+
+  m.def(
       "signbit",
       [](const ScalarOrArray& a, mx::StreamOrDevice s) {
         return mx::signbit(to_array(a), s);
