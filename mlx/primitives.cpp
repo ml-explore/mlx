@@ -1558,14 +1558,12 @@ std::vector<array> Convolution::vjp(
   auto group_transpose =
       [this](const array& x, int group_dim, int ax_a, int ax_b) {
         if (groups_ > 1) {
-          auto shape = x.shape();
           if (group_dim < 0) {
-            group_dim += shape.size();
+            group_dim += x.ndim();
           }
-          shape.insert(shape.begin() + group_dim, groups_);
-          shape[group_dim + 1] = shape[group_dim + 1] / groups_;
-          auto x_trans = swapaxes(
-              reshape(x, std::move(shape), stream()), ax_a, ax_b, stream());
+          // A reshape to the full shape would fix the batch size at trace time
+          auto x_split = unflatten(x, group_dim, {groups_, -1}, stream());
+          auto x_trans = swapaxes(x_split, ax_a, ax_b, stream());
           return flatten(x_trans, group_dim, group_dim + 1, stream());
         } else {
           return swapaxes(x, 0, -1, stream());
