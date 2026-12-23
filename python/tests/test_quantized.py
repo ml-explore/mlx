@@ -3647,6 +3647,113 @@ class TestQuantized(mlx_tests.MLXTestCase):
             if b in all_bits:
                 check((2, 1, 2, K), (3, N, K), gs, b, dt, tol, gather=True)
 
+    def test_fp_qmv_unaligned_k(self):
+        mx.random.seed(0)
+        f32_tol = 1e-3 if mx.cuda.is_available() else 1e-4
+        tolerances = {mx.float32: f32_tol, mx.float16: 5e-3, mx.bfloat16: 2e-2}
+        idx = mx.array([[2, 0], [1, 2]], dtype=mx.uint32)
+
+        def check(mode, K, N, dtype, use_gs=False, gather=False, M=1, batch=False):
+            with self.subTest(
+                mode=mode,
+                K=K,
+                N=N,
+                dtype=dtype,
+                use_gs=use_gs,
+                gather=gather,
+                M=M,
+                batch=batch,
+            ):
+                x_sh = (2, 1, M, K) if gather else (3, M, K) if batch else (M, K)
+                w_sh = (3, N, K) if gather or batch else (N, K)
+                with mx.stream(mx.cpu):
+                    x = (mx.random.normal(x_sh) / K**0.5).astype(dtype)
+                    w = mx.random.normal(w_sh) / K**0.5
+                    gs = None
+                    if mode == "fp8":
+                        wq, s, wh = fp8_block_quantize(w)
+                    else:
+                        wq, s, wh, gs = quantize(w.astype(dtype), mode, use_gs, gather)
+                    if gather:
+                        wh = wh[idx]
+                    ref = x.astype(wh.dtype) @ wh.swapaxes(-1, -2)
+                if gather:
+                    y = mx.gather_qmm(
+                        x, wq, s, rhs_indices=idx, mode=mode, global_scale=gs
+                    )
+                else:
+                    y = mx.quantized_matmul(
+                        x, wq, s, transpose=True, mode=mode, global_scale=gs
+                    )
+                self.assertLess(
+                    (y.astype(wh.dtype) - ref).abs().max(), tolerances[dtype]
+                )
+
+        def quantize(w, mode, use_gs, gather):
+            if use_gs and gather:
+                gs = mx.max(mx.abs(w), axis=(-2, -1)).astype(mx.float32)
+                qs = [
+                    mx.quantize(w[e], mode=mode, global_scale=gs[e])
+                    for e in range(w.shape[0])
+                ]
+                wq = mx.stack([q for q, _ in qs])
+                s = mx.stack([sc for _, sc in qs])
+                wh = mx.stack(
+                    [
+                        mx.dequantize(
+                            q, sc, mode=mode, global_scale=gs[e], dtype=mx.float32
+                        ).astype(w.dtype)
+                        for e, (q, sc) in enumerate(qs)
+                    ]
+                )
+            else:
+                gs = mx.max(mx.abs(w)).astype(mx.float32) if use_gs else None
+                wq, s = mx.quantize(w, mode=mode, global_scale=gs)
+                wh = mx.dequantize(
+                    wq, s, mode=mode, global_scale=gs, dtype=mx.float32
+                ).astype(w.dtype)
+            return wq, s, wh, gs
+
+        for mode, K, N, dtype, use_gs in (
+            ("mxfp4", 192, 1, mx.float32, False),
+            ("mxfp4", 256, 3, mx.float32, False),
+            ("mxfp4", 384, 7, mx.float32, False),
+            ("mxfp4", 768, 8, mx.float32, False),
+            ("mxfp8", 192, 9, mx.float32, False),
+            ("mxfp8", 384, 13, mx.float32, False),
+            ("mxfp8", 640, 1, mx.float16, False),
+            ("nvfp4", 192, 3, mx.float16, False),
+            ("nvfp4", 256, 7, mx.float16, False),
+            ("nvfp4", 768, 8, mx.float16, False),
+            ("nvfp4", 64, 9, mx.float16, True),
+            ("nvfp4", 128, 13, mx.float16, True),
+            ("nvfp4", 192, 1, mx.bfloat16, True),
+            ("nvfp4", 256, 3, mx.bfloat16, True),
+            ("nvfp4", 768, 7, mx.bfloat16, True),
+        ):
+            check(mode, K, N, dtype, use_gs)
+        for dtype in tolerances:
+            for N in (1, 3, 7, 8, 9, 13):
+                check("mxfp4", 192, N, dtype, batch=True)
+                check("mxfp8", 384, N, dtype, batch=True)
+
+        check("mxfp4", 192, 13, mx.float32, gather=True)
+        check("mxfp4", 192, 13, mx.float16, gather=True, M=2)
+        check("mxfp4", 512, 9, mx.float16, gather=True)
+        check("mxfp8", 384, 7, mx.bfloat16, gather=True)
+        check("nvfp4", 256, 9, mx.bfloat16, gather=True)
+        if mx.default_device() != mx.cpu:
+            check("nvfp4", 256, 9, mx.bfloat16, use_gs=True, gather=True)
+
+        if not mx.cuda.is_available():
+            check("fp8", 4, 1, mx.float32)
+            check("fp8", 132, 1, mx.float32)
+            check("fp8", 252, 7, mx.float16)
+            check("fp8", 384, 127, mx.bfloat16)
+            check("fp8", 132, 129, mx.float32)
+            check("fp8", 640, 131, mx.bfloat16)
+            check("fp8", 384, 129, mx.bfloat16, gather=True)
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()
