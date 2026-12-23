@@ -1237,15 +1237,11 @@ std::tuple<bool, std::string> has_fused_kernel(
         "the full attention kernel with a window requires the query sequence "
         "to be no longer than the key sequence."};
   }
-  if (output_logsumexp && window_size > 0) {
-    return {false, "window support for backward attention is NYI"};
-  }
-
-  if (output_logsumexp && has_arr_mask) {
+  if (output_logsumexp && (window_size > 0 || has_arr_mask) &&
+      metal::is_nax_available()) {
     return {
         false,
-        "the backward pass does not support an array mask; only causal masking "
-        "is implemented."};
+        "the backward pass with a window or an array mask is NYI on NAX GPUs."};
   }
 
   const int value_head_dim = v.shape(-1);
@@ -1336,6 +1332,9 @@ struct SDPAVJPTileParams {
   float scale;
   int diag_off;
   int causal;
+  int window;
+  int H;
+  int64_t m_strides[3];
 };
 
 array ensure_row_contiguous(const array& x, metal::Device& d, const Stream& s) {
@@ -1385,10 +1384,22 @@ array vjp_row_slice(const array& x, int t0, int len) {
 // Block sizes for the score tile. The best results are usually for 1024x1024 so
 // I set those as default. This probably depends on the hardware so it may need
 // to be tuned in the future.
-std::pair<int, int> sdpa_vjp_blocks(int B, int H, int qL, int kL, Dtype ctype) {
-  constexpr int kDefaultBlock = 1024;
+std::pair<int, int>
+sdpa_vjp_blocks(int B, int H, int qL, int kL, Dtype ctype, int window) {
+  int default_block = 1024;
+  // With a window, tiles of about half the window let more tiles be skipped.
+  if (window > 0) {
+    default_block = 256;
+    while (default_block < 1024 && default_block * 2 <= window / 2) {
+      default_block *= 2;
+    }
+  }
 
-  int blk = config::get("MLX_SDPA_VJP_BLOCK", kDefaultBlock);
+  // The first lookup caches its default, so the default must not vary.
+  int blk = config::get("MLX_SDPA_VJP_BLOCK", 0);
+  if (blk <= 0) {
+    blk = default_block;
+  }
 
   int bq = std::min(blk, qL);
   int bk = std::min(blk, kL);
@@ -1414,7 +1425,9 @@ void sdpa_vjp_blocked(
     array& dk,
     array& dv,
     float scale,
-    bool causal) {
+    bool causal,
+    int window,
+    const std::optional<array>& mask) {
   auto& compute_encoder = metal::get_command_encoder(s);
 
   const int B = q.shape(0);
@@ -1431,13 +1444,21 @@ void sdpa_vjp_blocked(
   // nonzero whenever the queries are a suffix of the keys.
   const int diag_off = kL - qL;
 
-  auto [BQ, BK] = sdpa_vjp_blocks(B, H, qL, kL, q.dtype());
+  auto [BQ, BK] = sdpa_vjp_blocks(B, H, qL, kL, q.dtype(), window);
 
   Dtype ctype = q.dtype();
   Dtype gtype = ctype;
   std::string tname = get_type_string(ctype);
 
-  auto ds_kernel = d.get_kernel("sdpa_vjp_ds_" + tname);
+  std::string ds_name = "sdpa_vjp_ds_";
+  int64_t m_strides[3] = {0, 0, 0};
+  if (mask) {
+    ds_name += (mask->dtype() == bool_) ? "bmask_" : "amask_";
+    for (int i = 0; i < 3; ++i) {
+      m_strides[i] = mask->strides(i);
+    }
+  }
+  auto ds_kernel = d.get_kernel(ds_name + tname);
   auto red_add = d.get_kernel("sdpa_vjp_reduce_add_" + tname + "_" + tname);
   auto red_set = d.get_kernel("sdpa_vjp_reduce_set_" + tname + "_" + tname);
   auto red_add_g = red_add;
@@ -1504,6 +1525,8 @@ void sdpa_vjp_blocked(
   };
 
   const int n_i = (qL + BQ - 1) / BQ;
+  // With a window, the first tile of a query block is not always at j0 == 0.
+  std::vector<char> dq_set(n_i, 0);
 
   const Strides q_bs = {
       H * int64_t(qL) * D, G * int64_t(qL) * D, int64_t(qL) * D};
@@ -1536,6 +1559,12 @@ void sdpa_vjp_blocked(
       const int bq_len = std::min(BQ, qL - i0);
       // Skip tiles that lie entirely above the causal diagonal.
       if (causal && j0 > i0 + bq_len - 1 + diag_off) {
+        continue;
+      }
+      // Skip tiles that lie entirely outside the window.
+      if (window > 0 &&
+          (i0 + diag_off - (j0 + bk_len - 1) >= window ||
+           (!causal && j0 - (i0 + bq_len - 1 + diag_off) >= window))) {
         continue;
       }
 
@@ -1603,7 +1632,17 @@ void sdpa_vjp_blocked(
       array p_v = vjp_view(p_buf, {BH, bq_len, bk_len});
 
       SDPAVJPTileParams params{
-          bq_len, bk_len, qL, i0, j0, scale, diag_off, causal ? 1 : 0};
+          bq_len,
+          bk_len,
+          qL,
+          i0,
+          j0,
+          scale,
+          diag_off,
+          causal ? 1 : 0,
+          window,
+          H,
+          {m_strides[0], m_strides[1], m_strides[2]}};
 
       // P = exp(scale * S - lse), dS = P * (dP - delta) * scale
       compute_encoder.set_compute_pipeline_state(ds_kernel);
@@ -1614,6 +1653,9 @@ void sdpa_vjp_blocked(
       compute_encoder.set_output_array(ds_v, 4);
       compute_encoder.set_output_array(p_v, 5);
       compute_encoder.set_bytes(params, 6);
+      if (mask) {
+        compute_encoder.set_input_array(*mask, 7);
+      }
       compute_encoder.dispatch_threads(
           MTL::Size(bk_len, bq_len, BH), MTL::Size(32, 8, 1));
 
@@ -1694,7 +1736,8 @@ void sdpa_vjp_blocked(
           qL,
           i0,
           BH,
-          (j0 != 0 ? red_add_g : red_set_g));
+          (dq_set[ii] ? red_add_g : red_set_g));
+      dq_set[ii] = 1;
       run_reduce(
           dk_v,
           dk_acc,
@@ -2127,9 +2170,28 @@ void ScaledDotProductAttentionVJP::eval_gpu(
 
   auto& compute_encoder = metal::get_command_encoder(s);
 
+  // The inputs are q, k, v, the mask, the sinks, o, lse and cot_o.
+  std::optional<array> mask;
+  if (n_in - 3 > 3 + (has_sinks_ ? 1 : 0)) {
+    mask = inputs[3];
+    if (mask->strides(-1) != 1) {
+      array mask_copy = contiguous_copy_gpu(*mask, s);
+      compute_encoder.add_temporary(mask_copy);
+      mask = mask_copy;
+    }
+  }
+
   dq.set_data(allocator::malloc(dq.nbytes()));
-  dk.set_data(allocator::malloc(dk.nbytes()));
-  dv.set_data(allocator::malloc(dv.nbytes()));
+  if (window_size_ > 0) {
+    // A window can skip all tiles of a key block, so start dK and dV at zero.
+    array zero(0, dk.dtype());
+    fill_gpu(zero, dk, s);
+    fill_gpu(zero, dv, s);
+    compute_encoder.add_temporary(std::move(zero));
+  } else {
+    dk.set_data(allocator::malloc(dk.nbytes()));
+    dv.set_data(allocator::malloc(dv.nbytes()));
+  }
 
   array odo = scratch_alloc({B, H, qL}, float32, compute_encoder);
 
@@ -2148,7 +2210,21 @@ void ScaledDotProductAttentionVJP::eval_gpu(
       MTL::Size(32, qL, B * H), MTL::Size(32, 1, 1));
 
   sdpa_vjp_blocked(
-      s, d, q, k, v, odo, lse, cot_o, dq, dk, dv, scale_, do_causal_);
+      s,
+      d,
+      q,
+      k,
+      v,
+      odo,
+      lse,
+      cot_o,
+      dq,
+      dk,
+      dv,
+      scale_,
+      do_causal_,
+      window_size_,
+      mask);
 }
 
 } // namespace mlx::core::fast
