@@ -2125,6 +2125,49 @@ class TestBlas(mlx_tests.MLXTestCase):
         c_np = np.matmul(a, b)
         self.assertTrue(np.allclose(out, out_np))
 
+    def test_addmm_alpha_beta(self):
+        mx.random.seed(0)
+        dtypes = [
+            (mx.float32, 1e-3 if mx.cuda.is_available() else 1e-4),
+            (mx.float16, 1e-2),
+            (mx.bfloat16, 2e-2),
+        ]
+        # Cover regular, regular NAX, thin NAX, unaligned, and multi-dim batch
+        # Steel GEMM routes without entering split-K or gemv_wide.
+        cases = [
+            ((32, 32), (32, 32), (32, 32)),
+            ((128, 64), (64, 128), (128, 128)),
+            ((35, 33), (33, 37), (1, 37)),
+            ((2, 2, 32, 32), (2, 2, 32, 32), (2, 1, 1, 32)),
+        ]
+        for dtype, tol in dtypes:
+            for shape_a, shape_b, shape_c in cases:
+                scale = shape_a[-1] ** -0.5
+                a = mx.random.normal(shape_a, scale=scale, dtype=dtype)
+                b = mx.random.normal(shape_b, scale=scale, dtype=dtype)
+                c = mx.random.normal(shape_c, dtype=dtype) + 2.0
+                ab_ref = a.astype(mx.float32) @ b.astype(mx.float32)
+                c_ref = c.astype(mx.float32)
+                for alpha, beta in (
+                    (0.0, 1.0),
+                    (1.0, 0.0),
+                    (2.0, 0.0),
+                    (0.0, 0.0),
+                    (1.0, 1.0),
+                ):
+                    with self.subTest(
+                        dtype=dtype, shape_a=shape_a, alpha=alpha, beta=beta
+                    ):
+                        out = mx.addmm(c, a, b, alpha=alpha, beta=beta)
+                        expected = (alpha * ab_ref + beta * c_ref).astype(dtype)
+                        self.assertTrue(mx.allclose(out, expected, rtol=tol, atol=tol))
+
+                # alpha=1.0, beta=0.0 must ignore NaNs in C.
+                with self.subTest(dtype=dtype, shape_a=shape_a, case="nan_c_beta_zero"):
+                    c_nan = mx.full(shape_c, float("nan"), dtype=dtype)
+                    out = mx.addmm(c_nan, a, b, alpha=1.0, beta=0.0)
+                    self.assertTrue(mx.allclose(out, a @ b, rtol=tol, atol=tol))
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()
