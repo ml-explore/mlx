@@ -45,8 +45,10 @@ struct is_container<
 inline std::pair<int, int64_t> buffer_size_from_message(int64_t msg) {
   if (__builtin_available(macOS 26.3, iOS 26.3, tvOS 26.3, visionOS 26.3, *)) {
     for (int k = BUFFER_SIZES - 1; k > 0; k--) {
-      if (msg >= FRAME_SIZE * (1 << k)) {
-        return {k, FRAME_SIZE * (1 << k)};
+      int64_t buf_sz = FRAME_SIZE * (1 << k);
+      int64_t min_msg = (k >= 5) ? (buf_sz * 4) : buf_sz;
+      if (msg >= min_msg) {
+        return {k, buf_sz};
       }
     }
   }
@@ -127,12 +129,17 @@ class SharedBuffer {
     return memory_regions_.at(protection_domain)->lkey;
   }
 
-  ibv_sge to_scatter_gather_entry(ibv_pd* protection_domain) const {
+  ibv_sge to_scatter_gather_entry(ibv_pd* protection_domain, size_t length)
+      const {
     ibv_sge entry;
     entry.addr = reinterpret_cast<uintptr_t>(data_);
-    entry.length = size();
+    entry.length = length;
     entry.lkey = local_key(protection_domain);
     return entry;
+  }
+
+  ibv_sge to_scatter_gather_entry(ibv_pd* protection_domain) const {
+    return to_scatter_gather_entry(protection_domain, size());
   }
 
   template <typename T>
@@ -176,6 +183,7 @@ struct Connection {
   ibv_cq* completion_queue;
   ibv_qp* queue_pair;
   Destination src; // holds the local information
+  int sgid_index{1};
 
   Connection(ibv_context* ctx_);
   Connection(Connection&& c);
@@ -198,12 +206,13 @@ struct Connection {
     failure_ = std::move(failure);
   }
 
-  void post_send(const SharedBuffer& buff, uint64_t work_request_id) {
+  void
+  post_send(const SharedBuffer& buff, uint64_t work_request_id, size_t length) {
     throw_if_failed();
 
     ibv_send_wr work_request, *bad_work_request;
 
-    auto entry = buff.to_scatter_gather_entry(protection_domain);
+    auto entry = buff.to_scatter_gather_entry(protection_domain, length);
     work_request.wr_id = work_request_id;
     work_request.sg_list = &entry;
     work_request.num_sge = 1;
@@ -218,12 +227,17 @@ struct Connection {
     }
   }
 
-  void post_recv(const SharedBuffer& buff, uint64_t work_request_id) {
+  void post_send(const SharedBuffer& buff, uint64_t work_request_id) {
+    post_send(buff, work_request_id, buff.size());
+  }
+
+  void
+  post_recv(const SharedBuffer& buff, uint64_t work_request_id, size_t length) {
     throw_if_failed();
 
     ibv_recv_wr work_request, *bad_work_request;
 
-    auto entry = buff.to_scatter_gather_entry(protection_domain);
+    auto entry = buff.to_scatter_gather_entry(protection_domain, length);
     work_request.wr_id = work_request_id;
     work_request.sg_list = &entry;
     work_request.num_sge = 1;
@@ -234,6 +248,10 @@ struct Connection {
         status != 0) {
       fail("Recv failed with error code " + std::to_string(status));
     }
+  }
+
+  void post_recv(const SharedBuffer& buff, uint64_t work_request_id) {
+    post_recv(buff, work_request_id, buff.size());
   }
 
   int poll(int num_completions, ibv_wc* work_completions) const {

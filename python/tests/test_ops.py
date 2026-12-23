@@ -1638,6 +1638,39 @@ class TestOps(mlx_tests.MLXTestCase):
         a = mx.array([np.nan])
         self.assertListEqual(mx.isclose(a, a, equal_nan=True).tolist(), [True])
 
+    def test_isin(self):
+        a = mx.array([[1, 2], [3, 4]])
+        test_elements = mx.array([1, 4, 5])
+        self.assertEqual(
+            mx.isin(a, test_elements).tolist(), [[True, False], [False, True]]
+        )
+        self.assertEqual(
+            mx.isin(a, test_elements, invert=True).tolist(),
+            [[False, True], [True, False]],
+        )
+
+        # test_elements is flattened before the comparison
+        self.assertEqual(
+            mx.isin(a, mx.array([[2], [3]])).tolist(), [[False, True], [True, False]]
+        )
+
+        # an empty test set matches nothing
+        self.assertEqual(
+            mx.isin(a, mx.array([])).tolist(), [[False, False], [False, False]]
+        )
+
+        # matches numpy, including broadcasting over the shape of the first argument
+        for el, te in [
+            (np.arange(10), np.array([2, 3, 7, 11])),
+            (np.array([1.5, 2.5, 3.5]), np.array([2.5, 4.5])),
+            (np.array(3), np.array([1, 2, 3])),
+        ]:
+            for invert in (False, True):
+                self.assertEqual(
+                    mx.isin(mx.array(el), mx.array(te), invert=invert).tolist(),
+                    np.isin(el, te, invert=invert).tolist(),
+                )
+
     def test_all(self):
         a = mx.array([[True, False], [True, True]])
 

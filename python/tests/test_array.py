@@ -1,5 +1,7 @@
 # Copyright © 2023-2024 Apple Inc.
 
+import ctypes
+import io
 import operator
 import pickle
 import platform
@@ -7,6 +9,7 @@ import sys
 import unittest
 import warnings
 import weakref
+import zlib
 from copy import copy, deepcopy
 from itertools import permutations
 
@@ -2323,6 +2326,99 @@ class TestArray(mlx_tests.MLXTestCase):
         a = mx.linalg.inv(mx.zeros((2, 2)), stream=mx.cpu)
         with self.assertRaises(RuntimeError):
             memoryview(a)
+
+    def test_buffer_protocol_contiguity(self):
+        a = mx.arange(16, dtype=mx.int32)
+        self.assertEqual(zlib.crc32(a), zlib.crc32(np.array(a)))
+        f = io.BytesIO()
+        f.write(a)
+        self.assertEqual(f.getvalue(), np.array(a).tobytes())
+
+        non_contiguous = [
+            a[::-1],
+            a[::2],
+            a.reshape(4, 4).T,
+            mx.broadcast_to(mx.array([42], dtype=mx.int32), (256,)),
+        ]
+        for x in non_contiguous:
+            with self.assertRaises(BufferError):
+                zlib.crc32(x)
+            with self.assertRaises(BufferError):
+                io.BytesIO().write(x)
+            self.assertEqual(memoryview(x).tolist(), x.tolist())
+
+    def test_buffer_protocol_flags(self):
+        class Py_buffer(ctypes.Structure):
+            _fields_ = [
+                ("buf", ctypes.c_void_p),
+                ("obj", ctypes.py_object),
+                ("len", ctypes.c_ssize_t),
+                ("itemsize", ctypes.c_ssize_t),
+                ("readonly", ctypes.c_int),
+                ("ndim", ctypes.c_int),
+                ("format", ctypes.c_char_p),
+                ("shape", ctypes.POINTER(ctypes.c_ssize_t)),
+                ("strides", ctypes.POINTER(ctypes.c_ssize_t)),
+                ("suboffsets", ctypes.c_void_p),
+                ("internal", ctypes.c_void_p),
+            ]
+
+        get_buffer = ctypes.PYFUNCTYPE(
+            ctypes.c_int, ctypes.py_object, ctypes.c_void_p, ctypes.c_int
+        )(("PyObject_GetBuffer", ctypes.pythonapi))
+        release = ctypes.PYFUNCTYPE(None, ctypes.c_void_p)(
+            ("PyBuffer_Release", ctypes.pythonapi)
+        )
+
+        def export(x, flags):
+            view = Py_buffer()
+            get_buffer(x, ctypes.byref(view), flags)
+            ndim = view.ndim
+            shape = [view.shape[i] for i in range(ndim)] if view.shape else None
+            strides = [view.strides[i] for i in range(ndim)] if view.strides else None
+            release(ctypes.byref(view))
+            return ndim, shape, strides
+
+        ND, STRIDES, C, F, ANY = 0x8, 0x18, 0x38, 0x58, 0x98
+        a = mx.arange(6, dtype=mx.int32).reshape(2, 3)
+        self.assertEqual(export(a, ND), (2, [2, 3], None))
+        self.assertEqual(export(a, STRIDES), (2, [2, 3], [12, 4]))
+        self.assertEqual(export(a, C), (2, [2, 3], [12, 4]))
+        self.assertEqual(export(a, ANY), (2, [2, 3], [12, 4]))
+        with self.assertRaises(BufferError):
+            export(a, F)
+
+        self.assertEqual(export(a.T, STRIDES), (2, [3, 2], [4, 12]))
+        self.assertEqual(export(a.T, F), (2, [3, 2], [4, 12]))
+        self.assertEqual(export(a.T, ANY), (2, [3, 2], [4, 12]))
+        for flags in [ND, C]:
+            with self.assertRaises(BufferError):
+                export(a.T, flags)
+
+        b = mx.arange(4, dtype=mx.int32)[::-1]
+        self.assertEqual(export(b, STRIDES), (1, [4], [-4]))
+        for flags in [0, ND, C, F, ANY]:
+            with self.assertRaises(BufferError):
+                export(b, flags)
+
+    def test_buffer_protocol_keeps_data(self):
+        a = mx.arange(4, dtype=mx.float32)
+        mv = memoryview(a)
+        a += 1
+        mx.eval(a)
+        self.assertEqual(mv.tolist(), [0, 1, 2, 3])
+        self.assertEqual(a.tolist(), [1, 2, 3, 4])
+
+        n = 1 << 20
+        a = mx.arange(n, dtype=mx.float32)
+        mv = memoryview(a)
+        a += mx.zeros((2, n))
+        mx.eval(a)
+        b = mx.full((n,), 7.0)
+        mx.eval(b)
+        self.assertEqual(mv[:4].tolist(), [0, 1, 2, 3])
+        mv[0] = 123
+        self.assertEqual(b[0].item(), 7.0)
 
     def test_array_view_ref_counting(self):
         a = mx.arange(3)

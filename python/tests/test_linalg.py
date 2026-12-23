@@ -1605,6 +1605,60 @@ class TestLinalg(mlx_tests.MLXTestCase):
         with self.assertRaises(TypeError):
             mx.linalg.matrix_power(a, n=2)
 
+    @unittest.skipIf(mx.cuda.is_available(), "svd is not supported on CUDA")
+    def test_matrix_rank(self):
+        # Full rank, rank deficient, zero, non-square and batched.
+        cases = [
+            [[1.0, 0.0], [0.0, 1.0]],
+            [[1.0, 2.0], [2.0, 4.0]],
+            [[0.0, 0.0], [0.0, 0.0]],
+            [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]],
+            [[1.0, 2.0, 3.0], [2.0, 4.0, 6.0]],
+            [[[1.0, 0.0], [0.0, 1.0]], [[1.0, 1.0], [1.0, 1.0]]],
+        ]
+        for c in cases:
+            a_np = np.array(c, dtype=np.float32)
+            out_mx = mx.linalg.matrix_rank(mx.array(a_np))
+            out_np = np.linalg.matrix_rank(a_np)
+            self.assertEqual(out_mx.dtype, mx.int32)
+            self.assertEqual(out_mx.shape, tuple(a_np.shape[:-2]))
+            self.assertTrue(np.array_equal(np.array(out_mx), out_np))
+
+        # An explicit float rtol drops the small singular value.
+        a_np = np.array([[1.0, 0.0], [0.0, 1e-4]], dtype=np.float32)
+        a = mx.array(a_np)
+        self.assertEqual(mx.linalg.matrix_rank(a).item(), 2)
+        self.assertEqual(mx.linalg.matrix_rank(a, rtol=1e-2).item(), 1)
+        self.assertTrue(
+            np.array_equal(
+                np.array(mx.linalg.matrix_rank(a, rtol=1e-2)),
+                np.linalg.matrix_rank(a_np, tol=1e-2 * np.linalg.svd(a_np)[1].max()),
+            )
+        )
+
+        # An rtol array broadcasts against the batch shape.
+        batch = mx.array(
+            np.array(
+                [[[1.0, 0.0], [0.0, 1e-4]], [[1.0, 0.0], [0.0, 1e-4]]],
+                dtype=np.float32,
+            )
+        )
+        out = mx.linalg.matrix_rank(batch, rtol=mx.array([1e-2, 1e-6]))
+        self.assertEqual(out.shape, (2,))
+        self.assertTrue(np.array_equal(np.array(out), np.array([1, 2])))
+
+        # An empty matrix has rank zero, as in numpy.
+        for shape in [(0, 3), (3, 0), (0, 0), (2, 0, 3)]:
+            a_np = np.zeros(shape, dtype=np.float32)
+            out_mx = mx.linalg.matrix_rank(mx.zeros(shape))
+            self.assertEqual(out_mx.dtype, mx.int32)
+            self.assertTrue(
+                np.array_equal(np.array(out_mx), np.linalg.matrix_rank(a_np))
+            )
+
+        with self.assertRaises(ValueError):
+            mx.linalg.matrix_rank(mx.array([1.0, 2.0]))
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()

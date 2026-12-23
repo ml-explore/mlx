@@ -1,37 +1,12 @@
-// This code was modified from https://github.com/progschj/ThreadPool
-// The original License is copied below:
-//
-// Copyright (c) 2012 Jakob Progsch, Václav Zeman
-// This software is provided 'as-is', without any express or implied
-// warranty. In no event will the authors be held liable for any damages
-// arising from the use of this software.
-//
-// Permission is granted to anyone to use this software for any purpose,
-// including commercial applications, and to alter it and redistribute it
-// freely, subject to the following restrictions:
-//
-//    1. The origin of this software must not be misrepresented; you must not
-//    claim that you wrote the original software. If you use this software
-//    in a product, an acknowledgment in the product documentation would be
-//    appreciated but is not required.
-//
-//    2. Altered source versions must be plainly marked as such, and must not be
-//    misrepresented as being the original software.
-//
-//    3. This notice may not be removed or altered from any source
-//    distribution.
+// Copyright © 2026 Apple Inc.
+
 #pragma once
 
 #include <atomic>
 #include <concepts>
-#include <condition_variable>
+#include <cstddef>
+#include <cstdint>
 #include <exception>
-#include <functional>
-#include <future>
-#include <memory>
-#include <mutex>
-#include <queue>
-#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -39,109 +14,106 @@ namespace jaccl {
 
 class ThreadPool {
  public:
-  ThreadPool(size_t);
-  template <class F, class... Args>
-  auto enqueue(F&& f, Args&&... args)
-      -> std::future<typename std::invoke_result_t<F, Args...>>;
-  void resize(size_t);
-  ~ThreadPool();
+  explicit ThreadPool(size_t threads) {
+    workers_.reserve(threads);
+    for (size_t i = 0; i < threads; i++) {
+      workers_.emplace_back([this, i] { worker_loop(static_cast<int>(i)); });
+    }
+  }
+
+  ~ThreadPool() {
+    stop_.store(true, std::memory_order_release);
+    gen_.fetch_add(1, std::memory_order_release);
+    gen_.notify_all();
+    for (auto& w : workers_) {
+      w.join();
+    }
+  }
+
+  ThreadPool(const ThreadPool&) = delete;
+  ThreadPool& operator=(const ThreadPool&) = delete;
+
+  template <typename Fn>
+  void run_workers(int n_workers, Fn& fn) {
+    if (n_workers <= 0) {
+      return;
+    }
+    auto thunk = [](void* ctx, int wid) { (*static_cast<Fn*>(ctx))(wid); };
+    active_workers_ = n_workers;
+    task_fn_ = thunk;
+    task_ctx_ = &fn;
+    done_.store(0, std::memory_order_relaxed);
+    gen_.fetch_add(1, std::memory_order_seq_cst);
+    if (parked_.load(std::memory_order_seq_cst) > 0) {
+      gen_.notify_all();
+    }
+  }
+
+  void wait_workers(int n_workers) {
+    while (done_.load(std::memory_order_acquire) < n_workers) {
+      cpu_pause();
+    }
+  }
+
+  size_t size() const {
+    return workers_.size();
+  }
 
  private:
-  void stop_and_wait();
-  void start_threads(size_t);
-
-  std::vector<std::thread> workers;
-  std::queue<std::function<void()>> tasks;
-  std::mutex queue_mutex;
-  std::condition_variable condition;
-  bool stop;
-};
-
-inline ThreadPool::ThreadPool(size_t threads) : stop(false) {
-  start_threads(threads);
-}
-
-template <class F, class... Args>
-auto ThreadPool::enqueue(F&& f, Args&&... args)
-    -> std::future<typename std::invoke_result_t<F, Args...>> {
-  using return_type = typename std::invoke_result_t<F, Args...>;
-
-  auto task = std::make_shared<std::packaged_task<return_type()>>(
-      std::bind(std::forward<F>(f), std::forward<Args>(args)...));
-
-  std::future<return_type> res = task->get_future();
-  {
-    std::unique_lock<std::mutex> lock(queue_mutex);
-
-    if (stop) {
-      throw std::runtime_error(
-          "[ThreadPool::enqueue] Not allowed on stopped ThreadPool");
-    }
-
-    tasks.emplace([task]() { (*task)(); });
-  }
-  condition.notify_one();
-  return res;
-}
-
-inline void ThreadPool::resize(size_t threads) {
-  if (workers.size() == threads) {
-    return;
+  static inline void cpu_pause() {
+#if defined(__aarch64__)
+    asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__)
+    asm volatile("pause" ::: "memory");
+#endif
   }
 
-  if (workers.size() > threads) {
-    stop_and_wait();
-  }
-  start_threads(threads - workers.size());
-}
-
-inline ThreadPool::~ThreadPool() {
-  stop_and_wait();
-}
-
-inline void ThreadPool::stop_and_wait() {
-  // Stop the current threads and wait until they finish
-  {
-    std::unique_lock<std::mutex> lock(queue_mutex);
-    stop = true;
-  }
-  condition.notify_all();
-  for (std::thread& worker : workers) {
-    worker.join();
-  }
-
-  // Reset the member variables so that the threadpool is reusable
-  stop = false;
-  workers.clear();
-}
-
-inline void ThreadPool::start_threads(size_t threads) {
-  for (size_t i = 0; i < threads; ++i) {
-    workers.emplace_back([this] {
-      for (;;) {
-        std::function<void()> task;
-
-        {
-          std::unique_lock<std::mutex> lock(this->queue_mutex);
-          this->condition.wait(
-              lock, [this] { return this->stop || !this->tasks.empty(); });
-          if (this->stop && this->tasks.empty())
-            return;
-          task = std::move(this->tasks.front());
-          this->tasks.pop();
+  void worker_loop(int wid) {
+    constexpr int SPIN_ITERS = 4096;
+    uint64_t my_gen = 0;
+    for (;;) {
+      uint64_t g = gen_.load(std::memory_order_acquire);
+      if (g == my_gen) {
+        int spins = 0;
+        while ((g = gen_.load(std::memory_order_acquire)) == my_gen &&
+               spins < SPIN_ITERS) {
+          cpu_pause();
+          spins++;
         }
-
-        task();
+        if (g == my_gen) {
+          parked_.fetch_add(1, std::memory_order_seq_cst);
+          while ((g = gen_.load(std::memory_order_seq_cst)) == my_gen) {
+            gen_.wait(my_gen, std::memory_order_acquire);
+          }
+          parked_.fetch_sub(1, std::memory_order_relaxed);
+        }
       }
-    });
+      my_gen = g;
+      if (stop_.load(std::memory_order_acquire)) {
+        return;
+      }
+      if (wid < active_workers_) {
+        task_fn_(task_ctx_, wid);
+        done_.fetch_add(1, std::memory_order_release);
+      }
+    }
   }
-}
+
+  std::vector<std::thread> workers_;
+  alignas(64) std::atomic<uint64_t> gen_{0};
+  alignas(64) std::atomic<int> done_{0};
+  alignas(64) std::atomic<int> parked_{0};
+  std::atomic<bool> stop_{false};
+  int active_workers_{0};
+  void (*task_fn_)(void*, int){nullptr};
+  void* task_ctx_{nullptr};
+};
 
 // Run fn(lw) for each wire, the first n_wires - 1 on the pool and the last
 // inline. Wait for all of them, then rethrow the first failure.
 template <std::invocable<int> Fn>
 void dispatch_wires(ThreadPool* pool, int n_wires, Fn&& fn) {
-  if (n_wires <= 1 || !pool) {
+  if (n_wires <= 1 || !pool || pool->size() == 0) {
     for (int lw = 0; lw < n_wires; lw++) {
       fn(lw);
     }
@@ -160,15 +132,10 @@ void dispatch_wires(ThreadPool* pool, int n_wires, Fn&& fn) {
     }
   };
 
-  std::vector<std::future<void>> futures;
-  futures.reserve(n_wires - 1);
-  for (int lw = 0; lw < n_wires - 1; lw++) {
-    futures.emplace_back(pool->enqueue(run, lw));
-  }
+  int n_workers = n_wires - 1;
+  pool->run_workers(n_workers, run);
   run(n_wires - 1);
-  for (auto& f : futures) {
-    f.wait();
-  }
+  pool->wait_workers(n_workers);
 
   if (first_error) {
     std::rethrow_exception(first_error);

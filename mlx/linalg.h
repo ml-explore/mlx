@@ -99,6 +99,11 @@ cholesky(const array& a, bool upper = false, StreamOrDevice s = {});
 
 MLX_API array pinv(const array& a, StreamOrDevice s = {});
 
+MLX_API array matrix_rank(
+    const array& a,
+    const std::optional<array>& rtol = std::nullopt,
+    StreamOrDevice s = {});
+
 MLX_API array
 cholesky_inv(const array& a, bool upper = false, StreamOrDevice s = {});
 

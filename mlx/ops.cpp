@@ -2240,6 +2240,24 @@ array isclose(
   return out;
 }
 
+array isin(
+    const array& a,
+    const array& test_elements,
+    bool invert /* = false */,
+    StreamOrDevice s /* = {} */) {
+  // Compare each element of `a` against every (flattened) test element and
+  // reduce: `a[..., None] == test_elements.flatten()` reduced with `any` over
+  // the trailing axis. An empty `test_elements` matches nothing.
+  auto test = flatten(test_elements, s);
+  if (test.size() == 0) {
+    auto out = full(a.shape(), invert, bool_, s);
+    return out;
+  }
+  auto matches = equal(expand_dims(a, -1, s), test, s);
+  auto out = any(matches, -1, false, s);
+  return invert ? logical_not(out, s) : out;
+}
+
 array all(const array& a, bool keepdims, StreamOrDevice s /* = {}*/) {
   std::vector<int> axes(a.ndim());
   std::iota(axes.begin(), axes.end(), 0);
