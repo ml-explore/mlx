@@ -732,6 +732,49 @@ class TestExportImport(mlx_tests.MLXTestCase):
             imported = mx.import_function(path)
             self.assertTrue(mx.array_equal(imported(a)[0], call(a)))
 
+    def test_export_custom_metal_kernel_with_structs_and_attrs(self):
+        import struct
+
+        header = "struct ScaleBias { float scale; float bias; };\n"
+        source = """
+            auto* scratch = reinterpret_cast<threadgroup float*>(
+                threadgroup_memory);
+            uint lid = thread_position_in_threadgroup.x;
+            scratch[lid] = a[lid] * p->scale + p->bias;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            out[lid] = scratch[lid];
+        """
+        kernel = mx.fast.metal_kernel(
+            name="struct_attr_export",
+            input_names=["a"],
+            output_names=["out"],
+            header=header,
+            source=source,
+            max_total_threads_per_threadgroup=32,
+            struct_inputs=[("p", "ScaleBias")],
+            shared_memory=32 * 4,
+        )
+
+        def call(a):
+            return kernel(
+                inputs=[a],
+                structs=[struct.pack("@ff", 3.0, -0.5)],
+                grid=(32, 1, 1),
+                threadgroup=(32, 1, 1),
+                output_shapes=[a.shape],
+                output_dtypes=[a.dtype],
+                stream=mx.gpu,
+            )[0]
+
+        a = mx.arange(32, dtype=mx.float32)
+        path = os.path.join(self.test_dir, "metal_kernel_structs.mlxfn")
+        mx.export_function(path, call, a)
+        self.assertTrue(os.path.exists(path))
+
+        if mx.metal.is_available():
+            imported = mx.import_function(path)
+            self.assertTrue(mx.allclose(imported(a)[0], call(a)))
+
     def test_export_import_multi_with_constants(self):
 
         path = os.path.join(self.test_dir, "fn.mlxfn")

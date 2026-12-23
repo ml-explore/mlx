@@ -1649,6 +1649,163 @@ class TestFast(mlx_tests.MLXTestCase):
         self.assertEqual(vmap_out.shape, (4, 8))
         self.assertTrue(mx.allclose(vmap_out, mx.full((4, 8), 2.0)))
 
+    @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
+    def test_custom_metal_kernel_struct_inputs(self):
+        import ctypes
+        import struct
+
+        class AffineParams(ctypes.Structure):
+            _fields_ = [
+                ("n", ctypes.c_int32),
+                ("scale", ctypes.c_float),
+                ("bias", ctypes.c_float),
+            ]
+
+        header = """
+        struct AffineParams {
+            int n;
+            float scale;
+            float bias;
+        };
+        """
+        source = """
+            uint elem = thread_position_in_grid.x;
+            if (int(elem) < params->n) {
+                out[elem] = T(float(inp[elem]) * params->scale + params->bias);
+            }
+        """
+        kernel = mx.fast.metal_kernel(
+            name="affine_struct",
+            input_names=["inp"],
+            output_names=["out"],
+            header=header,
+            source=source,
+            struct_inputs=[("params", "AffineParams")],
+        )
+
+        x = mx.random.normal((64,)).astype(mx.float16)
+        scale, bias = 2.5, -1.25
+        expected = (x.astype(mx.float32) * scale + bias).astype(mx.float16)
+
+        # 1) Pass ctypes.Structure directly (native C alignment)
+        (out_ct,) = kernel(
+            inputs=[x],
+            structs=[AffineParams(64, scale, bias)],
+            template=[("T", mx.float16)],
+            grid=(64, 1, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[x.shape],
+            output_dtypes=[x.dtype],
+        )
+        self.assertTrue(mx.allclose(out_ct, expected, atol=1e-3))
+
+        # 2) Pass raw struct.pack bytes
+        (out_b,) = kernel(
+            inputs=[x],
+            structs=[struct.pack("@iff", 64, scale, bias)],
+            template=[("T", mx.float16)],
+            grid=(64, 1, 1),
+            threadgroup=(32, 1, 1),
+            output_shapes=[x.shape],
+            output_dtypes=[x.dtype],
+        )
+        self.assertTrue(mx.array_equal(out_ct, out_b))
+
+        # 3) Error checks: missing structs, > 4096B, non-buffer object
+        with self.assertRaises(ValueError):
+            kernel(
+                inputs=[x],
+                template=[("T", mx.float16)],
+                grid=(64, 1, 1),
+                threadgroup=(32, 1, 1),
+                output_shapes=[x.shape],
+                output_dtypes=[x.dtype],
+            )
+        with self.assertRaises(ValueError):
+            kernel(
+                inputs=[x],
+                structs=[b"\x00" * 4097],
+                template=[("T", mx.float16)],
+                grid=(64, 1, 1),
+                threadgroup=(32, 1, 1),
+                output_shapes=[x.shape],
+                output_dtypes=[x.dtype],
+            )
+        with self.assertRaises(ValueError):
+            kernel(
+                inputs=[x],
+                structs=[12345],
+                template=[("T", mx.float16)],
+                grid=(64, 1, 1),
+                threadgroup=(32, 1, 1),
+                output_shapes=[x.shape],
+                output_dtypes=[x.dtype],
+            )
+
+    @unittest.skipIf(not mx.metal.is_available(), "Metal is not available")
+    def test_custom_metal_kernel_max_threads_and_shared_memory(self):
+        # Dynamic threadgroup memory reduction + max_total_threads_per_threadgroup(64)
+        source = """
+            auto* buf = reinterpret_cast<threadgroup float*>(
+                threadgroup_memory);
+            uint lid = thread_position_in_threadgroup.x;
+            uint gid = threadgroup_position_in_grid.x;
+            uint n = threads_per_threadgroup.x;
+            buf[lid] = inp[gid * n + lid];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (lid == 0) {
+                float s = 0.0f;
+                for (uint i = 0; i < n; ++i) s += buf[i];
+                out[gid] = s;
+            }
+        """
+        kernel = mx.fast.metal_kernel(
+            name="tg_sum_dyn",
+            input_names=["inp"],
+            output_names=["out"],
+            source=source,
+            max_total_threads_per_threadgroup=64,
+            shared_memory=64 * 4,
+        )
+        x = mx.random.normal((4, 64))
+        (out,) = kernel(
+            inputs=[x],
+            grid=(4 * 64, 1, 1),
+            threadgroup=(64, 1, 1),
+            output_shapes=[(4,)],
+            output_dtypes=[mx.float32],
+        )
+        self.assertTrue(mx.allclose(out, x.sum(axis=-1), atol=1e-4))
+
+        # Launching more threads than max_total_threads_per_threadgroup must fail
+        with self.assertRaises(ValueError):
+            (bad,) = kernel(
+                inputs=[mx.zeros((128,))],
+                grid=(128, 1, 1),
+                threadgroup=(128, 1, 1),
+                output_shapes=[(1,)],
+                output_dtypes=[mx.float32],
+            )
+            mx.eval(bad)
+
+        # Negative values rejected at creation
+        with self.assertRaises(ValueError):
+            mx.fast.metal_kernel(
+                name="bad_mtt",
+                input_names=["a"],
+                output_names=["b"],
+                source="b[0] = a[0];",
+                max_total_threads_per_threadgroup=-1,
+            )
+        with self.assertRaises(ValueError):
+            mx.fast.metal_kernel(
+                name="bad_smem",
+                input_names=["a"],
+                output_names=["b"],
+                source="b[0] = a[0];",
+                shared_memory=-16,
+            )
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()
