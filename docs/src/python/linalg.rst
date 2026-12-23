@@ -27,6 +27,7 @@ Linear Algebra
     eigh
     lu
     lu_factor
+    matrix_rank
     pinv
     slogdet
     solve
