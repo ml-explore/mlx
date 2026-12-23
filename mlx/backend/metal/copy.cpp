@@ -11,7 +11,9 @@ namespace mlx::core {
 constexpr int MAX_COPY_SPECIALIZED_DIMS = 3;
 
 void copy_gpu(const array& in, array& out, CopyType ctype, const Stream& s) {
-  bool donated = set_copy_output_data(in, out, ctype);
+  bool donated = set_copy_output_data(in, out, ctype, [&](size_t size) {
+    return metal::get_command_encoder(s).malloc(size);
+  });
   if (donated && in.dtype() == out.dtype()) {
     // If the output has the same type as the input then there is nothing to
     // copy, just use the buffer.
@@ -180,7 +182,8 @@ void copy_gpu_inplace(
 }
 
 void fill_gpu(const array& val, array& out, const Stream& s) {
-  out.set_data(allocator::malloc(out.nbytes()));
+  auto& compute_encoder = metal::get_command_encoder(s);
+  out.set_data(compute_encoder.malloc(out.nbytes()));
   if (out.size() == 0) {
     return;
   }
@@ -190,7 +193,6 @@ void fill_gpu(const array& val, array& out, const Stream& s) {
   std::string kernel_name = large ? "s2" : (work_per_thread > 1 ? "sn" : "s");
   concatenate(kernel_name, "_copy", type_to_name(val), type_to_name(out));
   auto kernel = get_copy_kernel(d, kernel_name, val, out);
-  auto& compute_encoder = metal::get_command_encoder(s);
   compute_encoder.set_compute_pipeline_state(kernel);
 
   compute_encoder.set_input_array(val, 0);
@@ -220,7 +222,8 @@ void reshape_gpu(
     Stream s) {
   auto [copy_necessary, out_strides] = prepare_reshape(in, out);
   if (copy_necessary) {
-    out.set_data(allocator::malloc(out.nbytes()));
+    auto& compute_encoder = metal::get_command_encoder(s);
+    out.set_data(compute_encoder.malloc(out.nbytes()));
     copy_gpu_inplace(
         in,
         out,
@@ -232,7 +235,7 @@ void reshape_gpu(
         CopyType::General,
         s);
     if (add_out_to_temporary_on_allocation) {
-      metal::get_command_encoder(s).add_temporary(out);
+      compute_encoder.add_temporary(out);
     }
   } else {
     shared_buffer_reshape(in, out_strides, out);

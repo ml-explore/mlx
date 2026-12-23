@@ -15,18 +15,19 @@ void QRF::eval_gpu(
     const std::vector<array>& inputs,
     std::vector<array>& outputs) {
   using namespace mlx::qr;
+  auto& s = stream();
+  auto& d = metal::device(s.device);
+  auto& enc = metal::get_command_encoder(s);
+
   const auto& input = inputs[0];
   auto& q = outputs[0];
   auto& r = outputs[1];
-  r.set_data(allocator::malloc(r.nbytes()));
+  r.set_data(enc.malloc(r.nbytes()));
   if (input.size() == 0) {
     q.set_data(allocator::malloc(0));
     return;
   }
 
-  auto& s = stream();
-  auto& d = metal::device(s.device);
-  auto& enc = metal::get_command_encoder(s);
   const int m = input.shape(-2);
   const int n = input.shape(-1);
   const int k = std::min(m, n);
@@ -41,7 +42,7 @@ void QRF::eval_gpu(
   enc.add_temporary(a);
   auto shape = q.shape();
   std::swap(shape[shape.size() - 2], shape.back());
-  array qt(allocator::malloc(q.nbytes()), std::move(shape), float32);
+  array qt(enc.malloc(q.nbytes()), std::move(shape), float32);
   q.copy_shared_buffer(swapaxes_in_eval(qt, -1, -2));
 
   auto workspace = [&](int cols, int rows) {
@@ -313,17 +314,18 @@ void SVD::eval_gpu(
     const std::vector<array>& inputs,
     std::vector<array>& outputs) {
   using namespace mlx::svd;
+  auto& s = stream();
+  auto& d = metal::device(s.device);
+  auto& enc = metal::get_command_encoder(s);
+
   for (auto& out : outputs) {
-    out.set_data(allocator::malloc(out.nbytes()));
+    out.set_data(enc.malloc(out.nbytes()));
   }
   auto a = inputs[0];
   if (a.size() == 0) {
     return;
   }
 
-  auto& s = stream();
-  auto& d = metal::device(s.device);
-  auto& enc = metal::get_command_encoder(s);
   if (!a.flags().row_contiguous) {
     a = contiguous_copy_gpu(a, s);
     enc.add_temporary(a);

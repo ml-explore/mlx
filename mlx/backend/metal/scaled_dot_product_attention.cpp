@@ -122,14 +122,14 @@ void sdpa_full_self_attention_blocked(
   int kvH = k.shape(1);
   int gqa = H / kvH;
 
-  array score_buffer({B, H, block_rows, kL}, q.dtype(), nullptr, {});
-  score_buffer.set_data(allocator::malloc(score_buffer.nbytes()));
-  array q_buffer({B, H, block_rows, D}, q.dtype(), nullptr, {});
-  q_buffer.set_data(allocator::malloc(q_buffer.nbytes()));
-  array out_buffer({B, H, block_rows, D}, o.dtype(), nullptr, {});
-  out_buffer.set_data(allocator::malloc(out_buffer.nbytes()));
-
   auto& compute_encoder = metal::get_command_encoder(s);
+  array score_buffer({B, H, block_rows, kL}, q.dtype(), nullptr, {});
+  score_buffer.set_data(compute_encoder.malloc(score_buffer.nbytes()));
+  array q_buffer({B, H, block_rows, D}, q.dtype(), nullptr, {});
+  q_buffer.set_data(compute_encoder.malloc(q_buffer.nbytes()));
+  array out_buffer({B, H, block_rows, D}, o.dtype(), nullptr, {});
+  out_buffer.set_data(compute_encoder.malloc(out_buffer.nbytes()));
+
   auto scale_kernel =
       d.get_kernel("sdpa_blocked_scale_copy_" + type_to_name(q));
   auto mask_kernel =
@@ -475,6 +475,8 @@ void sdpa_full_self_attention_metal(
         /* array* lse = */ lse);
   }
 
+  auto& compute_encoder = metal::get_command_encoder(s);
+
   // Pad head dims 72 and 80 to 96 to reach the NAX kernel. The added lanes
   // are zero and the caller's scale is retained. Enable by default only for
   // long, unmasked half-precision attention, where the attention work can
@@ -488,7 +490,6 @@ void sdpa_full_self_attention_metal(
   if ((D == 72 || D == 80) && lse == nullptr && metal::is_nax_available() &&
       (q.dtype() == float16 || q.dtype() == bfloat16) && pad_head_dim == 1) {
     constexpr int pad_to = 96;
-    auto& enc = metal::get_command_encoder(s);
     array zero = array(0, q.dtype());
 
     auto pad_head_dim = [&](const array& x) {
@@ -508,7 +509,7 @@ void sdpa_full_self_attention_metal(
           /* int64_t o_offset = */ 0,
           /* CopyType ctype = */ CopyType::GeneralGeneral,
           /* const Stream& s = */ s);
-      enc.add_temporary(xp);
+      compute_encoder.add_temporary(xp);
       return xp;
     };
 
@@ -519,7 +520,7 @@ void sdpa_full_self_attention_metal(
     Shape padded_out = o.shape();
     padded_out.back() = pad_to;
     array op(std::move(padded_out), o.dtype(), nullptr, {});
-    op.set_data(allocator::malloc(op.nbytes()));
+    op.set_data(compute_encoder.malloc(op.nbytes()));
 
     sdpa_full_self_attention_nax(
         /* const Stream& s = */ s,
@@ -546,8 +547,8 @@ void sdpa_full_self_attention_metal(
         /* int64_t o_offset = */ 0,
         /* CopyType ctype = */ CopyType::GeneralGeneral,
         /* const Stream& s = */ s);
-    enc.add_temporary(op);
-    enc.add_temporary(zero);
+    compute_encoder.add_temporary(op);
+    compute_encoder.add_temporary(zero);
     return;
   }
 
@@ -628,8 +629,6 @@ void sdpa_full_self_attention_metal(
   } else {
     hash_name += 'n';
   }
-
-  auto& compute_encoder = metal::get_command_encoder(s);
 
   auto kernel = get_steel_attention_kernel(
       d,
@@ -925,10 +924,10 @@ void sdpa_vector_2pass(
   intermediate_shape.pop_back();
   array sums(intermediate_shape, float32, nullptr, {});
   array maxs(std::move(intermediate_shape), float32, nullptr, {});
-  intermediate.set_data(allocator::malloc(intermediate.nbytes()));
-  sums.set_data(allocator::malloc(sums.nbytes()));
-  maxs.set_data(allocator::malloc(maxs.nbytes()));
   auto& compute_encoder = metal::get_command_encoder(s);
+  intermediate.set_data(compute_encoder.malloc(intermediate.nbytes()));
+  sums.set_data(compute_encoder.malloc(sums.nbytes()));
+  maxs.set_data(compute_encoder.malloc(maxs.nbytes()));
   compute_encoder.add_temporary(intermediate);
   compute_encoder.add_temporary(sums);
   compute_encoder.add_temporary(maxs);
@@ -1098,10 +1097,10 @@ void sdpa_split(
   array partials({B, H, qL, blocks, bd}, float32, nullptr, {});
   array sums({B, H, qL, blocks}, float32, nullptr, {});
   array maxs({B, H, qL, blocks}, float32, nullptr, {});
-  partials.set_data(allocator::malloc(partials.nbytes()));
-  sums.set_data(allocator::malloc(sums.nbytes()));
-  maxs.set_data(allocator::malloc(maxs.nbytes()));
   auto& compute_encoder = metal::get_command_encoder(s);
+  partials.set_data(compute_encoder.malloc(partials.nbytes()));
+  sums.set_data(compute_encoder.malloc(sums.nbytes()));
+  maxs.set_data(compute_encoder.malloc(maxs.nbytes()));
   compute_encoder.add_temporary(partials);
   compute_encoder.add_temporary(sums);
   compute_encoder.add_temporary(maxs);
@@ -1926,6 +1925,7 @@ void ScaledDotProductAttention::eval_gpu(
     std::vector<array>& outputs) {
   auto& s = stream();
   auto& d = metal::device(s.device);
+  auto& compute_encoder = metal::get_command_encoder(s);
 
   auto& q_pre = inputs[0];
   auto& k_pre = inputs[1];
@@ -1934,7 +1934,7 @@ void ScaledDotProductAttention::eval_gpu(
 
   if (o.size() == 0) {
     for (auto& out : outputs) {
-      out.set_data(allocator::malloc(out.nbytes()));
+      out.set_data(compute_encoder.malloc(out.nbytes()));
     }
     return;
   }
@@ -1965,7 +1965,7 @@ void ScaledDotProductAttention::eval_gpu(
   }
   bool has_arr_mask = inputs.size() > (3 + has_sinks_);
 
-  auto set_transposed_output = [&o]() {
+  auto set_transposed_output = [&o, &compute_encoder]() {
     int64_t str_oD = 1;
     int64_t str_oH = o.shape(3);
     int64_t str_oL = o.shape(1) * str_oH;
@@ -1979,7 +1979,7 @@ void ScaledDotProductAttention::eval_gpu(
     };
 
     o.set_data(
-        allocator::malloc(o.nbytes()),
+        compute_encoder.malloc(o.nbytes()),
         data_size,
         {str_oB, str_oH, str_oL, str_oD},
         flags);
@@ -2052,7 +2052,7 @@ void ScaledDotProductAttention::eval_gpu(
       if (q_copied) {
         copies.push_back(q);
       }
-      o.set_data(allocator::malloc(o.nbytes()));
+      o.set_data(compute_encoder.malloc(o.nbytes()));
     }
 
     auto mask_copy_unless = [&q](const array& arr) {
@@ -2097,7 +2097,7 @@ void ScaledDotProductAttention::eval_gpu(
 
     array* lse = nullptr;
     if (outputs.size() > 1) {
-      outputs[1].set_data(allocator::malloc(outputs[1].nbytes()));
+      outputs[1].set_data(compute_encoder.malloc(outputs[1].nbytes()));
       lse = &outputs[1];
     }
 
@@ -2118,7 +2118,7 @@ void ScaledDotProductAttention::eval_gpu(
     }
   }
 
-  metal::get_command_encoder(s).add_temporaries(std::move(copies));
+  compute_encoder.add_temporaries(std::move(copies));
 }
 
 // The vjp uses matmuls directly so it should be fine to call it every time as
@@ -2140,6 +2140,7 @@ void ScaledDotProductAttentionVJP::eval_gpu(
     std::vector<array>& outputs) {
   auto& s = stream();
   auto& d = metal::device(s.device);
+  auto& compute_encoder = metal::get_command_encoder(s);
 
   // Return 0s if q or k is empty
   if (inputs[0].size() == 0 || inputs[1].size() == 0) {
@@ -2147,7 +2148,7 @@ void ScaledDotProductAttentionVJP::eval_gpu(
     for (auto& out : outputs) {
       fill_gpu(zero, out, s);
     }
-    metal::get_command_encoder(s).add_temporary(std::move(zero));
+    compute_encoder.add_temporary(std::move(zero));
     return;
   }
 
@@ -2168,8 +2169,6 @@ void ScaledDotProductAttentionVJP::eval_gpu(
   auto& dk = outputs[1];
   auto& dv = outputs[2];
 
-  auto& compute_encoder = metal::get_command_encoder(s);
-
   // The inputs are q, k, v, the mask, the sinks, o, lse and cot_o.
   std::optional<array> mask;
   if (n_in - 3 > 3 + (has_sinks_ ? 1 : 0)) {
@@ -2181,7 +2180,7 @@ void ScaledDotProductAttentionVJP::eval_gpu(
     }
   }
 
-  dq.set_data(allocator::malloc(dq.nbytes()));
+  dq.set_data(compute_encoder.malloc(dq.nbytes()));
   if (window_size_ > 0) {
     // A window can skip all tiles of a key block, so start dK and dV at zero.
     array zero(0, dk.dtype());
@@ -2189,8 +2188,8 @@ void ScaledDotProductAttentionVJP::eval_gpu(
     fill_gpu(zero, dv, s);
     compute_encoder.add_temporary(std::move(zero));
   } else {
-    dk.set_data(allocator::malloc(dk.nbytes()));
-    dv.set_data(allocator::malloc(dv.nbytes()));
+    dk.set_data(compute_encoder.malloc(dk.nbytes()));
+    dv.set_data(compute_encoder.malloc(dv.nbytes()));
   }
 
   array odo = scratch_alloc({B, H, qL}, float32, compute_encoder);

@@ -137,8 +137,8 @@ void GatedDeltaUpdate::eval_gpu(
 
   auto& compute_encoder = metal::get_command_encoder(s);
 
-  out.set_data(allocator::malloc(out.nbytes()));
-  hf.set_data(allocator::malloc(hf.nbytes()));
+  out.set_data(compute_encoder.malloc(out.nbytes()));
+  hf.set_data(compute_encoder.malloc(hf.nbytes()));
 
   // The forward is inference-only here: the vjp runs its own save pass. The
   // kernel declares buffers 9, 10 and 11 unconditionally, so bind a placeholder
@@ -323,12 +323,12 @@ void GatedDeltaUpdateVJP::eval_gpu(
 
   auto& compute_encoder = metal::get_command_encoder(s);
 
-  dq.set_data(allocator::malloc(dq.nbytes()));
-  dk.set_data(allocator::malloc(dk.nbytes()));
-  dv.set_data(allocator::malloc(dv.nbytes()));
-  dg.set_data(allocator::malloc(dg.nbytes()));
-  db.set_data(allocator::malloc(db.nbytes()));
-  dh.set_data(allocator::malloc(dh.nbytes()));
+  dq.set_data(compute_encoder.malloc(dq.nbytes()));
+  dk.set_data(compute_encoder.malloc(dk.nbytes()));
+  dv.set_data(compute_encoder.malloc(dv.nbytes()));
+  dg.set_data(compute_encoder.malloc(dg.nbytes()));
+  db.set_data(compute_encoder.malloc(db.nbytes()));
+  dh.set_data(compute_encoder.malloc(dh.nbytes()));
 
   // The kernels accumulate their gradients as fp32, so we may need a cast.
   const bool stage_fp32 = (q.dtype() != float32);
