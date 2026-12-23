@@ -1,5 +1,6 @@
 // Copyright © 2023-2026 Apple Inc.
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -15,6 +16,11 @@
 #ifdef _WIN32
 #include <windows.h>
 #endif // _WIN32
+
+#ifdef __APPLE__
+#include <mach/mach.h>
+#include <sys/stat.h>
+#endif // __APPLE__
 
 #include "mlx/backend/cuda/cuda.h"
 #include "mlx/io.h"
@@ -519,8 +525,116 @@ ThreadPool& thread_pool() {
   return *pool_;
 }
 
+namespace {
+
+bool pread_all(int fd, size_t offset, size_t size, char* buffer) {
+  while (size != 0) {
+    auto m = pread(fd, buffer, size, offset);
+    if (m < 0) {
+      if (errno == EINTR) {
+        continue;
+      }
+      return false;
+    }
+    if (m == 0) {
+      return false;
+    }
+    buffer += m;
+    size -= m;
+    offset += m;
+  }
+  return true;
+}
+
+#ifdef __APPLE__
+
+std::atomic<uint64_t> open_file_bytes{0};
+
+// A cached read needs space for both the file and the loaded data.
+bool should_skip_cache(uint64_t bytes) {
+  // Each call to mach_host_self() adds a port right, so call it once.
+  static const mach_port_t host = mach_host_self();
+  vm_statistics64_data_t stats{};
+  mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+  auto status = host_statistics64(
+      host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&stats), &count);
+  if (status != KERN_SUCCESS) {
+    return false;
+  }
+  // The free count includes speculative pages, which hold file data.
+  auto free_pages =
+      stats.free_count - std::min(stats.free_count, stats.speculative_count);
+  return bytes >= uint64_t(free_pages) * vm_kernel_page_size / 2;
+}
+
+// A misaligned file offset or buffer can send the whole read through the
+// file cache even with F_NOCACHE. Read whole pages to cover both boundaries.
+bool pread_uncached(int fd, size_t offset, size_t size, char* data) {
+  if (offset % vm_page_size == 0 && size % vm_page_size == 0 &&
+      reinterpret_cast<uintptr_t>(data) % vm_page_size == 0) {
+    return pread_all(fd, offset, size, data);
+  }
+  constexpr size_t max_read = 1 << 22;
+  size_t capacity =
+      std::min<size_t>(max_read, round_page(offset % vm_page_size + size));
+  std::unique_ptr<char, decltype(&free)> buffer(
+      static_cast<char*>(valloc(capacity)), free);
+  if (!buffer) {
+    return pread_all(fd, offset, size, data);
+  }
+  while (size != 0) {
+    size_t skip = offset % vm_page_size;
+    auto m = pread(
+        fd,
+        buffer.get(),
+        std::min<size_t>(capacity, round_page(skip + size)),
+        offset - skip);
+    if (m < 0 && errno == EINTR) {
+      continue;
+    }
+    if (m <= 0) {
+      return false;
+    }
+    // A short read can end before the requested data. Retry at its offset.
+    if (static_cast<size_t>(m) <= skip) {
+      return pread_all(fd, offset, size, data);
+    }
+    size_t n = std::min(size, m - skip);
+    std::memcpy(data, buffer.get() + skip, n);
+    data += n;
+    offset += n;
+    size -= n;
+  }
+  return true;
+}
+
+#endif // __APPLE__
+
+} // namespace
+
 ParallelFileReader::ParallelFileReader(std::string file_path)
-    : fd_(open_for_read(file_path)), label_(std::move(file_path)) {}
+    : fd_(open_for_read(file_path)), label_(std::move(file_path)) {
+#ifdef __APPLE__
+  struct stat info{};
+  if (fd_ >= 0 && fstat(fd_, &info) == 0 && info.st_size > 0) {
+    file_size_ = info.st_size;
+    auto previous =
+        open_file_bytes.fetch_add(file_size_, std::memory_order_relaxed);
+    nocache_ = should_skip_cache(previous + file_size_) &&
+        fcntl(fd_, F_NOCACHE, 1) == 0;
+  }
+#endif // __APPLE__
+}
+
+ParallelFileReader::~ParallelFileReader() {
+  if (fd_ < 0) {
+    return;
+  }
+  close(fd_);
+#ifdef __APPLE__
+  open_file_bytes.fetch_sub(file_size_, std::memory_order_relaxed);
+#endif // __APPLE__
+}
 
 ThreadPool& ParallelFileReader::thread_pool() {
   std::call_once(pool_once_, [this]() { pool_ = acquire_batch_pool(); });
@@ -549,33 +663,22 @@ void ParallelFileReader::read(char* data, size_t n) {
 }
 
 void ParallelFileReader::read(char* data, size_t n, size_t offset) {
-  auto readfn = [fd = fd_](size_t offset, size_t size, char* buffer) -> bool {
-    while (size != 0) {
-      auto m = pread(fd, buffer, size, offset);
-      if (m < 0) {
-        if (errno == EINTR) {
-          continue;
-        }
-        return false;
-      }
-      if (m == 0) {
-        return false;
-      }
-      buffer += m;
-      size -= m;
-      offset += m;
-    }
-    return true;
-  };
+  auto readfn = pread_all;
+#ifdef __APPLE__
+  if (nocache_) {
+    readfn = pread_uncached;
+  }
+#endif
   // Read the whole batches in the pool and what is left in this thread.
   std::vector<std::future<bool>> futs;
   while (n >= batch_size_) {
-    futs.emplace_back(thread_pool().enqueue(readfn, offset, batch_size_, data));
+    futs.emplace_back(
+        thread_pool().enqueue(readfn, fd_, offset, batch_size_, data));
     data += batch_size_;
     offset += batch_size_;
     n -= batch_size_;
   }
-  bool ok = n == 0 || readfn(offset, n, data);
+  bool ok = n == 0 || readfn(fd_, offset, n, data);
 
   // Wait for every batch, they all write into |data|.
   for (auto& f : futs) {
