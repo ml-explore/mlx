@@ -858,13 +858,16 @@ class CustomTransforms : public Primitive {
       std::function<std::pair<std::vector<array>, std::vector<int>>(
           const std::vector<array>&,
           const std::vector<int>&)> vmap,
-      bool synchronize_vjps = false)
+      bool synchronize_vjps = false,
+      std::function<std::vector<array>(const std::vector<array>&)>
+          recompute_fun = nullptr)
       : Primitive(stream),
         num_outputs_(num_outputs),
         synchronize_vjps_(synchronize_vjps),
         vjp_fun_(std::move(vjp)),
         jvp_fun_(std::move(jvp)),
-        vmap_fun_(std::move(vmap)) {}
+        vmap_fun_(std::move(vmap)),
+        recompute_fun_(std::move(recompute_fun)) {}
 
   void eval_cpu(const std::vector<array>& inputs, std::vector<array>& outputs)
       override;
@@ -874,6 +877,12 @@ class CustomTransforms : public Primitive {
   DEFINE_GRADS();
   DEFINE_VMAP();
   DEFINE_NAME(CustomTransforms);
+
+  // If set, gradients do not keep the outputs and call this function again.
+  const std::function<std::vector<array>(const std::vector<array>&)>&
+  recompute_fun() const {
+    return recompute_fun_;
+  }
 
  private:
   void eval(const std::vector<array>& inputs, std::vector<array>& outputs);
@@ -895,6 +904,7 @@ class CustomTransforms : public Primitive {
       const std::vector<array>&,
       const std::vector<int>&)>
       vmap_fun_;
+  std::function<std::vector<array>(const std::vector<array>&)> recompute_fun_;
 };
 
 class Depends : public Primitive {

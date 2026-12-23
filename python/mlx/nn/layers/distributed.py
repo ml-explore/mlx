@@ -2,7 +2,7 @@
 
 import math
 from fractions import Fraction
-from functools import lru_cache, reduce
+from functools import lru_cache, partial, reduce
 from typing import Callable, Optional, Union
 
 import mlx.core as mx
@@ -653,7 +653,9 @@ class QuantizedShardedToAllLinear(Module):
         return sl
 
 
-def _make_gather_fn(group, full_shapes, shard_sizes, compute_dtype):
+def _make_gather_fn(
+    group, full_shapes, shard_sizes, compute_dtype, reshard_after_forward
+):
     N = group.size()
     indices = reduce(lambda acc, w: acc + [acc[-1] + w], shard_sizes, [0])
     split_indices = indices[1:-1]
@@ -664,7 +666,7 @@ def _make_gather_fn(group, full_shapes, shard_sizes, compute_dtype):
             return x
         return x.astype(dtype)
 
-    @mx.custom_function
+    @partial(mx.custom_function, recompute_outputs=reshard_after_forward)
     def gather(shards):
         shard = mx.concatenate(
             [_maybe_cast(s.reshape(1, -1), compute_dtype) for s in shards], axis=1
@@ -712,6 +714,10 @@ class FullyShardedModule(Module):
         compute_dtype (mlx.core.Dtype, optional): If set, the gathered
             parameters are cast to this dtype for the forward pass.
             Default: ``None``.
+        reshard_after_forward (bool, optional): If ``True``, the gathered
+            parameters are not kept for the backward pass and are gathered
+            again when it needs them. This uses less memory but more
+            communication. Default: ``False``.
     """
 
     def __init__(
@@ -719,6 +725,7 @@ class FullyShardedModule(Module):
         module: Module,
         group: Optional[mx.distributed.Group] = None,
         compute_dtype: Optional[mx.Dtype] = None,
+        reshard_after_forward: bool = False,
     ):
         super().__init__()
         group = group or mx.distributed.init()
@@ -745,7 +752,7 @@ class FullyShardedModule(Module):
 
         self.module = module
         self._gather_fn = _make_gather_fn(
-            group, full_shapes, shard_sizes, compute_dtype
+            group, full_shapes, shard_sizes, compute_dtype, reshard_after_forward
         )
 
     def _extra_repr(self) -> str:
@@ -773,6 +780,7 @@ def fully_shard(
     *,
     group: Optional[mx.distributed.Group] = None,
     compute_dtype: Optional[mx.Dtype] = None,
+    reshard_after_forward: bool = False,
 ) -> Module:
     """Wrap ``module`` in a :class:`FullyShardedModule`.
 
@@ -783,6 +791,10 @@ def fully_shard(
         compute_dtype (mlx.core.Dtype, optional): If set, the gathered
             parameters are cast to this dtype for the forward pass.
             Default: ``None``.
+        reshard_after_forward (bool, optional): If ``True``, the gathered
+            parameters are not kept for the backward pass and are gathered
+            again when it needs them. This uses less memory but more
+            communication. Default: ``False``.
 
     Returns:
         The wrapped :class:`FullyShardedModule`, or ``module`` unchanged.
@@ -793,5 +805,10 @@ def fully_shard(
     if isinstance(module, FullyShardedModule):
         return module
 
-    wrapped = FullyShardedModule(module, group=group, compute_dtype=compute_dtype)
+    wrapped = FullyShardedModule(
+        module,
+        group=group,
+        compute_dtype=compute_dtype,
+        reshard_after_forward=reshard_after_forward,
+    )
     return wrapped if wrapped._paths else module

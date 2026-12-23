@@ -194,6 +194,9 @@ MLX_API std::function<std::vector<array>(const std::vector<array>&)> vmap(
  *
  * If any transformation is not provided, then a default one is created by
  * calling `vjp`, `jvp` and `vmap` on the function directly.
+ *
+ * If `recompute_outputs` is true, gradients do not keep the outputs of `fun`.
+ * When the backward reads them, `fun` is called again.
  */
 MLX_API std::function<std::vector<array>(const std::vector<array>&)>
 custom_function(
@@ -208,7 +211,8 @@ custom_function(
         const std::vector<int>&)>> fun_jvp = std::nullopt,
     std::optional<std::function<std::pair<std::vector<array>, std::vector<int>>(
         const std::vector<array>&,
-        const std::vector<int>&)>> fun_vmap = std::nullopt);
+        const std::vector<int>&)>> fun_vmap = std::nullopt,
+    bool recompute_outputs = false);
 
 /**
  * Return a function that behaves exactly like `fun` but if the vjp of the

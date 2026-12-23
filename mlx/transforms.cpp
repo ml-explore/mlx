@@ -101,6 +101,12 @@ auto get_inputs(auto& a) {
   return std::views::take(a.inputs(), count);
 }
 
+bool is_view(const Primitive& p) {
+  return typeid(p) == typeid(Broadcast) || typeid(p) == typeid(Reshape) ||
+      typeid(p) == typeid(Transpose) || typeid(p) == typeid(ExpandDims) ||
+      typeid(p) == typeid(Squeeze);
+}
+
 } // namespace
 
 /* This class is only meant to be used in eval
@@ -567,6 +573,61 @@ std::pair<std::vector<array>, std::vector<array>> vjp(
                                : default_stream(default_device());
     cotan_map.insert({o.id(), astype(cotans[cotan_idx], o.dtype(), s)});
   }
+
+  // The value the backward reads for `x`. Outputs of a custom function with
+  // recompute_outputs come from a new call, once for each forward call. Views
+  // of them are made again on the new outputs. The new call waits for the
+  // cotangents of the first reader, so compile does not merge it with the
+  // forward call.
+  std::unordered_map<std::uintptr_t, array> recomputed;
+  std::function<array(const array&, const std::vector<array>&)> backward_value;
+  backward_value = [&](const array& x,
+                       const std::vector<array>& cotangents) -> array {
+    if (!x.has_primitive() || x.is_backward()) {
+      return x;
+    }
+    if (auto it = recomputed.find(x.id()); it != recomputed.end()) {
+      return it->second;
+    }
+    auto& p = x.primitive();
+    if (is_view(p)) {
+      auto in = backward_value(x.inputs()[0], cotangents);
+      if (in.id() == x.inputs()[0].id()) {
+        return x;
+      }
+      array out(x.shape(), x.dtype(), x.primitive_ptr(), {std::move(in)});
+      recomputed.insert({x.id(), out});
+      return out;
+    }
+    if (typeid(p) != typeid(CustomTransforms)) {
+      return x;
+    }
+    auto& fun = static_cast<CustomTransforms&>(p).recompute_fun();
+    if (!fun) {
+      return x;
+    }
+    auto siblings = x.outputs();
+    auto inputs = depends(
+        std::vector<array>(
+            x.inputs().begin(), x.inputs().end() - siblings.size()),
+        cotangents);
+    for (auto& o : fun(inputs)) {
+      inputs.push_back(stop_gradient(o, p.stream()));
+    }
+    std::vector<Shape> shapes;
+    std::vector<Dtype> dtypes;
+    for (auto& o : siblings) {
+      shapes.push_back(o.shape());
+      dtypes.push_back(o.dtype());
+    }
+    auto outs = array::make_arrays(
+        std::move(shapes), dtypes, x.primitive_ptr(), inputs);
+    for (int i = 0; i < siblings.size(); ++i) {
+      recomputed.insert({siblings[i].id(), outs[i]});
+    }
+    return recomputed.at(x.id());
+  };
+
   for (auto it = tape.rbegin(); it != tape.rend(); ++it) {
     auto& a = *it;
 
@@ -602,7 +663,11 @@ std::pair<std::vector<array>, std::vector<array>> vjp(
     std::vector<array> vjps;
     {
       detail::RetainGraph retain;
-      vjps = a.primitive().vjp(a.inputs(), cotangents, argnums, outputs);
+      std::vector<array> primals;
+      for (auto& in : a.inputs()) {
+        primals.push_back(backward_value(in, cotangents));
+      }
+      vjps = a.primitive().vjp(primals, cotangents, argnums, outputs);
     }
     // Accumulate the vector-jacobian products for each input
     for (int i = 0; i < argnums.size(); ++i) {
@@ -1084,8 +1149,10 @@ custom_function_impl(
     std::optional<std::function<std::pair<std::vector<array>, std::vector<int>>(
         const std::vector<array>&,
         const std::vector<int>&)>> fun_vmap,
-    bool synchronize_vjps) {
-  if (!fun_vjp.has_value() && !fun_jvp.has_value() && !fun_vmap.has_value()) {
+    bool synchronize_vjps,
+    bool recompute_outputs) {
+  if (!fun_vjp.has_value() && !fun_jvp.has_value() && !fun_vmap.has_value() &&
+      !recompute_outputs) {
     return fun;
   }
 
@@ -1093,7 +1160,8 @@ custom_function_impl(
           fun_vjp = std::move(fun_vjp),
           fun_jvp = std::move(fun_jvp),
           fun_vmap = std::move(fun_vmap),
-          synchronize_vjps](const std::vector<array>& args) {
+          synchronize_vjps,
+          recompute_outputs](const std::vector<array>& args) {
     // Compute the outputs
     auto outputs = fun(args);
 
@@ -1164,7 +1232,8 @@ custom_function_impl(
                   std::vector<int> out_axes(out_size, 0);
                   return {vmap(fun, in_axes, out_axes)(inputs), out_axes};
                 }),
-            synchronize_vjps),
+            synchronize_vjps,
+            recompute_outputs ? fun : nullptr),
         inputs);
   };
 }
@@ -1183,13 +1252,15 @@ std::function<std::vector<array>(const std::vector<array>&)> custom_function(
         const std::vector<int>&)>> fun_jvp /* = std::nullopt */,
     std::optional<std::function<std::pair<std::vector<array>, std::vector<int>>(
         const std::vector<array>&,
-        const std::vector<int>&)>> fun_vmap /* = std::nullopt */) {
+        const std::vector<int>&)>> fun_vmap /* = std::nullopt */,
+    bool recompute_outputs /* = false */) {
   return custom_function_impl(
       std::move(fun),
       std::move(fun_vjp),
       std::move(fun_jvp),
       std::move(fun_vmap),
-      false);
+      false,
+      recompute_outputs);
 }
 
 std::function<std::vector<array>(const std::vector<array>&)> custom_vjp(
@@ -1216,7 +1287,12 @@ std::function<std::vector<array>(const std::vector<array>&)> checkpoint(
   };
 
   return custom_function_impl(
-      std::move(fun), std::move(vjp_fun), std::nullopt, std::nullopt, true);
+      std::move(fun),
+      std::move(vjp_fun),
+      std::nullopt,
+      std::nullopt,
+      true,
+      false);
 }
 
 } // namespace mlx::core

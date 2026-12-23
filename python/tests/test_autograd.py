@@ -1,6 +1,7 @@
 # Copyright © 2023 Apple Inc.
 
 import gc
+import io
 import itertools
 import math
 import unittest
@@ -1512,6 +1513,86 @@ class TestAutograd(mlx_tests.MLXTestCase):
         expected = mx.zeros((3, 2))
         expected[0] = W
         self.assertTrue(mx.allclose(g, expected))
+
+    def test_custom_function_recompute_outputs(self):
+        calls = [0]
+
+        def expand(w):
+            calls[0] += 1
+            return mx.concatenate([w, w], axis=0)
+
+        # The backward reads the output through a transpose
+        def loss(fn, w, x):
+            return mx.tanh(x @ fn(w).T).sum()
+
+        f = mx.custom_function(expand, recompute_outputs=True)
+
+        @f.vjp
+        def f_vjp(w, dw, _):
+            return dw[:4] + dw[4:]
+
+        w = mx.random.normal((4, 3))
+        x = mx.random.normal((2, 3))
+        expected = mx.grad(lambda w, x: loss(expand, w, x), argnums=(0, 1))(w, x)
+
+        def recompute_loss(w, x):
+            return loss(f, w, x)
+
+        for argnums in [(0, 1), 1]:
+            calls[0] = 0
+            grads = mx.grad(recompute_loss, argnums=argnums)(w, x)
+            self.assertEqual(calls[0], 2)
+            if argnums == 1:
+                grads = (expected[0], grads)
+            for g, e in zip(grads, expected):
+                self.assertTrue(mx.allclose(g, e))
+
+        # The checkpoint already calls the function again in the backward
+        calls[0] = 0
+        grads = mx.grad(mx.checkpoint(recompute_loss), argnums=(0, 1))(w, x)
+        self.assertEqual(calls[0], 2)
+        for g, e in zip(grads, expected):
+            self.assertTrue(mx.allclose(g, e))
+
+        grads = mx.compile(mx.grad(recompute_loss, argnums=(0, 1)))(w, x)
+        for g, e in zip(grads, expected):
+            self.assertTrue(mx.allclose(g, e))
+
+        # Compile does not merge the new call with the forward call
+        buf = io.StringIO()
+        mx.export_to_dot(buf, mx.compile(mx.grad(recompute_loss, argnums=1))(w, x))
+        self.assertEqual(buf.getvalue().count('label ="Concatenate"'), 2)
+
+    def test_custom_function_recompute_outputs_memory(self):
+        L, D = 32, 512
+
+        def peak_memory(recompute_outputs):
+            expand = mx.custom_function(
+                lambda w: mx.concatenate([w] * 4, axis=0),
+                recompute_outputs=recompute_outputs,
+            )
+
+            def loss(ws, x):
+                for w in ws:
+                    x = mx.tanh(x @ expand(w).T)
+                return x.sum()
+
+            mx.random.seed(0)
+            ws = [0.01 * mx.random.normal((D // 4, D)) for _ in range(L)]
+            x = mx.random.normal((4, D))
+            mx.eval(ws, x)
+            mx.synchronize()
+            gc.collect()
+            mx.reset_peak_memory()
+            base = mx.get_active_memory()
+            mx.eval(mx.grad(loss, argnums=1)(ws, x))
+            return mx.get_peak_memory() - base
+
+        # The CPU frees memory a few ops after its last use. Without
+        # recompute_outputs all L expanded weights stay alive.
+        with mx.stream(mx.cpu):
+            saved = peak_memory(False) - peak_memory(True)
+        self.assertGreater(saved, (L // 2) * D * D * 4)
 
     def test_leaks(self):
         for transform in [

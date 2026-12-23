@@ -1,5 +1,7 @@
 # Copyright © 2024 Apple Inc.
 
+import itertools
+
 import mlx.core as mx
 import mlx.nn as nn
 import mlx_distributed_tests
@@ -142,7 +144,7 @@ class TestNCCLDistributed(mlx_distributed_tests.MLXDistributedCommonTestCase):
             logits = model(x).astype(mx.float32)
             return ((logits - y) ** 2).mean()
 
-        for dtype, atol, rtol in dtypes:
+        for (dtype, atol, rtol), reshard in itertools.product(dtypes, [False, True]):
             mx.random.seed(0xF0F0F0F0)
 
             kx, ky = mx.random.split(mx.random.key(rank))
@@ -163,7 +165,9 @@ class TestNCCLDistributed(mlx_distributed_tests.MLXDistributedCommonTestCase):
             # Shard the model
             model_sharded = MLP(dims)
             model_sharded.update(params)
-            model_sharded = nn.fully_shard(model_sharded, compute_dtype=dtype)
+            model_sharded = nn.fully_shard(
+                model_sharded, compute_dtype=dtype, reshard_after_forward=reshard
+            )
             loss_sharded, grads_sharded = mx.value_and_grad(loss_fn)(
                 model_sharded, x, y
             )

@@ -781,7 +781,8 @@ int py_custom_function_tp_clear(PyObject* self);
  */
 class PyCustomFunction {
  public:
-  PyCustomFunction(nb::callable fun) : fun_(std::move(fun)) {}
+  PyCustomFunction(nb::callable fun, bool recompute_outputs)
+      : fun_(std::move(fun)), recompute_outputs_(recompute_outputs) {}
   ~PyCustomFunction() {
     nb::gil_scoped_acquire gil;
     reset();
@@ -996,7 +997,7 @@ class PyCustomFunction {
 
   nb::object call_impl(const nb::args& args, const nb::kwargs& kwargs) {
     if (!vjp_fun_.has_value() && !jvp_fun_.has_value() &&
-        !vmap_fun_.has_value()) {
+        !vmap_fun_.has_value() && !recompute_outputs_) {
       return fun_(*args, **kwargs);
     }
 
@@ -1017,7 +1018,8 @@ class PyCustomFunction {
         InnerFunction(fun_, input_structure, output_structure),
         make_vjp_function(input_structure, output_structure),
         make_jvp_function(input_structure),
-        make_vmap_function(input_structure));
+        make_vmap_function(input_structure),
+        recompute_outputs_);
 
     auto outputs = f(input_arrays);
     return tree_unflatten_from_structure(*output_structure, outputs);
@@ -1082,6 +1084,7 @@ class PyCustomFunction {
   }
 
   nb::callable fun_;
+  bool recompute_outputs_;
   std::optional<nb::callable> vjp_fun_;
   std::optional<nb::callable> jvp_fun_;
   std::optional<nb::callable> vmap_fun_;
@@ -1137,6 +1140,10 @@ void init_transforms(nb::module_& m) {
 
       Note, all custom transformations are optional. Undefined transformations
       fall back to the default behaviour.
+
+      If ``recompute_outputs`` is ``True``, gradients do not keep the outputs
+      of the function. When the backward pass reads them, the function is
+      called again. This uses less memory but more compute.
 
       Example:
 
@@ -1194,9 +1201,11 @@ void init_transforms(nb::module_& m) {
           print(mx.grad(g, argnums=1)(x, y)) # prints 0.0
       )pbdoc")
       .def(
-          nb::init<nb::callable>(),
+          nb::init<nb::callable, bool>(),
           "f"_a,
-          nb::sig("def __init__(self, f: Callable)"))
+          "recompute_outputs"_a = false,
+          nb::sig(
+              "def __init__(self, f: Callable, recompute_outputs: bool = False)"))
       .def("__call__", &PyCustomFunction::call_impl)
       .def(
           "vjp",
