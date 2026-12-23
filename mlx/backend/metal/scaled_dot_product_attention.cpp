@@ -1370,13 +1370,7 @@ array vjp_row_slice(const array& x, int t0, int len) {
   Strides st = {shp[1] * Tx * Dx, Tx * Dx, Dx, 1};
   array v(ns, x.dtype(), nullptr, {});
   array::Flags f{1, len == shp[2], false};
-  size_t base = static_cast<size_t>(x.offset()) / x.itemsize();
-  v.copy_shared_buffer(
-      x,
-      st,
-      f,
-      x.data_size(),
-      base + static_cast<size_t>(t0) * static_cast<size_t>(Dx));
+  v.copy_shared_buffer(x, st, f, x.data_size(), static_cast<int64_t>(t0) * Dx);
   return v;
 }
 

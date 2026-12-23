@@ -2613,6 +2613,50 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                     ref = attend(*ref_in, scale=fused["scale"], stream=mx.cpu)
                     self.assertTrue(mx.allclose(out, ref, tol, tol))
 
+    def test_sdpa_grad_nonzero_offset(self):
+        mx.random.seed(0)
+        D, scale = 64, 64**-0.5
+        f32_tol = 1e-3 if mx.cuda.is_available() else 1e-4
+
+        def check(q, k, v, cotan, dtype, mask, case):
+            def fast(q, k, v):
+                return mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=scale, mask=mask
+                )
+
+            def ref(q, k, v):
+                return mlx_ref_attn(q, k, v, scale=scale, mask=mask)
+
+            with mx.config.scoped_update(
+                MLX_SDPA_VJP_FALLBACK=0, MLX_SDPA_VJP_BQ=16, MLX_SDPA_VJP_BK=16
+            ):
+                _, grads = mx.vjp(fast, [q, k, v], [cotan])
+                mx.eval(grads)
+            primals = [x.astype(mx.float32) for x in (q, k, v)]
+            _, expected = mx.vjp(ref, primals, [cotan.astype(mx.float32)])
+            tol = f32_tol if dtype == mx.float32 else 5e-2
+            for name, g, e in zip(("dq", "dk", "dv"), grads, expected):
+                with self.subTest(dtype=dtype, mask=mask, case=case, grad=name):
+                    self.assertTrue(
+                        mx.allclose(g.astype(mx.float32), e, atol=tol, rtol=tol)
+                    )
+
+        for dtype, mask in product(
+            (mx.float32, mx.float16, mx.bfloat16), (None, "causal")
+        ):
+            shapes = ((4, 4, 24, D), (4, 2, 28, D), (4, 2, 28, D), (4, 4, 24, D))
+            bufs = [mx.random.normal(s).astype(dtype) for s in shapes]
+            mx.eval(*bufs)
+            check(*(b[1:3] for b in bufs), dtype, mask, "batched_slice")
+
+        # 2-batch buffers where doubling the offset reaches the buffer end (OOB).
+        bufs = [mx.random.normal((2, 2, 32, D), dtype=mx.float32) for _ in range(4)]
+        mx.eval(*bufs)
+        for idx, which in enumerate(("q", "k", "v", "cotan")):
+            args = [b[1:2] if i == idx else b[0:1] for i, b in enumerate(bufs)]
+            check(*args, mx.float32, None, f"2batch_{which}")
+        check(*(b[1:2] for b in bufs), mx.float32, None, "2batch_all")
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()
