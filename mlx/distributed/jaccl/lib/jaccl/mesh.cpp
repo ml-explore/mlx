@@ -205,7 +205,7 @@ void MeshGroup::all_min(
 void MeshGroup::all_gather(const void* input, void* output, size_t n_bytes) {
   auto in_ptr = static_cast<const char*>(input);
   auto out_ptr = static_cast<char*>(output);
-  split_wires(n_bytes, n_bytes, [&](int w, int64_t offset, int64_t n) {
+  split_wires(n_bytes * size_, n_bytes, [&](int w, int64_t offset, int64_t n) {
     meshes_[w].all_gather(in_ptr + offset, out_ptr + offset, n, n_bytes);
   });
 }
@@ -260,7 +260,7 @@ void MeshGroup::all_reduce(
   auto out_ptr = static_cast<T*>(output);
   int64_t count = n_bytes / sizeof(T);
   split_wires(n_bytes, count, [&](int w, int64_t offset, int64_t n) {
-    if (size_ > 2 && n * sizeof(T) > 32 * 1024) {
+    if (size_ > 2 && n * sizeof(T) >= 64 * 1024) {
       // Large messages are bandwidth bound so use the reduce scatter + all
       // gather path which moves size_x less data per link than the fully
       // connected all_reduce.
@@ -285,7 +285,7 @@ void MeshGroup::reduce_scatter(
   auto in_ptr = static_cast<const T*>(input);
   auto out_ptr = static_cast<T*>(output);
   int64_t count = n_bytes / sizeof(T);
-  split_wires(n_bytes, count, [&](int w, int64_t offset, int64_t n) {
+  split_wires(n_bytes * size_, count, [&](int w, int64_t offset, int64_t n) {
     meshes_[w].sum_scatter(
         in_ptr + offset, out_ptr + offset, n, count, reduce_op);
   });

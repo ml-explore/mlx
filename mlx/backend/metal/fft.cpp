@@ -612,7 +612,8 @@ void fft_op(
                       &is_contiguous_fft,
                       &stride_order,
                       &axis_dense_strides,
-                      &s](const array& x) {
+                      &s,
+                      &compute_encoder](const array& x) {
     if (is_contiguous_fft(x)) {
       return x;
     } else {
@@ -629,7 +630,8 @@ void fft_op(
       flags.row_contiguous = is_row_contiguous;
       flags.contiguous = data_size == x_copy.size();
 
-      x_copy.set_data(allocator::malloc(x.nbytes()), data_size, strides, flags);
+      x_copy.set_data(
+          compute_encoder.malloc(x.nbytes()), data_size, strides, flags);
       copy_gpu_inplace(x, x_copy, CopyType::GeneralGeneral, s);
       copies.push_back(x_copy);
       return x_copy;
@@ -673,7 +675,10 @@ void fft_op(
   // TODO: allow donation here
   if (!inplace) {
     out.set_data(
-        allocator::malloc(out.nbytes()), out_data_size, out_strides, out_flags);
+        compute_encoder.malloc(out.nbytes()),
+        out_data_size,
+        out_strides,
+        out_flags);
   } else {
     // Reuse the buffer with this step's layout.
     out.copy_shared_buffer(out, out_strides, out_flags, out_data_size);

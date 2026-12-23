@@ -105,6 +105,7 @@ Operations
    isdtype
    isfinite
    isclose
+   isin
    isinf
    isnan
    isneginf

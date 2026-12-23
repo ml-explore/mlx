@@ -38,7 +38,7 @@ void LogSumExp::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   auto in = ensure_contiguous(inputs[0]);
   if (in.flags().row_contiguous) {
-    out.set_data(allocator::malloc(out.nbytes()));
+    out.set_data(compute_encoder.malloc(out.nbytes()));
   } else {
     auto n = in.shape(-1);
     auto flags = in.flags();
@@ -53,7 +53,7 @@ void LogSumExp::eval_gpu(const std::vector<array>& inputs, array& out) {
     }
     flags.col_contiguous = col_contig;
     out.set_data(
-        allocator::malloc(in.nbytes() / n),
+        compute_encoder.malloc(in.nbytes() / n),
         in.data_size() / n,
         std::move(strides),
         flags);
