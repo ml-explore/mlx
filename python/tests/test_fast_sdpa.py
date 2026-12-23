@@ -2613,6 +2613,16 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                     ref = attend(*ref_in, scale=fused["scale"], stream=mx.cpu)
                     self.assertTrue(mx.allclose(out, ref, tol, tol))
 
+    def test_sdpa_mismatched_kv_sequence_lengths(self):
+        for qL in (1, 16):
+            q = mx.zeros((1, 1, qL, 64), mx.float16)
+            for kL, vL in ((32, 16), (16, 32)):
+                with self.subTest(qL=qL, kL=kL, vL=vL):
+                    k = mx.zeros((1, 1, kL, 64), mx.float16)
+                    v = mx.zeros((1, 1, vL, 64), mx.float16)
+                    with self.assertRaisesRegex(ValueError, "sequence lengths"):
+                        mx.fast.scaled_dot_product_attention(q, k, v, scale=1.0)
+
     def test_sdpa_grad_nonzero_offset(self):
         mx.random.seed(0)
         D, scale = 64, 64**-0.5
