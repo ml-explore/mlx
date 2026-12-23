@@ -86,16 +86,11 @@ inline array ensure_row_contiguous_matrix(
   return x_copy;
 }
 
-// The limits for gen 17 assume the NAX matrix kernels, modes without them
-// (fp8) switch to the matrix kernels earlier.
-inline int
-get_qmv_batch_limit(int D, int O, metal::Device& d, bool nax_qmm = true) {
+int get_qmv_batch_limit(int D, int O, metal::Device& d) {
   auto arch_size = d.get_architecture().back();
   auto arch_gen = d.get_architecture_gen();
   if (arch_gen >= 17 && arch_size != 'd') {
-    if (!nax_qmm) {
-      return 11;
-    } else if (D <= 2048 && O <= 2048) {
+    if (D <= 2048 && O <= 2048) {
       return 33;
     } else if (D <= 4096 && O <= 4096) {
       return 25;
@@ -1521,7 +1516,16 @@ void qmm(
   compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
 }
 
-bool use_qmm_nax_splitk(const array& x, int M, int N, int K, int group_size) {
+bool use_qmm_nax_splitk(
+    const array& x,
+    int M,
+    int N,
+    int K,
+    const std::string& mode,
+    int group_size) {
+  if (mode == "fp8") {
+    return false;
+  }
   // Use split-k for transposed weights with aligned N and K.
   if (!metal::is_nax_available() ||
       (x.dtype() == float32 && !env::enable_tf32() || (N % 64 != 0) ||
@@ -1724,7 +1728,7 @@ void qmm_splitk(
     const Stream& s,
     const std::string& mode) {
   // The split-K NAX route.
-  if (use_qmm_nax_splitk(x, M, N, K, group_size)) {
+  if (use_qmm_nax_splitk(x, M, N, K, mode, group_size)) {
     return qmm_splitk_nax(
         x,
         w,
@@ -1996,8 +2000,7 @@ void gather_qmv(
   std::string kname;
   kname.reserve(64);
   std::string type_string = get_type_string(x.dtype());
-  bool fast =
-      N % bn == 0 && K % qmv_fast_k_alignment(bits) == 0 && mode != "fp8";
+  bool fast = N % bn == 0 && K % qmv_fast_k_alignment(bits) == 0;
   concatenate(
       kname,
       mode + (fast ? "_gather_qmv_fast_" : "_gather_qmv_"),
@@ -2421,7 +2424,7 @@ void dispatch_qmv(
     const std::string& mode) {
   // It is a qmv with a small inner dimension so route to qmv_quad kernel
   if ((K == 128 || (K == 64 && bits >= 2)) && is_power_of_2(bits) &&
-      !global_scale && mode != "fp8") {
+      !global_scale) {
     qmv_quad(x, w, scales, biases, out, group_size, bits, M, N, K, d, s, mode);
     return;
   }
@@ -2479,12 +2482,11 @@ void dispatch_qmm_t(
     metal::Device& d,
     const Stream& s,
     QuantizationMode qmode) {
-  int vector_limit =
-      get_qmv_batch_limit(K, N, d, qmode != QuantizationMode::Fp8);
+  int vector_limit = get_qmv_batch_limit(K, N, d);
   auto mode = quantization_mode_to_string(qmode);
 
   // For few rows use qmv_mma when N/K is large enough.
-  if (non_batched && (M <= 16) && qmode != QuantizationMode::Fp8 &&
+  if (non_batched && (M <= 16) &&
       use_qmv_mma(x, w, scales, qmode, group_size, bits, M, N, K, d)) {
     qmv_mma(
         x,
@@ -2513,8 +2515,7 @@ void dispatch_qmm_t(
 
   // For mid rows use NAX qmm when output is large enough.
   if (non_batched && (M >= 8) && (M < vector_limit) && (M * N >= 16384) &&
-      qmode != QuantizationMode::Fp8 &&
-      use_qmm_nax_splitk(x, M, N, K, group_size)) {
+      use_qmm_nax_splitk(x, M, N, K, mode, group_size)) {
     qmm_splitk_nax(
         x,
         w,
@@ -2536,7 +2537,7 @@ void dispatch_qmm_t(
   // It is a matrix matrix product.
   if (M >= vector_limit) {
     // Use split-K qmm for small M (non-batched only)
-    if (out.size() / M / N == 1 && qmode != QuantizationMode::Fp8) {
+    if (out.size() / M / N == 1) {
       qmm_splitk(
           x,
           w,
@@ -2669,9 +2670,11 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     return;
   }
 
-  // Run of the mill qvm
-  if (K < 1024 || mode_ == QuantizationMode::Fp8) {
-    qvm(x,
+  // Qvm with large dimension so route to a split K kernel for more parallelism
+  // TODO: Fix qvm_splitk for fp8.
+  if (K >= 1024 && mode_ != QuantizationMode::Fp8) {
+    qvm_splitk(
+        x,
         w,
         scales,
         biases,
@@ -2688,9 +2691,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     return;
   }
 
-  // Qvm with large dimension so route to a split K kernel for more parallelism
-  qvm_splitk(
-      x,
+  // Run of the mill qvm
+  qvm(x,
       w,
       scales,
       biases,
@@ -2704,7 +2706,6 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       d,
       s,
       mode);
-  return;
 }
 
 void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
@@ -2744,9 +2745,7 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   int N = out.shape(-1);
   int B = out.size() / M / N;
   int E = w.size() / w.shape(-1) / w.shape(-2);
-  int vector_limit = transpose_
-      ? get_qmv_batch_limit(K, N, d, mode_ != QuantizationMode::Fp8)
-      : 4;
+  int vector_limit = transpose_ ? get_qmv_batch_limit(K, N, d) : 4;
   auto mode = quantization_mode_to_string(mode_);
 
   // We are walking x in order and w is also in order so we can batch up the
