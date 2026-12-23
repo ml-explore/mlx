@@ -2699,6 +2699,19 @@ class TestOps(mlx_tests.MLXTestCase):
         with self.assertRaises(ValueError):
             mx.softmax(mx.array(1.0), axis=-1)
 
+    def test_softmax_integer(self):
+        a = [[1, 2], [3, 4]]
+        for dtype in (mx.uint8, mx.int32):
+            for axis in (None, 0, 1):
+                out = mx.softmax(mx.array(a, dtype), axis=axis)
+                expected = mx.softmax(mx.array(a, mx.float32), axis=axis)
+                self.assertEqual(out.dtype, mx.float32)
+                self.assertTrue(mx.allclose(out, expected))
+
+                empty = mx.softmax(mx.zeros((2, 0), dtype), axis=axis)
+                self.assertEqual(empty.dtype, mx.float32)
+                self.assertEqual(empty.shape, (2, 0))
+
     def test_concatenate(self):
         a_npy = np.random.randn(32, 32, 32)
         b_npy = np.random.randn(32, 32, 32)

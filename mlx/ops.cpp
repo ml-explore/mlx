@@ -4432,8 +4432,9 @@ array softmax(
     const std::vector<int>& axes,
     bool precise /* = false */,
     StreamOrDevice s /* = {}*/) {
+  auto dtype = at_least_float(a.dtype());
   if (a.size() == 0) {
-    return a;
+    return astype(a, dtype, s);
   }
   if (a.ndim() == 0 && !axes.empty()) {
     throw std::invalid_argument(
@@ -4453,21 +4454,20 @@ array softmax(
   }
   bool is_complex = issubdtype(a.dtype(), complexfloating);
   if (!is_complex && reduce_last_dim) {
-    auto dtype = at_least_float(a.dtype());
     return array(
         a.shape(),
         dtype,
         std::make_shared<Softmax>(to_stream(s), precise),
         {astype(a, dtype, s)});
   } else {
-    auto in = a;
+    auto in = astype(a, dtype, s);
     if (precise && !is_complex) {
-      in = astype(a, float32, s);
+      in = astype(in, float32, s);
     }
     auto a_max = stop_gradient(max(in, axes, /*keepdims = */ true, s), s);
     auto ex = exp(subtract(in, a_max, s), s);
     return astype(
-        divide(ex, sum(ex, axes, /*keepdims = */ true, s), s), a.dtype(), s);
+        divide(ex, sum(ex, axes, /*keepdims = */ true, s), s), dtype, s);
   }
 }
 
