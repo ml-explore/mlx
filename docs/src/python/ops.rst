@@ -59,6 +59,7 @@ Operations
    conv_transpose2d
    conv_transpose3d
    conv_general
+   copysign
    cos
    cosh
    cummax
