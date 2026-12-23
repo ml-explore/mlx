@@ -1128,6 +1128,31 @@ TEST_CASE("test is close") {
   }
 }
 
+TEST_CASE("test isin") {
+  {
+    array a({1, 2, 3, 4});
+    array test({2, 4});
+    CHECK(array_equal(isin(a, test), array({false, true, false, true}))
+              .item<bool>());
+    CHECK(array_equal(isin(a, test, true), array({true, false, true, false}))
+              .item<bool>());
+  }
+  {
+    // Keeps the shape of the first argument; test_elements is flattened.
+    array a({1, 2, 3, 4}, {2, 2});
+    array test({3, 1}, {2, 1});
+    CHECK(array_equal(isin(a, test), array({true, false, true, false}, {2, 2}))
+              .item<bool>());
+  }
+  {
+    // An empty test set matches nothing.
+    array a({1, 2, 3});
+    array test({});
+    CHECK(
+        array_equal(isin(a, test), array({false, false, false})).item<bool>());
+  }
+}
+
 TEST_CASE("test reduction ops") {
   // Check shapes and throws correctly
   {

@@ -584,6 +584,17 @@ MLX_API array isclose(
     StreamOrDevice s = {});
 
 /**
+ * Returns a boolean array of the same shape as `a` that is true where the
+ * element of `a` is in `test_elements`, or false where it is not (inverted
+ * when `invert` is true).
+ */
+MLX_API array isin(
+    const array& a,
+    const array& test_elements,
+    bool invert = false,
+    StreamOrDevice s = {});
+
+/**
  * Reduces the input along the given axes. An output value is true
  * if all the corresponding inputs are true.
  */
