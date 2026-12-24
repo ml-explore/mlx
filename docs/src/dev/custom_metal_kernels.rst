@@ -4,6 +4,7 @@ Custom Metal Kernels
 ====================
 
 MLX supports writing custom Metal kernels through the Python and C++ APIs.
+To package and share a Python kernel, see :doc:`hugging_face_kernels`.
 
 Simple Example
 --------------
