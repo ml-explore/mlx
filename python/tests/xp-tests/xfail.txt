@@ -14,7 +14,6 @@ array_api_tests/test_linalg.py::test_qr
 array_api_tests/test_linalg.py::test_slogdet
 array_api_tests/test_linalg.py::test_solve
 array_api_tests/test_linalg.py::test_svd
-array_api_tests/test_linalg.py::test_svdvals
 array_api_tests/test_linalg.py::test_linalg_tensordot
 array_api_tests/test_linalg.py::test_tensordot
 array_api_tests/test_linalg.py::test_linalg_vecdot
@@ -28,7 +27,6 @@ array_api_tests/test_linalg.py::test_matrix_power
 
 # test_has_names.py
 ## Missing Functions
-array_api_tests/test_has_names.py::test_has_names[linalg-svdvals]
 array_api_tests/test_has_names.py::test_has_names[elementwise-copysign]
 array_api_tests/test_has_names.py::test_has_names[elementwise-nextafter]
 array_api_tests/test_has_names.py::test_has_names[array_method-to_device]
@@ -51,7 +49,6 @@ array_api_tests/test_signatures.py::test_extension_func_signature[linalg.qr]
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.slogdet]
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.solve]
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.svd]
-array_api_tests/test_signatures.py::test_extension_func_signature[linalg.svdvals]
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.cholesky]
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.det]
 array_api_tests/test_signatures.py::test_extension_func_signature[linalg.eigh]
