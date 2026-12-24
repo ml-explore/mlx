@@ -4,6 +4,8 @@
 
 #include <cooperative_groups.h>
 
+#include <algorithm>
+
 namespace mlx::core {
 
 namespace cu {
@@ -70,12 +72,11 @@ void copy_general_dynamic(
     return;
   }
 
-  auto [num_blocks, block_dims] =
-      get_launch_args(size, shape, strides_out, size > INT32_MAX);
-  if (num_blocks.y > 65535) {
-    num_blocks.z = cuda::ceil_div(num_blocks.y, 65535);
-    num_blocks.y = cuda::ceil_div(num_blocks.y, num_blocks.z);
-  }
+  // Split the linear grid only when it exceeds the x dimension limit.
+  uint32_t block_dims = std::min<size_t>(size, 1024);
+  size_t total_blocks = cuda::ceil_div(size, block_dims);
+  uint32_t grid_y = cuda::ceil_div(total_blocks, INT32_MAX);
+  dim3 num_blocks(cuda::ceil_div(total_blocks, grid_y), grid_y);
 
   dispatch_all_types(in.dtype(), [&](auto in_type_tag) {
     dispatch_all_types(out.dtype(), [&](auto out_type_tag) {
