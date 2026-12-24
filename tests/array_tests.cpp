@@ -664,6 +664,13 @@ TEST_CASE("test user buffer is not donated") {
   CHECK_EQ(buffer[0], 1.0f);
 }
 
+TEST_CASE("test exported buffer is not donatable") {
+  array a({1.0f, 2.0f, 3.0f});
+  CHECK(a.is_donatable());
+  a.data_shared_ptr()->mark_exported();
+  CHECK_FALSE(a.is_donatable());
+}
+
 TEST_CASE("test null deleter is not owned") {
   allocator::Data data(allocator::Buffer(nullptr), nullptr);
   CHECK_FALSE(data.is_owned());

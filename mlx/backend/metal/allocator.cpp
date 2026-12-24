@@ -197,6 +197,16 @@ void MetalAllocator::clear_cache() {
 }
 
 void MetalAllocator::free(Buffer buffer) {
+  free_impl(buffer, /* reuse= */ true);
+}
+
+void MetalAllocator::free_no_reuse(Buffer buffer) {
+  // Command buffers of other frameworks retain the buffer, so Metal frees the
+  // memory only after their work completes.
+  free_impl(buffer, /* reuse= */ false);
+}
+
+void MetalAllocator::free_impl(Buffer buffer, bool reuse) {
   auto buf = static_cast<MTL::Buffer*>(buffer.ptr());
   if (buf == nullptr) {
     return;
@@ -210,7 +220,7 @@ void MetalAllocator::free(Buffer buffer) {
   assert(buf->length() <= active_memory_);
   active_memory_ -= buf->length();
   update_over_memory_limit();
-  if (buffer_cache_.cache_size() < max_pool_size_ &&
+  if (reuse && buffer_cache_.cache_size() < max_pool_size_ &&
       buffer_cache_.recycle_to_cache(buf)) {
     return;
   }
@@ -230,8 +240,33 @@ size_t MetalAllocator::size(Buffer buffer) const {
   return 0;
 }
 
-Buffer MetalAllocator::make_buffer(void* ptr, size_t size) {
-  auto buf = device_->newBuffer(ptr, size, resource_options, nullptr);
+Buffer MetalAllocator::make_buffer(
+    void* ptr,
+    size_t size,
+    std::function<void(void*)> deleter) {
+  MTL::Buffer* buf;
+  if (deleter) {
+    // Metal calls the block when it frees the buffer, after all command
+    // buffers that retain it complete. Run the deleter only if the call
+    // succeeds.
+    struct State {
+      std::function<void(void*)> fn;
+      bool armed{false};
+    };
+    auto state = std::make_shared<State>(State{std::move(deleter)});
+    buf = device_->newBuffer(
+        ptr, size, resource_options, ^(void* p, NS::UInteger) {
+          if (state->armed) {
+            auto fn = std::move(state->fn);
+            fn(p);
+          }
+        });
+    if (buf) {
+      state->armed = true;
+    }
+  } else {
+    buf = device_->newBuffer(ptr, size, resource_options, nullptr);
+  }
   if (!buf) {
     return Buffer{nullptr};
   }

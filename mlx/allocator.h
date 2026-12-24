@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstdlib>
 #include <functional>
 #include <utility>
@@ -53,7 +54,12 @@ class MLX_API Allocator {
   virtual Buffer malloc(size_t size) = 0;
   virtual void free(Buffer buffer) = 0;
   virtual size_t size(Buffer buffer) const = 0;
-  virtual Buffer make_buffer(void* ptr, size_t size) {
+  // Free a buffer that other frameworks can still use. Do not reuse it.
+  virtual void free_no_reuse(Buffer buffer) {
+    free(buffer);
+  }
+  virtual Buffer
+  make_buffer(void* ptr, size_t size, std::function<void(void*)> deleter) {
     return Buffer{nullptr};
   };
   virtual void release(Buffer buffer) {}
@@ -99,9 +105,12 @@ class Data {
   Data(Data&& other) noexcept
       : buffer_(std::exchange(other.buffer_, Buffer(nullptr))),
         deleter_(std::exchange(other.deleter_, nullptr)),
-        owned_(std::exchange(other.owned_, false)) {}
+        owned_(std::exchange(other.owned_, false)),
+        exported_(other.exported_.exchange(false)) {}
   ~Data() {
-    if (owned_) {
+    if (owned_ && exported_) {
+      allocator().free_no_reuse(buffer_);
+    } else if (owned_) {
       allocator().free(buffer_);
     } else if (deleter_) {
       deleter_(buffer_);
@@ -117,10 +126,20 @@ class Data {
     return owned_;
   }
 
+  // Another framework got the buffer and can have GPU work on it that MLX
+  // cannot see. Such a buffer is not donated or reused.
+  void mark_exported() {
+    exported_ = true;
+  }
+  bool is_exported() const {
+    return exported_;
+  }
+
  private:
   Buffer buffer_;
   Deleter deleter_;
   bool owned_{false};
+  std::atomic<bool> exported_{false};
 
   explicit Data(Buffer buffer) : buffer_(buffer), owned_(true) {}
   friend Data malloc(size_t size);
@@ -134,9 +153,15 @@ inline Data malloc(size_t size) {
 // Make a Buffer from a raw pointer of the given size without a copy.  If a
 // no-copy conversion is not possible then the returned buffer.ptr() will be
 // nullptr. Any buffer created with this function must be released with
-// release(buffer)
-inline Buffer make_buffer(void* ptr, size_t size) {
-  return allocator().make_buffer(ptr, size);
+// release(buffer).
+//
+// The deleter runs once the backend stops using the memory, which can be after
+// release(buffer). If the call fails, the deleter does not run.
+inline Buffer make_buffer(
+    void* ptr,
+    size_t size,
+    std::function<void(void*)> deleter = nullptr) {
+  return allocator().make_buffer(ptr, size, std::move(deleter));
 };
 
 // Release a buffer from the allocator made with make_buffer

@@ -20,8 +20,12 @@ class MetalAllocator : public allocator::Allocator {
  public:
   virtual Buffer malloc(size_t size) override;
   virtual void free(Buffer buffer) override;
+  virtual void free_no_reuse(Buffer buffer) override;
   virtual size_t size(Buffer buffer) const override;
-  virtual Buffer make_buffer(void* ptr, size_t size) override;
+  virtual Buffer make_buffer(
+      void* ptr,
+      size_t size,
+      std::function<void(void*)> deleter) override;
   virtual void release(Buffer buffer) override;
 
   size_t get_active_memory() {
@@ -58,6 +62,8 @@ class MetalAllocator : public allocator::Allocator {
 
   MetalAllocator(Device& d);
   ~MetalAllocator();
+
+  void free_impl(Buffer buffer, bool reuse);
 
   void update_over_memory_limit() {
     over_memory_limit_.store(
