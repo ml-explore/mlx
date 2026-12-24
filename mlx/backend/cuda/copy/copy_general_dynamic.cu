@@ -4,6 +4,8 @@
 
 #include <cooperative_groups.h>
 
+#include <algorithm>
+
 namespace mlx::core {
 
 namespace cu {
@@ -61,6 +63,21 @@ void copy_general_dynamic(
     const Strides& strides_out,
     const array& dynamic_offset_in,
     const array& dynamic_offset_out) {
+  // A slice update can cover only part of the output.
+  size_t size = 1;
+  for (auto dim : shape) {
+    size *= dim;
+  }
+  if (size == 0) {
+    return;
+  }
+
+  // Split the linear grid only when it exceeds the x dimension limit.
+  uint32_t block_dim = std::min<size_t>(size, 1024);
+  size_t num_blocks = cuda::ceil_div(size, block_dim);
+  uint32_t grid_y = cuda::ceil_div(num_blocks, INT32_MAX);
+  dim3 grid_dim(cuda::ceil_div(num_blocks, grid_y), grid_y);
+
   dispatch_all_types(in.dtype(), [&](auto in_type_tag) {
     dispatch_all_types(out.dtype(), [&](auto out_type_tag) {
       dispatch_bool(
@@ -74,18 +91,17 @@ void copy_general_dynamic(
             int ndim = shape.size();
             if (ndim <= 3) {
               dispatch_1_2_3(ndim, [&](auto dims_constant) {
-                auto [num_blocks, block_dims] = get_launch_args(out, large());
                 encoder.add_kernel_node(
                     cu::copy_gg_dynamic_nd<
                         InType,
                         OutType,
                         IdxT,
                         dims_constant()>,
-                    num_blocks,
-                    block_dims,
+                    grid_dim,
+                    block_dim,
                     in_ptr,
                     out_ptr,
-                    out.size(),
+                    static_cast<IdxT>(size),
                     const_param<dims_constant()>(shape),
                     const_param<dims_constant()>(strides_in),
                     const_param<dims_constant()>(strides_out),
@@ -93,14 +109,13 @@ void copy_general_dynamic(
                     gpu_ptr<int64_t>(dynamic_offset_out));
               });
             } else { // ndim >= 4
-              auto [num_blocks, block_dims] = get_launch_args(out, large());
               encoder.add_kernel_node(
                   cu::copy_gg_dynamic<InType, OutType, IdxT>,
-                  num_blocks,
-                  block_dims,
+                  grid_dim,
+                  block_dim,
                   in_ptr,
                   out_ptr,
-                  out.size(),
+                  static_cast<IdxT>(size),
                   const_param(shape),
                   const_param(strides_in),
                   const_param(strides_out),
