@@ -4,11 +4,11 @@
 #include <nanobind/stl/string.h>
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
 #include <mutex>
 #include <sstream>
 #include <tuple>
-#include <vector>
 
 #include "python/src/convert.h"
 #include "python/src/utils.h"
@@ -31,62 +31,38 @@ enum PyScalarT {
 
 namespace {
 
-// Keeps the source of an imported array alive. A Metal thread can drop it
-// without the GIL. Taking the GIL there kills the thread if Python shuts down,
-// so the main thread releases it later instead.
+// Heap allocated, so Metal threads can use it during static destruction.
+std::mutex& release_mutex = *new std::mutex;
+std::atomic<bool> python_exiting{false};
+
+// Keeps the source of an imported array alive. A Metal thread can drop it.
 struct ImportOwner {
   nb::ndarray<nb::ro> ref;
-  ~ImportOwner();
+
+  ~ImportOwner() {
+    if (!ref.is_valid() || (PyGILState_Check() && !python_exiting)) {
+      return;
+    }
+    // Python kills threads that wait for the GIL during shutdown, so leak the
+    // source then.
+    std::lock_guard lk(release_mutex);
+    if (python_exiting) {
+      new nb::ndarray<nb::ro>(std::move(ref));
+    } else {
+      auto released = std::move(ref);
+    }
+  }
 };
-
-struct DeferredOwners {
-  std::mutex mtx;
-  std::vector<nb::ndarray<nb::ro>> refs;
-  bool scheduled{false};
-  bool shutdown{false};
-};
-
-// Heap allocated, so Metal threads can use it during static destruction.
-DeferredOwners& deferred_owners() {
-  static auto* deferred = new DeferredOwners;
-  return *deferred;
-}
-
-int release_deferred_owners(void*) {
-  std::vector<nb::ndarray<nb::ro>> refs;
-  auto& deferred = deferred_owners();
-  std::lock_guard lk(deferred.mtx);
-  refs.swap(deferred.refs);
-  deferred.scheduled = false;
-  return 0;
-}
-
-ImportOwner::~ImportOwner() {
-  if (!ref.is_valid()) {
-    return;
-  }
-  auto& deferred = deferred_owners();
-  std::lock_guard lk(deferred.mtx);
-  if (!deferred.shutdown && PyGILState_Check()) {
-    return;
-  }
-  deferred.refs.push_back(std::move(ref));
-  if (!deferred.shutdown && !deferred.scheduled) {
-    deferred.scheduled =
-        Py_AddPendingCall(release_deferred_owners, nullptr) == 0;
-  }
-}
 
 } // namespace
 
 void init_convert(nb::module_&) {
-  // Py_AddPendingCall is not safe while the interpreter shuts down. Leak the
-  // sources that are dropped after this point.
   auto atexit = nb::module_::import_("atexit");
   atexit.attr("register")(nb::cpp_function([]() {
-    auto& deferred = deferred_owners();
-    std::lock_guard lk(deferred.mtx);
-    deferred.shutdown = true;
+    // Wait for the Metal thread that releases a source now.
+    nb::gil_scoped_release nogil;
+    std::lock_guard lk(release_mutex);
+    python_exiting = true;
   }));
 }
 
@@ -426,7 +402,7 @@ nb::ndarray<NDParams...> mlx_to_nd_array(
   if (device_type == nb::device::metal::value && arr.data_shared_ptr()) {
     // The consumer can free its tensor while its GPU work still uses the
     // buffer, so MLX must not reuse it.
-    arr.data_shared_ptr()->mark_exported();
+    arr.data_shared_ptr()->disown();
   }
 
   std::vector<size_t> shape(arr.shape().begin(), arr.shape().end());

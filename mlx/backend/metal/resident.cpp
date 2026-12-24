@@ -226,7 +226,6 @@ void ResidencySets::erase(MTL::Allocation* buf) {
   std::lock_guard<std::mutex> lk(mtx_);
   auto it = buf_to_set_.find(buf);
   if (it == buf_to_set_.end()) {
-    assert(false && "erasing an allocation that was never inserted");
     return;
   }
   if (it->second.set_id != kNoSet) {

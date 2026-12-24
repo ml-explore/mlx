@@ -197,16 +197,6 @@ void MetalAllocator::clear_cache() {
 }
 
 void MetalAllocator::free(Buffer buffer) {
-  free_impl(buffer, /* reuse= */ true);
-}
-
-void MetalAllocator::free_no_reuse(Buffer buffer) {
-  // Command buffers of other frameworks retain the buffer, so Metal frees the
-  // memory only after their work completes.
-  free_impl(buffer, /* reuse= */ false);
-}
-
-void MetalAllocator::free_impl(Buffer buffer, bool reuse) {
   auto buf = static_cast<MTL::Buffer*>(buffer.ptr());
   if (buf == nullptr) {
     return;
@@ -220,7 +210,7 @@ void MetalAllocator::free_impl(Buffer buffer, bool reuse) {
   assert(buf->length() <= active_memory_);
   active_memory_ -= buf->length();
   update_over_memory_limit();
-  if (reuse && buffer_cache_.cache_size() < max_pool_size_ &&
+  if (buffer_cache_.cache_size() < max_pool_size_ &&
       buffer_cache_.recycle_to_cache(buf)) {
     return;
   }
@@ -244,29 +234,14 @@ Buffer MetalAllocator::make_buffer(
     void* ptr,
     size_t size,
     std::function<void(void*)> deleter) {
-  MTL::Buffer* buf;
-  if (deleter) {
-    // Metal calls the block when it frees the buffer, after all command
-    // buffers that retain it complete. Run the deleter only if the call
-    // succeeds.
-    struct State {
-      std::function<void(void*)> fn;
-      bool armed{false};
-    };
-    auto state = std::make_shared<State>(State{std::move(deleter)});
-    buf = device_->newBuffer(
-        ptr, size, resource_options, ^(void* p, NS::UInteger) {
-          if (state->armed) {
-            auto fn = std::move(state->fn);
-            fn(p);
-          }
-        });
-    if (buf) {
-      state->armed = true;
-    }
-  } else {
-    buf = device_->newBuffer(ptr, size, resource_options, nullptr);
-  }
+  // Metal calls the block when it frees the buffer, after all command buffers
+  // that retain it complete.
+  auto buf =
+      device_->newBuffer(ptr, size, resource_options, ^(void* p, NS::UInteger) {
+        if (deleter) {
+          deleter(p);
+        }
+      });
   if (!buf) {
     return Buffer{nullptr};
   }
@@ -286,11 +261,18 @@ void MetalAllocator::release(Buffer buffer) {
   if (buf == nullptr) {
     return;
   }
+#ifndef NDEBUG
+  untrack_allocation(buffer.raw_ptr());
+#endif
+
   std::unique_lock lk(mutex_);
   assert(buf->length() <= active_memory_);
   active_memory_ -= buf->length();
   update_over_memory_limit();
   num_resources_--;
+  if (!buf->heap()) {
+    residency_sets_.erase(buf);
+  }
   lk.unlock();
   auto pool = metal::new_scoped_memory_pool();
   buf->release();

@@ -54,10 +54,6 @@ class MLX_API Allocator {
   virtual Buffer malloc(size_t size) = 0;
   virtual void free(Buffer buffer) = 0;
   virtual size_t size(Buffer buffer) const = 0;
-  // Free a buffer that other frameworks can still use. Do not reuse it.
-  virtual void free_no_reuse(Buffer buffer) {
-    free(buffer);
-  }
   virtual Buffer
   make_buffer(void* ptr, size_t size, std::function<void(void*)> deleter) {
     return Buffer{nullptr};
@@ -105,12 +101,9 @@ class Data {
   Data(Data&& other) noexcept
       : buffer_(std::exchange(other.buffer_, Buffer(nullptr))),
         deleter_(std::exchange(other.deleter_, nullptr)),
-        owned_(std::exchange(other.owned_, false)),
-        exported_(other.exported_.exchange(false)) {}
+        owned_(other.owned_.exchange(false)) {}
   ~Data() {
-    if (owned_ && exported_) {
-      allocator().free_no_reuse(buffer_);
-    } else if (owned_) {
+    if (owned_) {
       allocator().free(buffer_);
     } else if (deleter_) {
       deleter_(buffer_);
@@ -126,20 +119,18 @@ class Data {
     return owned_;
   }
 
-  // Another framework got the buffer and can have GPU work on it that MLX
-  // cannot see. Such a buffer is not donated or reused.
-  void mark_exported() {
-    exported_ = true;
-  }
-  bool is_exported() const {
-    return exported_;
+  // Release the buffer at the end instead of donating or reusing it. Another
+  // framework can have GPU work on it that MLX cannot see.
+  void disown() {
+    if (owned_.exchange(false)) {
+      deleter_ = [](Buffer buffer) { allocator().release(buffer); };
+    }
   }
 
  private:
   Buffer buffer_;
   Deleter deleter_;
-  bool owned_{false};
-  std::atomic<bool> exported_{false};
+  std::atomic<bool> owned_{false};
 
   explicit Data(Buffer buffer) : buffer_(buffer), owned_(true) {}
   friend Data malloc(size_t size);
