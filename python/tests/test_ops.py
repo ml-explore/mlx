@@ -1244,6 +1244,14 @@ class TestOps(mlx_tests.MLXTestCase):
         expected = c / np.abs(c)
         self.assertTrue(np.allclose(result, expected))
 
+        # NaN propagates for every floating point type
+        for dtype in [mx.float16, mx.bfloat16, mx.float32]:
+            x = mx.array([float("nan"), -2.0, -0.0, 0.0, 3.0], dtype=dtype)
+            result = mx.sign(x)
+            self.assertEqual(result.dtype, dtype)
+            self.assertTrue(mx.isnan(result[0]).item())
+            self.assertEqual(result[1:].tolist(), [-1.0, 0.0, 0.0, 1.0])
+
     def test_signbit(self):
         a = mx.array([0.0, -0.0, 1.0, -1.0, np.inf, -np.inf, np.nan, -np.nan])
         result = mx.signbit(a)
