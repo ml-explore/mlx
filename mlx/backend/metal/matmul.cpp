@@ -564,20 +564,20 @@ void steel_gemm_splitk_axpby(
     float beta = 0.0f) {
   using namespace mlx::steel;
 
-  int _tm = (M + 32 - 1) / 32;
-  int _tn = (N + 32 - 1) / 32;
-  int _tk = K / 16;
-
   int bm = M < 40 ? 16 : 32;
   int bn = N < 40 ? 16 : 32;
   int bk = 16;
   int wm = 2, wn = 2;
 
+  int _tm = (M + 32 - 1) / 32;
+  int _tn = (N + 32 - 1) / 32;
+  int _tk = K / bk;
+
   // As _tk grows use more partitions, as _tm * _tn grow use fewer partitions
   int split_k_partitions =
-      std::min(std::max(2, next_power_of_2(_tk / (_tm * _tn))), 32);
+      std::clamp(next_power_of_2(_tk / (_tm * _tn)), 2, std::min(_tk, 32));
   int split_k_partition_stride = M * N;
-  int gemm_k_iterations = (K / bk) / split_k_partitions;
+  int gemm_k_iterations = _tk / split_k_partitions;
   int split_k_partition_size = gemm_k_iterations * bk;
 
   auto& compute_encoder = metal::get_command_encoder(s);
