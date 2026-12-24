@@ -5009,6 +5009,22 @@ class TestOps(mlx_tests.MLXTestCase):
             expected[i : i + 2, j : j + 2] = update
             self.assertTrue(mx.array_equal(out, expected))
 
+    def test_dynamic_slice_update_partial(self):
+        x = mx.full((32, 1025), -1)
+        row = mx.arange(1025).reshape(1, 1025)
+        out = mx.slice_update(x, row, mx.array([17]), (0,))
+        expected = np.full(x.shape, -1, dtype=np.int32)
+        expected[17] = np.arange(1025)
+        np.testing.assert_array_equal(np.asarray(out), expected)
+
+        x = mx.full((4, 6, 8, 48), -1)
+        values = mx.arange(3 * 5 * 37).reshape(3, 5, 37)
+        update = mx.broadcast_to(values, (2, 3, 5, 37))
+        out = mx.slice_update(x, update, mx.array([1, 2, 1, 3]), (0, 1, 2, 3))
+        expected = np.full(x.shape, -1, dtype=np.int32)
+        expected[1:3, 2:5, 1:6, 3:40] = np.arange(3 * 5 * 37).reshape(3, 5, 37)
+        np.testing.assert_array_equal(np.asarray(out), expected)
+
     def test_broadcast_arrays(self):
         a = mx.array(1)
         b = mx.array(1.0)
