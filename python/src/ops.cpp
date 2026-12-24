@@ -2004,8 +2004,9 @@ void init_ops(nb::module_& m) {
       )pbdoc");
   m.def(
       "from_dlpack",
-      [](nb::ndarray<nb::ro> x, std::optional<bool> copy) {
-        return nd_array_to_mlx(x, std::nullopt, std::nullopt, copy);
+      [](const nb::object& x, std::optional<bool> copy) {
+        return nd_array_to_mlx(
+            to_nd_array(x), std::nullopt, std::nullopt, copy);
       },
       nb::arg(),
       nb::kw_only(),

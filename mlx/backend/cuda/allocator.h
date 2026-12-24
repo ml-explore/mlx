@@ -17,11 +17,18 @@ class CommandEncoder;
 
 using allocator::Buffer;
 
+// Whether the host and all devices can access managed memory at the same time.
+bool supports_managed_memory();
+
 // Stores cuda-managed unified memory.
 struct CudaBuffer {
   void* data;
   size_t size;
   int device; // -1 for managed
+  // Set when another framework can use |data|. A move to unified memory then
+  // keeps the old memory in |original| until this buffer is freed.
+  bool shared;
+  CudaBuffer* original;
 };
 
 class SmallSizePool {
@@ -53,6 +60,9 @@ class CudaAllocator : public allocator::Allocator {
   Buffer malloc_async(size_t size, int device, cudaStream_t stream);
   void free(Buffer buffer) override;
   size_t size(Buffer buffer) const override;
+
+  // Free a buffer that wraps memory of another framework.
+  void release(Buffer buffer) override;
 
   // Replace the memory of |buf| with unified memory (managed memory or pinned
   // host memory), and copy the data over. Pass |stream| to copy asynchronously.

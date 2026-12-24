@@ -6,6 +6,7 @@ import operator
 import pickle
 import platform
 import sys
+import time
 import unittest
 import warnings
 import weakref
@@ -37,9 +38,19 @@ try:
         and hasattr(torch.backends, "mps")
         and torch.backends.mps.is_available()
     )
+    has_torch_cuda = mx.cuda.is_available() and torch.cuda.is_available()
 except ImportError:
     torch = None
     has_torch_mps = False
+    has_torch_cuda = False
+
+
+def slow_torch_cuda_zero():
+    # A zero that is ready only after a lot of GPU work.
+    x = y = torch.randn(4096, 4096, device="cuda")
+    for _ in range(20):
+        x = torch.tanh(x @ y)
+    return x[0, 0] * 0
 
 
 class TestVersion(mlx_tests.MLXTestCase):
@@ -406,15 +417,18 @@ class TestInequality(mlx_tests.MLXTestCase):
     def test_dlx_device_type(self):
         a = mx.array([1, 2, 3])
         device_type, device_id = a.__dlpack_device__()
-        self.assertIn(device_type, [1, 8])
+        self.assertIn(device_type, [1, 2, 8])
         self.assertEqual(device_id, 0)
 
         if device_type == 8:
             # Additional check if Metal is supposed to be available
             self.assertTrue(mx.metal.is_available())
+        elif device_type == 2:
+            self.assertTrue(mx.cuda.is_available())
         elif device_type == 1:
             # Additional check if CPU is the fallback
             self.assertFalse(mx.metal.is_available())
+            self.assertFalse(mx.cuda.is_available())
 
     def test_tuple_not_equals_array(self):
         a = mx.array([1, 2, 3])
@@ -2765,6 +2779,157 @@ class TestArray(mlx_tests.MLXTestCase):
         negative_stride = np.arange(5, dtype=np.float32)[::-1]
         with self.assertRaises(ValueError):
             mx.from_dlpack(negative_stride)
+
+    @unittest.skipUnless(mx.cuda.is_available(), "CUDA is required")
+    def test_cuda_dlpack_round_trip(self):
+        for shape in [(), (0, 3), (5,), (64, 128)]:
+            for device in [mx.gpu, mx.cpu]:
+                with self.subTest(shape=shape, device=device):
+                    a = mx.full(shape, 3.0, stream=device)
+                    expected = np.full(shape, 3.0).tolist()
+                    self.assertEqual(a.__dlpack_device__(), (2, 0))
+                    b = mx.from_dlpack(a, copy=False)
+                    c = b + 1
+                    self.assertEqual(a.tolist(), expected)
+                    del a
+                    self.assertEqual(b.tolist(), expected)
+                    self.assertTrue(mx.array_equal(c, mx.full(shape, 4.0)))
+
+        # A host read of one array does not change the other array.
+        a = mx.arange(1 << 16)
+        b = mx.from_dlpack(a)
+        self.assertEqual(a[1].item(), 1)
+        others = [mx.zeros((1 << 16,), mx.int32) for _ in range(4)]
+        mx.eval(others)
+        self.assertTrue(mx.array_equal(b, mx.arange(1 << 16)))
+
+        with self.assertRaises(BufferError):
+            a.__dlpack__(dl_device=(13, 0))
+
+    @unittest.skipUnless(has_torch_cuda, "PyTorch CUDA is required")
+    def test_torch_cuda_dlpack_import(self):
+        x = torch.arange(12, device="cuda", dtype=torch.float32).reshape(3, 4)
+        for view in [x, x.T, x[1:, 1:3], x[:, ::2], x[1, 2], x[:0]]:
+            y = mx.asarray(view, copy=False)
+            self.assertEqual((y + 1).tolist(), (view + 1).tolist())
+            self.assertEqual(y.tolist(), view.tolist())
+
+        self.assertEqual(mx.from_dlpack(x.bfloat16()).dtype, mx.bfloat16)
+
+        # Zero-copy arrays see updates and never write to the tensor.
+        shared = mx.asarray(x)
+        copies = [mx.array(x), mx.asarray(x, copy=True), mx.asarray(x, mx.float16)]
+        expected = x.tolist()
+        x += 1
+        torch.cuda.synchronize()
+        self.assertEqual((shared + 0).tolist(), x.tolist())
+        for c in copies:
+            self.assertEqual(c.tolist(), expected)
+        expected = x.tolist()
+        shared += 1
+        mx.eval(shared)
+        self.assertEqual(x.tolist(), expected)
+        with self.assertRaises(ValueError):
+            mx.asarray(x, mx.float16, copy=False)
+        with self.assertRaises(ValueError):
+            mx.asarray(x.double())
+
+    @unittest.skipUnless(has_torch_cuda, "PyTorch CUDA is required")
+    def test_torch_cuda_dlpack_import_waits_for_torch_work(self):
+        def set_with_mask(x):
+            y = mx.zeros((1024,))
+            y[x == 7] = 7
+            return y
+
+        imports = {
+            "asarray": lambda x: mx.asarray(x) + 0,
+            "copy": mx.array,
+            "host read": lambda x: np.array(mx.from_dlpack(x)),
+            "other stream": lambda x: mx.add(
+                mx.asarray(x), 0, stream=mx.new_stream(mx.gpu)
+            ),
+            "cpu stream": lambda x: mx.add(mx.asarray(x), 0, stream=mx.cpu),
+            "operand": lambda x: mx.zeros((1024,)) + x,
+            "mask": set_with_mask,
+            "capsule": lambda x: mx.asarray(x.__dlpack__()) + 0,
+        }
+        for stream in [torch.cuda.default_stream(), torch.cuda.Stream()]:
+            for name, fn in imports.items():
+                with self.subTest(stream=stream, name=name):
+                    x = torch.zeros(1024, device="cuda")
+                    torch.cuda.synchronize()
+                    with torch.cuda.stream(stream):
+                        x += slow_torch_cuda_zero() + 7
+                        y = fn(x)
+                    self.assertTrue(mx.array_equal(mx.array(y), mx.full((1024,), 7.0)))
+
+    @unittest.skipUnless(has_torch_cuda, "PyTorch CUDA is required")
+    def test_torch_cuda_dlpack_import_alive_during_mlx_work(self):
+        x = torch.full((1 << 20,), 5.0, device="cuda")
+        ref = weakref.ref(x)
+        y = mx.random.normal((4096, 4096))
+        for _ in range(100):
+            y = mx.tanh(y @ y)
+        z = mx.asarray(x) + y[0, 0] * 0
+        mx.async_eval(z)
+        del x, y
+        for _ in range(4):
+            torch.full((1 << 20,), -1.0, device="cuda")
+        self.assertTrue(mx.all(z == 5).item())
+
+        # The main thread releases the tensor after the work completes.
+        del z
+        mx.synchronize()
+        for _ in range(1000):
+            if ref() is None:
+                break
+            time.sleep(0.001)
+        self.assertIsNone(ref())
+
+    @unittest.skipUnless(has_torch_cuda, "PyTorch CUDA is required")
+    def test_torch_cuda_dlpack_export(self):
+        a = mx.random.normal((64, 128))
+        t = torch.from_dlpack(a)
+        self.assertEqual(t.device.type, "cuda")
+        self.assertEqual(t.tolist(), a.tolist())
+        view = torch.from_dlpack(a[2:, ::3])
+        self.assertEqual(view.tolist(), a[2:, ::3].tolist())
+
+        # All small and CPU arrays are in managed memory.
+        for a in [mx.array(2.0), mx.array([1, 2]), mx.arange(9000, stream=mx.cpu)]:
+            t = torch.from_dlpack(a)
+            self.assertEqual(t.device.type, "cuda")
+            self.assertEqual((t + 1).tolist(), (a + 1).tolist())
+
+        a = mx.arange(8192)
+        t = torch.from_dlpack(a)
+        self.assertEqual(t.data_ptr(), torch.from_dlpack(a).data_ptr())
+        self.assertNotEqual(t.data_ptr(), torch.from_dlpack(a, copy=True).data_ptr())
+
+    @unittest.skipUnless(has_torch_cuda, "PyTorch CUDA is required")
+    def test_torch_cuda_dlpack_export_not_reused_during_torch_work(self):
+        # torch frees the tensor before its queued read runs. MLX must not write
+        # to the buffer before that read.
+        for stream in [torch.cuda.default_stream(), torch.cuda.Stream()]:
+            for shape in [(), (1024,), (1 << 20,)]:
+                for donate in [False, True]:
+                    with self.subTest(stream=stream, shape=shape, donate=donate):
+                        mx.synchronize()
+                        mx.clear_cache()
+                        a = mx.random.uniform(shape=shape) * 0 + 5
+                        mx.eval(a)
+                        with torch.cuda.stream(stream):
+                            t = torch.from_dlpack(a)
+                            out = slow_torch_cuda_zero() + t
+                            del t
+                            if donate:
+                                b = a + 2
+                                del a
+                            else:
+                                del a
+                                b = [mx.full(shape, -1.0) for _ in range(4)]
+                            mx.eval(b)
+                            self.assertEqual(out.unique().tolist(), [5.0])
 
     @unittest.skipUnless(has_torch_mps, "PyTorch MPS is required")
     def test_torch_mps_dlpack_import(self):
