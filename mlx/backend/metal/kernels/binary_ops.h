@@ -68,6 +68,10 @@ struct Remainder {
     if (r != 0 && (r < 0 != y < 0)) {
       r += y;
     }
+    // A zero result takes the sign of the divisor
+    if (r == 0) {
+      r = static_cast<T>(y < 0 ? -0.0f : 0.0f);
+    }
     return r;
   }
   template <>

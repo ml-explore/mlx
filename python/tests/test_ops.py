@@ -457,6 +457,18 @@ class TestOps(mlx_tests.MLXTestCase):
                 self.assertEqual(result.tolist(), expected.tolist())
                 self.assertEqual(result.dtype, dtype)
 
+    def test_remainder_zero_sign(self):
+        # A zero result takes the sign of the divisor, as in Python
+        for dtype in [mx.float16, mx.bfloat16, mx.float32]:
+            # Long enough to go through both the vector and the scalar paths
+            x = mx.array([-0.0, 0.0, -4.0, 4.0] * 9, dtype=dtype)
+            for divisor in [2.0, -2.0]:
+                y = mx.full(x.shape, divisor, dtype=dtype)
+                expected = [divisor < 0] * x.size
+                for result in [x % y, x % divisor, mx.divmod(x, y)[1]]:
+                    self.assertEqual(result.tolist(), [0.0] * x.size)
+                    self.assertEqual(mx.signbit(result).tolist(), expected)
+
     def test_remainder(self):
         # Complex is not supported and has to say so rather than quietly
         # computing a componentwise remainder, which no other library defines

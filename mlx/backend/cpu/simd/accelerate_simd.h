@@ -281,6 +281,12 @@ Simd<T, N> remainder(Simd<T, N> a, Simd<T, N> b) {
     auto mask = r != 0 && (r < 0 != b < 0);
     r = select(mask, r + b, r);
   }
+  if constexpr (!std::is_integral_v<T> && !is_complex<T>) {
+    // A zero result takes the sign of the divisor, as in Python
+    auto zero =
+        select(b < Simd<T, N>(0), Simd<T, N>(T(-0.0f)), Simd<T, N>(T(0.0f)));
+    r = select(r == Simd<T, N>(0), zero, r);
+  }
   return r;
 }
 

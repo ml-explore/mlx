@@ -284,6 +284,12 @@ Simd<T, 1> remainder(Simd<T, 1> a_, Simd<T, 1> b_) {
       r += b;
     }
   }
+  if constexpr (!std::is_integral_v<T> && !is_complex<T>) {
+    // A zero result takes the sign of the divisor, as in Python
+    if (r == 0) {
+      r = T(b < 0 ? -0.0f : 0.0f);
+    }
+  }
   return r;
 }
 
