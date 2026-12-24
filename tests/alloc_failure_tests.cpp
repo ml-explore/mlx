@@ -725,14 +725,15 @@ TEST_CASE(
     fail_completed_handler_repeats = 1;
     CHECK(completed_handler_failed);
 
-    std::weak_ptr<array::Data> weak_r = r.data_shared_ptr();
+    const size_t active = get_active_memory();
     r = array(0.0f);
-    // The uncommitted command buffer must still retain the unused sibling `r`.
-    CHECK_FALSE(weak_r.expired());
+    // The uncommitted command buffer must still hold the buffer of the unused
+    // sibling `r`.
+    CHECK_GE(get_active_memory(), active);
 
     CHECK_EQ(sum(q).item<float>(), 64.0f * 64.0f * 2.0f);
     synchronize();
-    CHECK(weak_r.expired());
+    CHECK_LT(get_active_memory(), active);
   }
 
   // 2. MLX-owned retained buffers are freed before commit()'s completion

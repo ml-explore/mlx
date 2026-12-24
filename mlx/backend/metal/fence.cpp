@@ -89,6 +89,10 @@ uint32_t Fence::update(Stream stream, const array& x, bool cross_device) {
   auto& f = *static_cast<FenceImpl*>(fence_.get());
   f.count++;
 
+  if (stream.device == Device::gpu) {
+    metal::get_command_encoder(stream).share_array(x);
+  }
+
   if (!f.use_fast) {
     f.event->set_value(f.count);
     f.event->signal(stream);
@@ -131,8 +135,11 @@ uint32_t Fence::update(Stream stream, const array& x, bool cross_device) {
   compute_encoder.set_bytes(f.count, 1);
   compute_encoder.dispatch_threads(kernel_dims, kernel_dims);
 
+  // Unlike an event, the kernel does not wait for earlier command buffers, so
+  // hold the data to stop the other stream from writing to it.
   compute_encoder.get_command_buffer()->addCompletedHandler(
-      [fence_ = fence_](MTL::CommandBuffer* cbuf) {});
+      [fence_ = fence_, data = x.data_shared_ptr()](MTL::CommandBuffer* cbuf) {
+      });
   return f.count;
 }
 

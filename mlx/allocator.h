@@ -23,6 +23,10 @@ class CommandEncoder;
 allocator::Data malloc_async(size_t size, CommandEncoder& encoder);
 } // namespace mlx::core::cu
 
+namespace mlx::core::metal {
+class CommandEncoder;
+}
+
 namespace mlx::core::allocator {
 
 // Simple wrapper around buffer pointers
@@ -93,7 +97,7 @@ using Deleter = std::function<void(Buffer)>;
 // The allocator owns data from malloc
 class Data {
  public:
-  Data(Buffer buffer, Deleter d) : buffer_(buffer), deleter_(std::move(d)) {}
+  Data(Buffer buffer, Deleter d) : Data(buffer, std::move(d), false) {}
   Data(const Data& other) = delete;
   Data& operator=(const Data& other) = delete;
   Data(Data&& other) noexcept
@@ -101,10 +105,10 @@ class Data {
         deleter_(std::exchange(other.deleter_, nullptr)),
         owned_(std::exchange(other.owned_, false)) {}
   ~Data() {
-    if (owned_) {
-      allocator().free(buffer_);
-    } else if (deleter_) {
+    if (deleter_) {
       deleter_(buffer_);
+    } else if (owned_) {
+      allocator().free(buffer_);
     }
   }
 
@@ -123,8 +127,11 @@ class Data {
   bool owned_{false};
 
   explicit Data(Buffer buffer) : buffer_(buffer), owned_(true) {}
+  Data(Buffer buffer, Deleter d, bool owned)
+      : buffer_(buffer), deleter_(std::move(d)), owned_(owned) {}
   friend Data malloc(size_t size);
   friend Data cu::malloc_async(size_t size, cu::CommandEncoder& encoder);
+  friend class metal::CommandEncoder;
 };
 
 inline Data malloc(size_t size) {
