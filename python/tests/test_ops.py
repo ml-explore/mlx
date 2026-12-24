@@ -274,6 +274,30 @@ class TestOps(mlx_tests.MLXTestCase):
                 for y in [True, -1, 1, -1.0, 1.0]:
                     self.assertEqual(npop(x, y).item(), mlxop(x, y).item())
 
+    def test_mlx_array_protocol_binary(self):
+        class ArrayLike:
+            def __init__(self, x):
+                self.x = x
+
+            def __mlx_array__(self):
+                return self.x
+
+        x = mx.array([1.0, 2.0], mx.float16)
+        a = ArrayLike(x)
+        y = mx.array([3.0, 4.0], mx.float16)
+
+        for args, expected in [
+            ((a, 1.0), [2.0, 3.0]),
+            ((1.0, a), [2.0, 3.0]),
+            ((a, y), [4.0, 6.0]),
+            ((y, a), [4.0, 6.0]),
+            ((a, a), [2.0, 4.0]),
+        ]:
+            out = mx.add(*args)
+            # A Python scalar must not change the dtype of the array
+            self.assertEqual(out.dtype, mx.float16)
+            self.assertEqual(out.tolist(), expected)
+
     def test_add(self):
         x = mx.array(1)
         y = mx.array(1)
