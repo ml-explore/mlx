@@ -280,7 +280,7 @@ class TestMetalStreamReuse(mlx_tests.MLXTestCase):
         weight = mx.eye(1024)
         mx.eval(weight)
         expected = np.arange(1024 * 1024, dtype=np.float32).reshape(1024, 1024) * 2
-        with mx.config.scoped_update(MLX_MAX_OPS_PER_BUFFER=1):
+        with mx.config.scoped_update(MLX_MAX_OPS_PER_BUFFER=1, MLX_METAL_FAST_SYNCH=0):
             with mx.stream(first):
                 source = (
                     mx.arange(1024 * 1024, dtype=mx.float32).reshape(1024, 1024) * 2
