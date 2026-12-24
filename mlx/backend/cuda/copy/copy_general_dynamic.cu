@@ -4,8 +4,6 @@
 
 #include <cooperative_groups.h>
 
-#include <algorithm>
-
 namespace mlx::core {
 
 namespace cu {
@@ -72,11 +70,12 @@ void copy_general_dynamic(
     return;
   }
 
-  // Split the linear grid only when it exceeds the x dimension limit.
-  uint32_t block_dim = std::min<size_t>(size, 1024);
-  size_t num_blocks = cuda::ceil_div(size, block_dim);
-  uint32_t grid_y = cuda::ceil_div(num_blocks, INT32_MAX);
-  dim3 grid_dim(cuda::ceil_div(num_blocks, grid_y), grid_y);
+  auto [num_blocks, block_dims] =
+      get_launch_args(size, shape, strides_out, size > INT32_MAX);
+  if (num_blocks.y > 65535) {
+    num_blocks.z = cuda::ceil_div(num_blocks.y, 65535);
+    num_blocks.y = cuda::ceil_div(num_blocks.y, num_blocks.z);
+  }
 
   dispatch_all_types(in.dtype(), [&](auto in_type_tag) {
     dispatch_all_types(out.dtype(), [&](auto out_type_tag) {
@@ -97,8 +96,8 @@ void copy_general_dynamic(
                         OutType,
                         IdxT,
                         dims_constant()>,
-                    grid_dim,
-                    block_dim,
+                    num_blocks,
+                    block_dims,
                     in_ptr,
                     out_ptr,
                     static_cast<IdxT>(size),
@@ -111,8 +110,8 @@ void copy_general_dynamic(
             } else { // ndim >= 4
               encoder.add_kernel_node(
                   cu::copy_gg_dynamic<InType, OutType, IdxT>,
-                  grid_dim,
-                  block_dim,
+                  num_blocks,
+                  block_dims,
                   in_ptr,
                   out_ptr,
                   static_cast<IdxT>(size),
