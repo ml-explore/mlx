@@ -40,9 +40,8 @@ bool use_nax_split(const array& q) {
       (env::enable_tf32() || q.dtype() != float32);
 }
 
-// Queries of up to 8 tokens whose heads sharing a KV head stack to more than
-// the vector kernels' rows, or multi-token queries with at least 16 stacked
-// rows and enough total KV tokens to amortize the 2-pass split + reduce.
+// Short queries (qL <= 8) routed to sdpa_split: above max_vector_rows, or
+// multi-token queries with 16-32 rows and at least 1024 total KV tokens.
 bool use_split(
     const array& q,
     const array& k,

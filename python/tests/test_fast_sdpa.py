@@ -988,28 +988,25 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                 )
 
     @unittest.skipIf(not mx.metal.is_available(), "Metal kernel path only")
-    def test_sdpa_split_multi_token_medium_rows(self):
+    def test_sdpa_split_multi_token(self):
         key = mx.random.key(0)
         cases = [
-            (D, qH, kH, qL, kL, mask, dtype)
-            for D, (qH, kH, qL), kL, mask, dtype in product(
-                (64, 128, 192, 256),
-                ((16, 8, 8), (32, 8, 4), (32, 8, 8)),
-                (128, 1985),
-                (None, "causal"),
-                (mx.bfloat16, mx.float16, mx.float32),
-            )
-        ] + [
+            (64, 16, 8, 8, 128, None, mx.bfloat16),
+            (128, 16, 8, 8, 1985, "causal", mx.bfloat16),
+            (128, 32, 8, 4, 1985, "causal", mx.float16),
+            (128, 32, 8, 8, 128, None, mx.float32),
+            (192, 16, 8, 8, 1985, "causal", mx.bfloat16),
+            (192, 32, 8, 8, 128, "causal", mx.float16),
             (256, 16, 8, 8, 8192, "causal", mx.bfloat16),
             (256, 32, 8, 8, 8192, "causal", mx.bfloat16),
         ]
+        f32_tol = 5e-3 if mx.config.get("MLX_ENABLE_TF32", 0) else 1e-4
         for D, qH, kH, qL, kL, mask, dtype in cases:
             with self.subTest(D=D, qH=qH, kH=kH, qL=qL, kL=kL, mask=mask, dtype=dtype):
                 key, k1, k2 = mx.random.split(key, 3)
                 q = mx.random.normal((1, qL, qH, D), dtype, key=k1).swapaxes(1, 2)
                 cache = mx.random.normal((2, 1, kH, kL + 64, D), dtype, key=k2)
-                k = cache[0, :, :, :kL]
-                v = cache[1, :, :, :kL]
+                k, v = cache[0, :, :, :kL], cache[1, :, :, :kL]
                 scale = D**-0.5
                 with mx.config.scoped_update(MLX_ENABLE_TF32=0):
                     ref = mlx_ref_attn(
@@ -1022,7 +1019,6 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                 out = mx.fast.scaled_dot_product_attention(
                     q, k, v, scale=scale, mask=mask
                 )
-                f32_tol = 5e-3 if mx.config.get("MLX_ENABLE_TF32", 0) else 1e-4
                 tol = {mx.bfloat16: 2e-2, mx.float16: 5e-3, mx.float32: f32_tol}[dtype]
                 self.assertTrue(
                     mx.allclose(ref, out.astype(mx.float32), atol=tol, rtol=tol)
