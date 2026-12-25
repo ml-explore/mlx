@@ -1638,6 +1638,39 @@ class TestOps(mlx_tests.MLXTestCase):
         a = mx.array([np.nan])
         self.assertListEqual(mx.isclose(a, a, equal_nan=True).tolist(), [True])
 
+    def test_isin(self):
+        a = mx.array([[1, 2], [3, 4]])
+        test_elements = mx.array([1, 4, 5])
+        self.assertEqual(
+            mx.isin(a, test_elements).tolist(), [[True, False], [False, True]]
+        )
+        self.assertEqual(
+            mx.isin(a, test_elements, invert=True).tolist(),
+            [[False, True], [True, False]],
+        )
+
+        # test_elements is flattened before the comparison
+        self.assertEqual(
+            mx.isin(a, mx.array([[2], [3]])).tolist(), [[False, True], [True, False]]
+        )
+
+        # an empty test set matches nothing
+        self.assertEqual(
+            mx.isin(a, mx.array([])).tolist(), [[False, False], [False, False]]
+        )
+
+        # matches numpy, including broadcasting over the shape of the first argument
+        for el, te in [
+            (np.arange(10), np.array([2, 3, 7, 11])),
+            (np.array([1.5, 2.5, 3.5]), np.array([2.5, 4.5])),
+            (np.array(3), np.array([1, 2, 3])),
+        ]:
+            for invert in (False, True):
+                self.assertEqual(
+                    mx.isin(mx.array(el), mx.array(te), invert=invert).tolist(),
+                    np.isin(el, te, invert=invert).tolist(),
+                )
+
     def test_all(self):
         a = mx.array([[True, False], [True, True]])
 
@@ -2665,6 +2698,19 @@ class TestOps(mlx_tests.MLXTestCase):
 
         with self.assertRaises(ValueError):
             mx.softmax(mx.array(1.0), axis=-1)
+
+    def test_softmax_integer(self):
+        a = [[1, 2], [3, 4]]
+        for dtype in (mx.uint8, mx.int32):
+            for axis in (None, 0, 1):
+                out = mx.softmax(mx.array(a, dtype), axis=axis)
+                expected = mx.softmax(mx.array(a, mx.float32), axis=axis)
+                self.assertEqual(out.dtype, mx.float32)
+                self.assertTrue(mx.allclose(out, expected))
+
+                empty = mx.softmax(mx.zeros((2, 0), dtype), axis=axis)
+                self.assertEqual(empty.dtype, mx.float32)
+                self.assertEqual(empty.shape, (2, 0))
 
     def test_concatenate(self):
         a_npy = np.random.randn(32, 32, 32)
@@ -4975,6 +5021,22 @@ class TestOps(mlx_tests.MLXTestCase):
             expected = mx.arange(64).reshape(8, 8)
             expected[i : i + 2, j : j + 2] = update
             self.assertTrue(mx.array_equal(out, expected))
+
+    def test_dynamic_slice_update_partial(self):
+        x = mx.full((32, 1025), -1)
+        row = mx.arange(1025).reshape(1, 1025)
+        out = mx.slice_update(x, row, mx.array([17]), (0,))
+        expected = np.full(x.shape, -1, dtype=np.int32)
+        expected[17] = np.arange(1025)
+        np.testing.assert_array_equal(np.asarray(out), expected)
+
+        x = mx.full((4, 6, 8, 48), -1)
+        values = mx.arange(3 * 5 * 37).reshape(3, 5, 37)
+        update = mx.broadcast_to(values, (2, 3, 5, 37))
+        out = mx.slice_update(x, update, mx.array([1, 2, 1, 3]), (0, 1, 2, 3))
+        expected = np.full(x.shape, -1, dtype=np.int32)
+        expected[1:3, 2:5, 1:6, 3:40] = np.arange(3 * 5 * 37).reshape(3, 5, 37)
+        np.testing.assert_array_equal(np.asarray(out), expected)
 
     def test_broadcast_arrays(self):
         a = mx.array(1)

@@ -71,12 +71,13 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
     throw std::runtime_error(msg.str());
   }
 
-  out.set_data(allocator::malloc(out.nbytes()));
+  auto& s = stream();
+  auto& compute_encoder = metal::get_command_encoder(s);
+  out.set_data(compute_encoder.malloc(out.nbytes()));
   if (out.size() == 0) {
     return;
   }
 
-  auto& s = stream();
   auto& d = metal::device(s.device);
 
   size_t slice_size = 1;
@@ -121,7 +122,6 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
       return kernel_source;
     });
 
-    auto& compute_encoder = metal::get_command_encoder(s);
     auto kernel = d.get_kernel(kernel_name, lib);
     compute_encoder.set_compute_pipeline_state(kernel);
 
@@ -174,7 +174,6 @@ void Gather::eval_gpu(const std::vector<array>& inputs, array& out) {
     return kernel_source;
   });
 
-  auto& compute_encoder = metal::get_command_encoder(s);
   auto kernel = d.get_kernel(kernel_name, lib);
   compute_encoder.set_compute_pipeline_state(kernel);
 
@@ -429,12 +428,13 @@ void GatherAxis::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto& src = inputs[0];
   auto& idx = inputs[1];
 
-  out.set_data(allocator::malloc(out.nbytes()));
+  auto& s = stream();
+  auto& compute_encoder = metal::get_command_encoder(s);
+  out.set_data(compute_encoder.malloc(out.nbytes()));
   if (out.size() == 0) {
     return;
   }
 
-  auto& s = stream();
   auto& d = metal::device(s.device);
 
   size_t ndim = src.ndim();
@@ -470,7 +470,6 @@ void GatherAxis::eval_gpu(const std::vector<array>& inputs, array& out) {
     return kernel_source;
   });
 
-  auto& compute_encoder = metal::get_command_encoder(s);
   auto kernel = d.get_kernel(kernel_name, lib);
   compute_encoder.set_compute_pipeline_state(kernel);
 

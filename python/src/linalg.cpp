@@ -11,6 +11,7 @@
 
 #include "mlx/linalg.h"
 #include "python/src/small_vector.h"
+#include "python/src/utils.h"
 
 namespace mx = mlx::core;
 namespace nb = nanobind;
@@ -327,6 +328,32 @@ void init_linalg(nb::module_& parent_module) {
               ``A = U @ diag(S) @ Vt``. If compute_uv is ``False`` returns singular values array ``S``.
       )pbdoc");
   m.def(
+      "svdvals",
+      [](const mx::array& a, mx::StreamOrDevice s) {
+        return mx::linalg::svd(a, /* compute_uv = */ false, s).at(0);
+      },
+      "a"_a,
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      nb::sig(
+          "def svdvals(a: array, *, stream: StreamOrDevice = None) -> array"),
+      R"pbdoc(
+        Compute the singular values of a matrix without the singular vectors.
+
+        This function supports arrays with at least 2 dimensions. When the input
+        has more than two dimensions, the singular values are computed for each
+        matrix in the last two dimensions of ``a``.
+
+        Args:
+            a (array): Input array.
+            stream (Stream, optional): Stream or device. Defaults to ``None``
+              in which case the default stream of the default device is used.
+
+        Returns:
+            array: The singular values of ``a`` in descending order, with shape
+            ``a.shape[:-2] + (min(a.shape[-2], a.shape[-1]),)``.
+      )pbdoc");
+  m.def(
       "inv",
       &mx::linalg::inv,
       "a"_a,
@@ -484,6 +511,9 @@ void init_linalg(nb::module_& parent_module) {
         singular-value decomposition. This function supports arrays with at least 2 dimensions.
         When the input has more than two dimensions, the inverse is computed for each
         matrix in the last two dimensions of ``a``.
+
+        Metal uses full ``float32`` precision even when TF32 is enabled.
+        Use ``stream=mx.cpu`` for ``float64``.
 
         Args:
             a (array): Input array.
@@ -906,6 +936,40 @@ void init_linalg(nb::module_& parent_module) {
 
         Returns:
             array: The sum of each selected diagonal.
+      )pbdoc");
+
+  m.def(
+      "matrix_rank",
+      [](const mx::array& a,
+         const std::optional<ScalarOrArray>& rtol,
+         mx::StreamOrDevice s) {
+        std::optional<mx::array> rtol_ = std::nullopt;
+        if (rtol) {
+          rtol_ = to_array(*rtol);
+        }
+        return mx::linalg::matrix_rank(a, rtol_, s);
+      },
+      nb::arg(),
+      nb::kw_only(),
+      "rtol"_a = nb::none(),
+      "stream"_a = nb::none(),
+      nb::sig(
+          "def matrix_rank(a: array, /, *, rtol: float | array | None = None, stream: StreamOrDevice = None) -> array"),
+      R"pbdoc(
+        Count the singular values of ``a`` above a relative tolerance.
+
+        The rank is the number of singular values greater than
+        ``rtol`` times the largest singular value of each matrix.
+
+        Args:
+            a (array): Input array with at least two dimensions.
+            rtol (float or array, optional): Relative tolerance. Must
+              broadcast against the batch shape of ``a``. Default:
+              ``max(M, N) * eps`` for an ``(M, N)`` matrix.
+            stream (Stream, optional): Stream or device.
+
+        Returns:
+            array: The rank of each matrix.
       )pbdoc");
 
   // Array API standard aliases (https://data-apis.org/array-api/latest/).

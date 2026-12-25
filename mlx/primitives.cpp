@@ -14,6 +14,7 @@
 #include "mlx/fft.h"
 #include "mlx/linalg.h"
 #include "mlx/ops.h"
+#include "mlx/ops_impl.h"
 #include "mlx/primitives.h"
 #include "mlx/utils.h"
 
@@ -1557,14 +1558,12 @@ std::vector<array> Convolution::vjp(
   auto group_transpose =
       [this](const array& x, int group_dim, int ax_a, int ax_b) {
         if (groups_ > 1) {
-          auto shape = x.shape();
           if (group_dim < 0) {
-            group_dim += shape.size();
+            group_dim += x.ndim();
           }
-          shape.insert(shape.begin() + group_dim, groups_);
-          shape[group_dim + 1] = shape[group_dim + 1] / groups_;
-          auto x_trans = swapaxes(
-              reshape(x, std::move(shape), stream()), ax_a, ax_b, stream());
+          // A reshape to the full shape would fix the batch size at trace time
+          auto x_split = unflatten(x, group_dim, {groups_, -1}, stream());
+          auto x_trans = swapaxes(x_split, ax_a, ax_b, stream());
           return flatten(x_trans, group_dim, group_dim + 1, stream());
         } else {
           return swapaxes(x, 0, -1, stream());
@@ -3289,7 +3288,11 @@ std::pair<std::vector<array>, std::vector<int>> Matmul::vmap(
   };
   auto a = maybe_move_ax(inputs[0], axes[0]);
   auto b = maybe_move_ax(inputs[1], axes[1]);
-  return {{matmul(a, b, stream())}, {0}};
+  return {{matmul(a, b, allow_tf32_, stream())}, {0}};
+}
+
+bool Matmul::is_equivalent(const Primitive& other) const {
+  return allow_tf32_ == static_cast<const Matmul&>(other).allow_tf32_;
 }
 
 std::vector<Shape> Matmul::output_shapes(const std::vector<array>& inputs) {
@@ -3733,6 +3736,8 @@ std::string quantization_mode_to_string(QuantizationMode mode) {
       return "mxfp4";
     case QuantizationMode::Mxfp8:
       return "mxfp8";
+    case QuantizationMode::Fp8:
+      return "fp8";
     case QuantizationMode::Nvfp4:
     default:
       return "nvfp4";
@@ -3750,6 +3755,8 @@ QuantizationMode string_to_quantization_mode(
     return QuantizationMode::Mxfp8;
   } else if (mode == "nvfp4") {
     return QuantizationMode::Nvfp4;
+  } else if (mode == "fp8") {
+    return QuantizationMode::Fp8;
   }
   std::string msg;
   if (!tag.empty()) {

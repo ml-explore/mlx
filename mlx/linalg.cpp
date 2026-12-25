@@ -6,6 +6,7 @@
 
 #include "mlx/backend/metal/metal.h"
 #include "mlx/linalg.h"
+#include "mlx/ops_impl.h"
 #include "mlx/primitives.h"
 #include "mlx/utils.h"
 
@@ -444,7 +445,9 @@ array cholesky(
 }
 
 array pinv(const array& a, StreamOrDevice s /* = {} */) {
-  check_cpu_stream(s, "[linalg::pinv]");
+  if (!metal::is_available()) {
+    check_cpu_stream(s, "[linalg::pinv]");
+  }
   check_float(a.dtype(), "[linalg::pinv]");
 
   if (a.ndim() < 2) {
@@ -494,7 +497,48 @@ array pinv(const array& a, StreamOrDevice s /* = {} */) {
   auto rS =
       where(greater(S, cutoff, s), reciprocal(S, s), array(0.0f, a.dtype()), s);
 
-  return matmul(multiply(V, rS, s), U, s);
+  return matmul(multiply(V, rS, s), U, /* allow_tf32 = */ false, s);
+}
+
+array matrix_rank(
+    const array& a,
+    const std::optional<array>& rtol /* = std::nullopt */,
+    StreamOrDevice s /* = {} */) {
+  check_float_or_complex(a.dtype(), "[linalg::matrix_rank]");
+
+  if (a.ndim() < 2) {
+    std::ostringstream msg;
+    msg << "[linalg::matrix_rank] Arrays must have >= 2 dimensions. Received "
+           "array with "
+        << a.ndim() << " dimensions.";
+    throw std::invalid_argument(msg.str());
+  }
+
+  // The cutoff below reduces over the singular values, which cannot run on an
+  // empty array. An empty matrix has no non-zero singular values, so its rank
+  // is zero, matching numpy.
+  if (a.shape(-2) == 0 || a.shape(-1) == 0) {
+    Shape out_shape(a.shape().begin(), a.shape().end() - 2);
+    return zeros(std::move(out_shape), int32, s);
+  }
+
+  auto sv = linalg::svd(a, /* compute_uv = */ false, s).at(0);
+  auto largest = max(sv, -1, /* keepdims = */ true, s);
+
+  array cutoff = [&]() {
+    if (rtol) {
+      // Broadcasts against the batch shape, so add the axis that the singular
+      // values were reduced over.
+      return multiply(
+          expand_dims(astype(*rtol, sv.dtype(), s), -1, s), largest, s);
+    }
+    auto eps = static_cast<double>(std::max(a.shape(-2), a.shape(-1))) *
+        finfo(sv.dtype()).eps;
+    return multiply(array(eps, sv.dtype()), largest, s);
+  }();
+
+  return sum(
+      astype(greater(sv, cutoff, s), int32, s), -1, /* keepdims = */ false, s);
 }
 
 array cholesky_inv(

@@ -853,6 +853,25 @@ class TestCompile(mlx_tests.MLXTestCase):
             self.assertEqual(actual.shape, expected.shape)
             self.assertTrue(mx.array_equal(actual, expected))
 
+    def test_shapeless_compile_grouped_conv_grad(self):
+        grad_fn = mx.grad(lambda x, w: mx.conv2d(x, w, groups=2).sum(), (0, 1))
+        trace_count = 0
+
+        def fun(x, w):
+            nonlocal trace_count
+            trace_count += 1
+            return grad_fn(x, w)
+
+        cfun = mx.compile(fun, shapeless=True)
+        w = mx.random.normal((4, 3, 3, 2))
+        # Only the batch size may change after the trace
+        for n in (2, 3, 0):
+            x = mx.random.normal((n, 5, 5, 4))
+            for actual, expected in zip(cfun(x, w), grad_fn(x, w)):
+                self.assertEqual(actual.shape, expected.shape)
+                self.assertTrue(mx.allclose(actual, expected, atol=1e-5))
+        self.assertEqual(trace_count, 1)
+
     def test_shapeless_compile_gather(self):
         x = mx.zeros((1, 1, 32))
 

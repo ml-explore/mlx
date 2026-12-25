@@ -15,9 +15,9 @@ void CustomKernel::eval_gpu(
     std::vector<array>& outputs) {
   // silence some warnings
   (void)is_precompiled_;
-  (void)shared_memory_;
 
   auto& s = stream();
+  auto& compute_encoder = metal::get_command_encoder(s);
 
   std::vector<array> copies;
 
@@ -26,7 +26,7 @@ void CustomKernel::eval_gpu(
       copies.emplace_back(init_value_.value(), out.dtype());
       fill_gpu(copies.back(), out, s);
     } else {
-      out.set_data(allocator::malloc(out.nbytes()));
+      out.set_data(compute_encoder.malloc(out.nbytes()));
     }
   }
 
@@ -52,7 +52,6 @@ void CustomKernel::eval_gpu(
   auto lib = d.get_library(
       lib_name, compile_options_, [this] { return metal::utils() + source_; });
   auto kernel = d.get_kernel(name_, lib);
-  auto& compute_encoder = metal::get_command_encoder(s);
   compute_encoder.set_compute_pipeline_state(kernel);
   int index = 0;
   for (int i = 0; i < checked_inputs.size(); i++) {
@@ -80,6 +79,13 @@ void CustomKernel::eval_gpu(
     compute_encoder.set_output_array(out, index);
     index++;
   }
+  for (const auto& bytes : struct_arguments_) {
+    compute_encoder.set_bytes(bytes.data(), bytes.size(), index);
+    index++;
+  }
+  if (shared_memory_ > 0) {
+    compute_encoder.set_threadgroup_memory_length(shared_memory_, 0);
+  }
 
   const auto [tx, ty, tz] = threadgroup_;
   auto tg_size = tx * ty * tz;
@@ -95,8 +101,14 @@ void CustomKernel::eval_gpu(
   const auto [gx, gy, gz] = grid_;
   MTL::Size group_dims =
       MTL::Size(std::min(tx, gx), std::min(ty, gy), std::min(tz, gz));
-  MTL::Size grid_dims = MTL::Size(gx, gy, gz);
-  compute_encoder.dispatch_threads(grid_dims, group_dims);
+  if (tx > 0 && ty > 0 && tz > 0 && gx >= tx && gy >= ty && gz >= tz &&
+      gx % tx == 0 && gy % ty == 0 && gz % tz == 0) {
+    MTL::Size grid_dims = MTL::Size(gx / tx, gy / ty, gz / tz);
+    compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
+  } else {
+    MTL::Size grid_dims = MTL::Size(gx, gy, gz);
+    compute_encoder.dispatch_threads(grid_dims, group_dims);
+  }
 
   compute_encoder.add_temporaries(std::move(copies));
 }

@@ -150,7 +150,12 @@ CustomKernelFunction cuda_kernel(
                  template_args = {},
              std::optional<float> init_value = std::nullopt,
              bool verbose = false,
+             const std::vector<std::string>& struct_arguments = {},
              StreamOrDevice s_ = {}) {
+    if (!struct_arguments.empty()) {
+      throw std::invalid_argument(
+          "[cuda_kernel] struct arguments are not yet supported on CUDA.");
+    }
     if (inputs.size() != input_names.size()) {
       std::ostringstream msg;
       msg << "[custom_kernel] Expected `inputs` to have size "

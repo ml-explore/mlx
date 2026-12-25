@@ -21,12 +21,14 @@ Linear Algebra
     diagonal
     qr
     svd
+    svdvals
     eigvals
     eig
     eigvalsh
     eigh
     lu
     lu_factor
+    matrix_rank
     pinv
     slogdet
     solve

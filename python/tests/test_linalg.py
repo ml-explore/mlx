@@ -492,6 +492,46 @@ class TestLinalg(mlx_tests.MLXTestCase):
             self.assertEqual(U_c64.dtype, mx.complex64)
             self.assertEqual(Vt_c64.dtype, mx.complex64)
 
+    def test_svdvals(self):
+        # svd is CPU-only on some backends (e.g. CUDA), so run on the CPU stream,
+        # like test_svd_decomposition. Full rank with well-separated singular
+        # values: a rank-deficient matrix has a ~0 singular value whose rounding
+        # differs across SVD backends.
+        with mx.stream(mx.cpu):
+            A = mx.array([[3, 1, 1], [1, 3, 1], [1, 1, 3], [2, 0, 1]], dtype=mx.float32)
+
+            # svdvals returns the same singular values as svd(compute_uv=False)
+            self.assertTrue(
+                mx.allclose(
+                    mx.linalg.svdvals(A),
+                    mx.linalg.svd(A, compute_uv=False),
+                    rtol=1e-5,
+                    atol=1e-7,
+                )
+            )
+
+            # and matches numpy
+            self.assertTrue(
+                mx.allclose(
+                    mx.linalg.svdvals(A),
+                    mx.array(np.linalg.svd(np.array(A), compute_uv=False)),
+                    rtol=1e-5,
+                    atol=1e-6,
+                )
+            )
+
+            # batched input: one set of singular values per matrix
+            AB = mx.stack([A, A + 10.0])
+            self.assertEqual(mx.linalg.svdvals(AB).shape, (2, 3))
+            self.assertTrue(
+                mx.allclose(
+                    mx.linalg.svdvals(AB),
+                    mx.linalg.svd(AB, compute_uv=False),
+                    rtol=1e-5,
+                    atol=1e-7,
+                )
+            )
+
     @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
     def test_svd_metal(self):
         def check(a, *, rtol=0, atol=None):
@@ -776,6 +816,16 @@ class TestLinalg(mlx_tests.MLXTestCase):
             A_plus = mx.linalg.pinv(mx.array(A_np), stream=mx.cpu)
             mx.eval(A_plus)
             self.assertEqual(A_plus.shape, np.linalg.pinv(A_np).shape)
+
+    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
+    def test_pseudo_inverse_metal(self):
+        a = mx.array([[[1, 2, 3], [4, 5, 6]], [[1, 2, 3], [2, 4, 6]]], mx.float32)
+        with mx.stream(mx.gpu), mx.config.scoped_update(MLX_ENABLE_TF32=1):
+            for x in (a, mx.swapaxes(a, -1, -2), mx.zeros((2, 0, 3))):
+                expected = np.linalg.pinv(np.asarray(x))
+                assert_allclose(mx.linalg.pinv(x), expected, atol=1e-5)
+                assert_allclose(mx.vmap(mx.linalg.pinv)(x), expected, atol=1e-5)
+            self.assertEqual(mx.config.get("MLX_ENABLE_TF32", 0), 1)
 
     def test_cholesky_inv(self):
         mx.random.seed(7)
@@ -1569,6 +1619,60 @@ class TestLinalg(mlx_tests.MLXTestCase):
         # Error: a and n are positional-only
         with self.assertRaises(TypeError):
             mx.linalg.matrix_power(a, n=2)
+
+    @unittest.skipIf(mx.cuda.is_available(), "svd is not supported on CUDA")
+    def test_matrix_rank(self):
+        # Full rank, rank deficient, zero, non-square and batched.
+        cases = [
+            [[1.0, 0.0], [0.0, 1.0]],
+            [[1.0, 2.0], [2.0, 4.0]],
+            [[0.0, 0.0], [0.0, 0.0]],
+            [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]],
+            [[1.0, 2.0, 3.0], [2.0, 4.0, 6.0]],
+            [[[1.0, 0.0], [0.0, 1.0]], [[1.0, 1.0], [1.0, 1.0]]],
+        ]
+        for c in cases:
+            a_np = np.array(c, dtype=np.float32)
+            out_mx = mx.linalg.matrix_rank(mx.array(a_np))
+            out_np = np.linalg.matrix_rank(a_np)
+            self.assertEqual(out_mx.dtype, mx.int32)
+            self.assertEqual(out_mx.shape, tuple(a_np.shape[:-2]))
+            self.assertTrue(np.array_equal(np.array(out_mx), out_np))
+
+        # An explicit float rtol drops the small singular value.
+        a_np = np.array([[1.0, 0.0], [0.0, 1e-4]], dtype=np.float32)
+        a = mx.array(a_np)
+        self.assertEqual(mx.linalg.matrix_rank(a).item(), 2)
+        self.assertEqual(mx.linalg.matrix_rank(a, rtol=1e-2).item(), 1)
+        self.assertTrue(
+            np.array_equal(
+                np.array(mx.linalg.matrix_rank(a, rtol=1e-2)),
+                np.linalg.matrix_rank(a_np, tol=1e-2 * np.linalg.svd(a_np)[1].max()),
+            )
+        )
+
+        # An rtol array broadcasts against the batch shape.
+        batch = mx.array(
+            np.array(
+                [[[1.0, 0.0], [0.0, 1e-4]], [[1.0, 0.0], [0.0, 1e-4]]],
+                dtype=np.float32,
+            )
+        )
+        out = mx.linalg.matrix_rank(batch, rtol=mx.array([1e-2, 1e-6]))
+        self.assertEqual(out.shape, (2,))
+        self.assertTrue(np.array_equal(np.array(out), np.array([1, 2])))
+
+        # An empty matrix has rank zero, as in numpy.
+        for shape in [(0, 3), (3, 0), (0, 0), (2, 0, 3)]:
+            a_np = np.zeros(shape, dtype=np.float32)
+            out_mx = mx.linalg.matrix_rank(mx.zeros(shape))
+            self.assertEqual(out_mx.dtype, mx.int32)
+            self.assertTrue(
+                np.array_equal(np.array(out_mx), np.linalg.matrix_rank(a_np))
+            )
+
+        with self.assertRaises(ValueError):
+            mx.linalg.matrix_rank(mx.array([1.0, 2.0]))
 
 
 if __name__ == "__main__":
