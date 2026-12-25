@@ -329,7 +329,9 @@ svd(const array& a, bool compute_uv, StreamOrDevice s /* = {} */) {
 }
 
 array inv_impl(const array& a, bool tri, bool upper, StreamOrDevice s) {
-  check_cpu_stream(s, "[linalg::inv]");
+  if (!tri || !metal::is_available()) {
+    check_cpu_stream(s, "[linalg::inv]");
+  }
   check_float(a.dtype(), "[linalg::inv]");
 
   if (a.ndim() < 2) {

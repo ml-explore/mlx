@@ -6,6 +6,7 @@
 #include "mlx/backend/gpu/copy.h"
 #include "mlx/backend/metal/kernels/qr.h"
 #include "mlx/backend/metal/kernels/svd.h"
+#include "mlx/backend/metal/kernels/tri_inv.h"
 #include "mlx/backend/metal/utils.h"
 #include "mlx/primitives.h"
 
@@ -414,6 +415,62 @@ void SVD::eval_gpu(
     }
   }
   enc.barrier();
+}
+
+void Inverse::eval_gpu(const std::vector<array>& inputs, array& out) {
+  if (!tri_) {
+    throw std::runtime_error("[Inverse::eval_gpu] Metal inversion NYI.");
+  }
+  auto& s = stream();
+  auto& d = metal::device(s.device);
+  auto& enc = metal::get_command_encoder(s);
+  out.set_data(enc.malloc(out.nbytes()));
+  if (out.size() == 0) {
+    return;
+  }
+
+  array a = inputs[0];
+  if (!a.flags().row_contiguous) {
+    a = contiguous_copy_gpu(a, s);
+    enc.add_temporary(a);
+  }
+
+  using mlx::tri_inv::block;
+  const int n = a.shape(-1);
+  const size_t batch = a.size() / n / n;
+  const size_t tiles = ceildiv(n, block);
+  auto dispatch = [&](auto kernel, size_t cols, size_t rows) {
+    enc.set_compute_pipeline_state(kernel);
+    for (size_t base = 0; base < batch; base += UINT32_MAX) {
+      const size_t count = std::min<size_t>(batch - base, UINT32_MAX);
+      const size_t offset = base * n * n * sizeof(float);
+      enc.set_input_array(a, 0, offset);
+      enc.set_output_array(out, 1, offset);
+      enc.dispatch_threadgroups({cols, rows, count}, {block, 1, 1});
+    }
+  };
+
+  enc.set_bytes(n, 2);
+  enc.set_bytes(upper_, 3);
+  dispatch(d.get_kernel("tri_inv_solve"), tiles, tiles);
+  if (tiles == 1) {
+    return;
+  }
+
+  // Use smaller tiles when even the last merge has few SIMD groups.
+  const bool small = tiles <= block;
+  const int width = small ? tri_inv::small_tile : block;
+  auto left = d.get_kernel(small ? "tri_inv_left_small" : "tri_inv_left");
+  auto right = d.get_kernel(small ? "tri_inv_right_small" : "tri_inv_right");
+  // Merge adjacent diagonal inverses in parallel, doubling their size.
+  for (int k = block; k < n; k *= 2) {
+    enc.set_bytes(k, 4);
+    const size_t cols = k / width;
+    const size_t rows = ceildiv(n, 2 * k) * cols;
+    dispatch(right, cols, rows);
+    dispatch(left, cols, rows);
+  }
+  dispatch(d.get_kernel("tri_inv_finish"), tiles, tiles);
 }
 
 void Cholesky::eval_gpu(const std::vector<array>& inputs, array& out) {

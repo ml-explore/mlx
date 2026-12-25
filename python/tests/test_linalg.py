@@ -745,6 +745,60 @@ class TestLinalg(mlx_tests.MLXTestCase):
         self.assertTrue(mx.all(y1 == mx.triu(y1)))
         self.assertTrue(mx.all(y2 == mx.tril(y2)))
 
+    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
+    def test_tri_inverse_metal(self):
+        shapes = [(0, 0), (2, 0, 0), (0, 3, 3)]
+        shapes += [(2, n, n) for n in (1, 3, 31, 32, 33, 128, 129, 173, 256, 257)]
+        for shape in shapes:
+            n = shape[-1]
+            a = mx.eye(n) + 0.05 * mx.random.normal(shape)
+            a = mx.where(mx.tri(n), a, mx.nan)
+            for upper, x in ((False, a), (True, a.swapaxes(-1, -2))):
+                tri = np.triu if upper else np.tril
+                out = mx.linalg.tri_inv(x, upper=upper, stream=mx.gpu)
+                ref = np.linalg.inv(tri(x).astype(np.float64))
+                assert_allclose(out, ref, rtol=1e-5, atol=1e-6)
+                np.testing.assert_array_equal(out, tri(out))
+
+        # Exercise subnormal inputs and outputs across a block boundary.
+        a = np.eye(33, dtype=np.float32)
+        a[-1, :2] = 1
+        a[:, :2] *= [2.0**-127, 2.0**127]
+        out = mx.linalg.tri_inv(mx.array(a), stream=mx.gpu)
+        assert_allclose(a.astype(np.float64) @ np.asarray(out), np.eye(33), atol=1e-6)
+
+        # Two terms of magnitude 2^128 cancel in the block product.
+        a = np.eye(128, dtype=np.float32)
+        a[np.arange(65, 128), np.arange(64, 127)] = 4
+        a[64, 0], a[65, 0] = 4, 16
+        out = mx.linalg.tri_inv(mx.array(a), stream=mx.gpu)
+        np.testing.assert_array_equal(
+            a.astype(np.float64) @ np.asarray(out), np.eye(128)
+        )
+
+        with self.assertRaises(ValueError):
+            mx.linalg.inv(mx.eye(2), stream=mx.gpu)
+
+    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
+    def test_tri_inverse_metal_underflow(self):
+        for n in (2, 33, 129, 1025):
+            a = np.stack([np.eye(n, dtype=np.float32)] * 2)
+            # The product tiny * 0.5 must survive until division by tiny.
+            a[0, 0, 0] = 2
+            a[0, -1, 0] = a[0, -1, -1] = np.finfo(np.float32).tiny
+            # Scaling the last row by a full 2^24 would overflow.
+            a[1, 0, 0] = 2.0**90
+            a[1, -1, 0] = 2.0**104
+            a[1, -1, -1] = 2.0**-101
+            for upper, x in ((False, a), (True, a[:, ::-1, ::-1].copy())):
+                out = mx.linalg.tri_inv(mx.array(x), upper=upper, stream=mx.gpu)
+                inv = np.asarray(out, dtype=np.float64)
+                entry = inv[:, 0, -1] if upper else inv[:, -1, 0]
+                assert_allclose(entry, [-0.5, -(2.0**115)])
+                eye = np.broadcast_to(np.eye(n), x.shape)
+                assert_allclose(x @ inv, eye, atol=1e-6)
+                assert_allclose(inv @ x, eye, atol=1e-6)
+
     def test_cholesky(self):
         sqrtA = mx.array(
             [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0], [7.0, 8.0, 9.0]], dtype=mx.float32
