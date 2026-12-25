@@ -13,6 +13,8 @@
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
 
+#include <algorithm>
+
 namespace mlx::core {
 
 namespace cu {
@@ -36,6 +38,7 @@ struct AttnParams {
   int64_t K_strides[3];
   int64_t V_strides[3];
   int64_t O_strides[3];
+  int64_t M_strides[4];
 };
 
 template <typename T, bool do_causal, int D>
@@ -45,6 +48,7 @@ __global__ void kernel_sdpav_1pass(
     const T* V,
     T* O,
     const T* sinks,
+    const T* mask,
     __grid_constant__ const AttnParams params) {
   constexpr int BN = 32;
   constexpr int BD = 32;
@@ -96,6 +100,12 @@ __global__ void kernel_sdpav_1pass(
       head_idx * params.O_strides[1] + // Head
       q_seq_idx * params.O_strides[2]; // Sequence
 
+  if (mask) {
+    mask += batch_idx * params.M_strides[0] + // Batch
+        head_idx * params.M_strides[1] + // Head
+        q_seq_idx * params.M_strides[2]; // Sequence
+  }
+
   // Read the query and 0 the output accumulator
   PRAGMA_LOOP_UNROLL
   for (int i = 0; i < v_per_thread; i++) {
@@ -121,6 +131,14 @@ __global__ void kernel_sdpav_1pass(
       use_key = i <= (params.kL - params.qL + q_seq_idx);
     }
 
+    U bias = 0.f;
+    if (mask) {
+      bias = static_cast<U>(mask[i * params.M_strides[3]]);
+      use_key = use_key && bias >= Limits<U>::finite_min();
+      // The scale to log2 can overflow the lowest finite value.
+      bias = max(static_cast<U>(M_LOG2E) * bias, Limits<U>::finite_min());
+    }
+
     if (use_key) {
       // Read the key
       PRAGMA_LOOP_UNROLL
@@ -136,7 +154,7 @@ __global__ void kernel_sdpav_1pass(
       }
 
       // Warp sum
-      score = cg::reduce(warp, score, cg::plus<U>());
+      score = cg::reduce(warp, score, cg::plus<U>()) + bias;
 
       // Update the accumulators
       U new_max = max(max_score, score);
@@ -197,6 +215,7 @@ __global__ void kernel_sdpav_2pass_1(
     const T* K,
     const T* V,
     const T* sinks,
+    const T* mask,
     float* partials,
     float* sums,
     float* maxs,
@@ -261,6 +280,12 @@ __global__ void kernel_sdpav_2pass_1(
   sums += p_offset;
   maxs += p_offset;
 
+  if (mask) {
+    mask += batch_idx * params.M_strides[0] + // Batch
+        head_idx * params.M_strides[1] + // Head
+        q_seq_idx * params.M_strides[2]; // Sequence
+  }
+
   // Read the query and 0 the output accumulator
   PRAGMA_LOOP_UNROLL
   for (int i = 0; i < v_per_thread; i++) {
@@ -286,6 +311,14 @@ __global__ void kernel_sdpav_2pass_1(
       use_key = i <= (params.kL - params.qL + q_seq_idx);
     }
 
+    U bias = 0.f;
+    if (mask) {
+      bias = static_cast<U>(mask[i * params.M_strides[3]]);
+      use_key = use_key && bias >= Limits<U>::finite_min();
+      // The scale to log2 can overflow the lowest finite value.
+      bias = max(static_cast<U>(M_LOG2E) * bias, Limits<U>::finite_min());
+    }
+
     if (use_key) {
       // Read the key
       PRAGMA_LOOP_UNROLL
@@ -301,7 +334,7 @@ __global__ void kernel_sdpav_2pass_1(
       }
 
       // Warp sum
-      score = cg::reduce(warp, score, cg::plus<U>());
+      score = cg::reduce(warp, score, cg::plus<U>()) + bias;
 
       // Update the accumulators
       U new_max = max(max_score, score);
@@ -331,7 +364,8 @@ __global__ void kernel_sdpav_2pass_1(
 
   block.sync();
 
-  max_score = (lane_idx < BN) ? max_scores[lane_idx] : -1e9;
+  max_score =
+      (lane_idx < BN) ? max_scores[lane_idx] : Limits<U>::finite_min();
   U new_max = cg::reduce(warp, max_score, cg::greater<U>());
   U factor = exp2f(max_score - new_max);
   sum_exp_score = (lane_idx < BN) ? sum_exp_scores[lane_idx] : 0.f;
@@ -475,12 +509,16 @@ void sdpa_vector_1pass_fallback(
     const float scale,
     array& o,
     bool do_causal,
-    const std::optional<array>& sinks) {
+    const std::optional<array>& sinks,
+    const std::optional<array>& mask) {
   encoder.set_input_array(q);
   encoder.set_input_array(k);
   encoder.set_input_array(v);
   if (sinks) {
     encoder.set_input_array(*sinks);
+  }
+  if (mask) {
+    encoder.set_input_array(*mask);
   }
   encoder.set_output_array(o);
 
@@ -498,7 +536,11 @@ void sdpa_vector_1pass_fallback(
       /* int64_t Q_strides[3] = */ {q.strides(0), q.strides(1), q.strides(2)},
       /* int64_t K_strides[3] = */ {k.strides(0), k.strides(1), k.strides(2)},
       /* int64_t V_strides[3] = */ {v.strides(0), v.strides(1), v.strides(2)},
-      /* int64_t O_strides[3] = */ {o.strides(0), o.strides(1), o.strides(2)}};
+      /* int64_t O_strides[3] = */ {o.strides(0), o.strides(1), o.strides(2)},
+      /* int64_t M_strides[4] = */ {}};
+  if (mask) {
+    std::copy_n(mask->strides().begin(), 4, params.M_strides);
+  }
 
   dim3 grid_dim(params.H, params.qL, params.B);
   dim3 block_dim(1024, 1, 1);
@@ -519,6 +561,7 @@ void sdpa_vector_1pass_fallback(
             gpu_ptr<DataType>(v),
             gpu_ptr<DataType>(o),
             sinks ? gpu_ptr<DataType>(*sinks) : nullptr,
+            mask ? gpu_ptr<DataType>(*mask) : nullptr,
             params);
       });
     });
@@ -534,7 +577,8 @@ void sdpa_vector_2pass_fallback(
     const float scale,
     array& o,
     bool do_causal,
-    const std::optional<array>& sinks) {
+    const std::optional<array>& sinks,
+    const std::optional<array>& mask) {
   cu::AttnParams params{
       /* int B = */ q.shape(0),
       /* int H = */ q.shape(1),
@@ -549,7 +593,11 @@ void sdpa_vector_2pass_fallback(
       /* int64_t Q_strides[3] = */ {q.strides(0), q.strides(1), q.strides(2)},
       /* int64_t K_strides[3] = */ {k.strides(0), k.strides(1), k.strides(2)},
       /* int64_t V_strides[3] = */ {v.strides(0), v.strides(1), v.strides(2)},
-      /* int64_t O_strides[3] = */ {o.strides(0), o.strides(1), o.strides(2)}};
+      /* int64_t O_strides[3] = */ {o.strides(0), o.strides(1), o.strides(2)},
+      /* int64_t M_strides[4] = */ {}};
+  if (mask) {
+    std::copy_n(mask->strides().begin(), 4, params.M_strides);
+  }
 
   // Allocate the intermediates
   int blocks = 32;
@@ -589,6 +637,9 @@ void sdpa_vector_2pass_fallback(
           if (sinks) {
             encoder.set_input_array(*sinks);
           }
+          if (mask) {
+            encoder.set_input_array(*mask);
+          }
 
           encoder.set_output_array(intermediate);
           encoder.set_output_array(sums);
@@ -605,6 +656,7 @@ void sdpa_vector_2pass_fallback(
               gpu_ptr<DataType>(k),
               gpu_ptr<DataType>(v),
               sinks ? gpu_ptr<DataType>(*sinks) : nullptr,
+              mask ? gpu_ptr<DataType>(*mask) : nullptr,
               gpu_ptr<float>(intermediate),
               gpu_ptr<float>(sums),
               gpu_ptr<float>(maxs),
@@ -647,15 +699,16 @@ void sdpa_vector_fallback(
     const float scale,
     array& o,
     bool do_causal,
-    const std::optional<array>& sinks) {
+    const std::optional<array>& sinks,
+    const std::optional<array>& mask) {
   int kL = k.shape(2);
 
   if (kL > 1024) {
     return sdpa_vector_2pass_fallback(
-        s, encoder, q, k, v, scale, o, do_causal, sinks);
+        s, encoder, q, k, v, scale, o, do_causal, sinks, mask);
   } else {
     return sdpa_vector_1pass_fallback(
-        s, encoder, q, k, v, scale, o, do_causal, sinks);
+        s, encoder, q, k, v, scale, o, do_causal, sinks, mask);
   }
 }
 
@@ -665,7 +718,6 @@ bool supports_sdpa_vector(
     const array& q,
     const array& k,
     const array& v,
-    bool has_arr_mask,
     bool output_logsumexp) {
   if (output_logsumexp) {
     return false;
@@ -680,10 +732,7 @@ bool supports_sdpa_vector(
       (query_head_dim == 64 || query_head_dim == 96 || query_head_dim == 128 ||
        query_head_dim == 256);
 
-  const bool supported_vector_config =
-      sdpa_supported_head_dim && query_sequence_length < 4;
-
-  return supported_vector_config && !has_arr_mask;
+  return sdpa_supported_head_dim && query_sequence_length < 4;
 }
 
 void sdpa_vector(
@@ -694,6 +743,7 @@ void sdpa_vector(
     array& o,
     bool do_causal,
     const std::optional<array>& sinks_pre,
+    const std::optional<array>& mask,
     Stream s) {
   auto& encoder = cu::get_command_encoder(s);
   std::vector<array> copies;
@@ -785,7 +835,7 @@ void sdpa_vector(
       encoder.add_temporary(cp);
     }
 
-    sdpa_vector_fallback(s, encoder, q, k, v, scale, o, do_causal, sinks);
+    sdpa_vector_fallback(s, encoder, q, k, v, scale, o, do_causal, sinks, mask);
   }
 
   // Full attention mode should never reach here
