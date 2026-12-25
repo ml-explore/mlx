@@ -3573,9 +3573,6 @@ array exp(const array& a, StreamOrDevice s /* = {} */) {
 }
 
 array expm1(const array& a, StreamOrDevice s /* = {} */) {
-  if (a.dtype() == complex64) {
-    throw std::invalid_argument("[expm1] Not supported for complex64.");
-  }
   auto dtype = at_least_float(a.dtype());
   auto input = astype(a, dtype, s);
   return array(

@@ -189,6 +189,27 @@ struct Expm1 {
   T operator()(T x) thread {
     return static_cast<T>(expm1f(static_cast<float>(x)));
   };
+  complex64_t operator()(complex64_t z) thread {
+    float x = z.real;
+    float y = z.imag;
+    if (y == 0) { // adding zero turns -0 into +0
+      return {expm1f(x) + 0.0f, y};
+    }
+    if (metal::isinf(x)) {
+      if (x < 0) {
+        float zero = metal::isfinite(y) ? 0.0f * metal::precise::sin(y)
+                                        : metal::copysign(0.0f, y);
+        return {-1.0f, zero};
+      }
+      if (!metal::isfinite(y)) {
+        return {x, metal::numeric_limits<float>::quiet_NaN()};
+      }
+    }
+    float s = metal::precise::sin(0.5f * y);
+    return {
+        expm1f(x) * metal::precise::cos(y) - 2.0f * s * s,
+        metal::precise::exp(x) * metal::precise::sin(y)};
+  };
 };
 
 struct Floor {

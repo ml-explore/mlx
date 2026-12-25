@@ -1479,8 +1479,6 @@ class TestOps(mlx_tests.MLXTestCase):
         # computing on the real part
         z = mx.array([1 + 2j], mx.complex64)
         with self.assertRaises(ValueError):
-            mx.expm1(z)
-        with self.assertRaises(ValueError):
             mx.sigmoid(z)
         with self.assertRaises(ValueError):
             mx.arctan2(z, z)
@@ -1490,6 +1488,46 @@ class TestOps(mlx_tests.MLXTestCase):
         expected = np.expm1(x.astype(np.float64))
         result = mx.expm1(mx.array(x))
         np.testing.assert_allclose(result, expected, rtol=2e-7, atol=0)
+
+    def test_expm1_complex(self):
+        z = np.array(
+            [1 + 2j, -1 - 0.5j, 1e-4 + 1e-4j, -20 + 3j, 0.5j, 3 + 0j],
+            dtype=np.complex64,
+        )
+        expected = np.expm1(z.astype(np.complex128)).astype(np.complex64)
+        result = mx.expm1(mx.array(z))
+        self.assertEqual(result.dtype, mx.complex64)
+        np.testing.assert_allclose(result, expected, rtol=1e-6)
+
+        inf, nan = float("inf"), float("nan")
+        cases = [
+            (complex(0.0, 0.0), complex(0.0, 0.0)),
+            (complex(-0.0, 0.0), complex(0.0, 0.0)),
+            (complex(1.0, inf), complex(nan, nan)),
+            (complex(1.0, nan), complex(nan, nan)),
+            (complex(inf, 0.0), complex(inf, 0.0)),
+            (complex(-inf, inf), complex(-1.0, 0.0)),
+            (complex(inf, inf), complex(inf, nan)),
+            (complex(-inf, nan), complex(-1.0, 0.0)),
+            (complex(inf, nan), complex(inf, nan)),
+            (complex(nan, 0.0), complex(nan, 0.0)),
+            (complex(nan, 1.0), complex(nan, nan)),
+            (complex(nan, nan), complex(nan, nan)),
+        ]
+        for x, expected in cases:
+            with self.subTest(x=x):
+                out = mx.expm1(mx.array(x, mx.complex64)).item()
+                np.testing.assert_array_equal(out.real, expected.real)
+                np.testing.assert_array_equal(out.imag, expected.imag)
+                if x == 0:
+                    self.assertFalse(np.signbit(out.real))
+
+        # Gradients of expm1 are the same as those of exp
+        a = mx.array([0.3 + 0.2j], mx.complex64)
+        for transform in (mx.vjp, mx.jvp):
+            _, out = transform(mx.expm1, [a], [mx.ones_like(a)])
+            _, expected = transform(mx.exp, [a], [mx.ones_like(a)])
+            self.assertTrue(mx.allclose(out[0], expected[0]))
 
     def test_exp_argument_reduction(self):
         x = np.linspace(-87, 87, 10001, dtype=np.float32)

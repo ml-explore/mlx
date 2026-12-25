@@ -1020,7 +1020,7 @@ void init_ops(nb::module_& m) {
         Computes ``exp(x) - 1`` with greater precision for small ``x``.
 
         Args:
-            a (array or bool or int or float): Input array or scalar with a non-complex dtype.
+            a (array or bool or int or float): Input array or scalar.
 
         Returns:
             array: The expm1 of ``a``.
