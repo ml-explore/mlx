@@ -787,23 +787,15 @@ void fft_op(
         std::min(MIN_COALESCE_WIDTH, MAX_STOCKHAM_FFT_SIZE / fft_size));
   }
 
-  int threadgroup_mem_size = next_power_of_2(threadgroup_batch_size * fft_size);
-  // The plan keeps every step within the threadgroup memory limit
-  assert(threadgroup_mem_size <= MAX_STOCKHAM_FFT_SIZE);
-
-  // ceil divide
-  int batch_size =
-      (total_batch_size + threadgroup_batch_size - 1) / threadgroup_batch_size;
-
-  if (real && !four_step_params.required) {
-    // We can perform 2 RFFTs at once so the batch size is halved.
-    batch_size = (batch_size + 2 - 1) / 2;
-  }
   auto in_type_str = in.dtype() == float32 ? "float" : "float2";
   auto out_type_str = out.dtype() == float32 ? "float" : "float2";
   // Only required by four step
   int step = -1;
-  {
+  std::string base_name;
+  std::string template_def;
+  auto make_kernel = [&](int threadgroup_mem_size) {
+    // The plan keeps every step within the threadgroup memory limit
+    assert(threadgroup_mem_size <= MAX_STOCKHAM_FFT_SIZE);
     std::ostringstream kname;
     std::string inv_string = inverse ? "true" : "false";
     std::string real_string = real ? "true" : "false";
@@ -826,7 +818,7 @@ void fft_op(
             << out_type_str;
       func_name = "fft";
     }
-    std::string base_name = kname.str();
+    base_name = kname.str();
     // We use a specialized kernel for each FFT size
     kname << "_n" << fft_size << "_inv_" << inverse;
     if (use_bluestein_twiddle_table) {
@@ -837,23 +829,52 @@ void fft_op(
     }
 
     std::string hash_name = kname.str();
-    auto template_def = func_name == "four_step_fft" ? get_template_definition(
-                                                           base_name,
-                                                           func_name,
-                                                           threadgroup_mem_size,
-                                                           in_type_str,
-                                                           out_type_str,
-                                                           step,
-                                                           real)
-                                                     : get_template_definition(
-                                                           base_name,
-                                                           func_name,
-                                                           threadgroup_mem_size,
-                                                           in_type_str,
-                                                           out_type_str);
-    auto kernel =
-        get_fft_kernel(d, base_name, hash_name, func_consts, template_def);
+    template_def = func_name == "four_step_fft" ? get_template_definition(
+                                                      base_name,
+                                                      func_name,
+                                                      threadgroup_mem_size,
+                                                      in_type_str,
+                                                      out_type_str,
+                                                      step,
+                                                      real)
+                                                : get_template_definition(
+                                                      base_name,
+                                                      func_name,
+                                                      threadgroup_mem_size,
+                                                      in_type_str,
+                                                      out_type_str);
+    return get_fft_kernel(d, base_name, hash_name, func_consts, template_def);
+  };
 
+  auto kernel = make_kernel(next_power_of_2(threadgroup_batch_size * fft_size));
+
+  // Batching must also respect the thread limit of the pipeline. Exceeding it
+  // is undefined behavior and silently gives wrong results.
+  while (threadgroup_batch_size > 1 &&
+         threadgroup_batch_size * threads_per_fft >
+             static_cast<int>(kernel->maxTotalThreadsPerThreadgroup())) {
+    if (four_step_params.required) {
+      // The coalesced width has to divide the power of 2 stride
+      threadgroup_batch_size /= 2;
+    } else {
+      threadgroup_batch_size = std::max(
+          static_cast<int>(kernel->maxTotalThreadsPerThreadgroup()) /
+              threads_per_fft,
+          1);
+    }
+    kernel = make_kernel(next_power_of_2(threadgroup_batch_size * fft_size));
+  }
+
+  // ceil divide
+  int batch_size =
+      (total_batch_size + threadgroup_batch_size - 1) / threadgroup_batch_size;
+
+  if (real && !four_step_params.required) {
+    // We can perform 2 RFFTs at once so the batch size is halved.
+    batch_size = (batch_size + 2 - 1) / 2;
+  }
+
+  {
     if (plan.bluestein_n > 0) {
       // Precomputed twiddle factors for Bluestein's
       auto [w_k, w_q] = use_bluestein_twiddle_table
