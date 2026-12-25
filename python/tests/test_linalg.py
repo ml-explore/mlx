@@ -908,6 +908,17 @@ class TestLinalg(mlx_tests.MLXTestCase):
             for M, M_inv in zip(AB, AB_inv):
                 self.assertTrue(mx.allclose(M @ M_inv, mx.eye(N), atol=1e-4))
 
+    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
+    def test_cholesky_inv_metal(self):
+        a = mx.array([[[4, 1], [1, 3]], [[2, -1], [-1, 2]]], mx.float32)
+        with mx.stream(mx.gpu), mx.config.scoped_update(MLX_ENABLE_TF32=1):
+            for x in (a[0], a, mx.zeros((2, 0, 0))):
+                expected = np.linalg.inv(np.asarray(x))
+                L = mx.linalg.cholesky(x)
+                for upper, factor in ((False, L), (True, L.swapaxes(-1, -2))):
+                    out = mx.linalg.cholesky_inv(factor, upper=upper)
+                    assert_allclose(out, expected, atol=1e-6)
+
     def test_cross_product(self):
         a = mx.array([1.0, 2.0, 3.0])
         b = mx.array([4.0, 5.0, 6.0])
