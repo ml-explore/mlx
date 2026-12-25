@@ -4,6 +4,7 @@
 #include "mlx/backend/cuda/device.h"
 #include "mlx/backend/cuda/kernel_utils.cuh"
 #include "mlx/backend/cuda/quantized/fp_quantize.cuh"
+#include "mlx/backend/cuda/quantized/qqmm_utils.h"
 #include "mlx/backend/cuda/quantized/quantized.h"
 #include "mlx/backend/cuda/vector_types.cuh"
 #include "mlx/dtype_utils.h"
@@ -157,6 +158,46 @@ void fp_quantize_rowwise(
   dispatch_float_types(w.dtype(), "fp_quantize_rowwise", [&](auto type_tag) {
     using T = cuda_type_t<MLX_GET_TYPE(type_tag)>;
     if constexpr (!std::is_same_v<T, double>) {
+      if constexpr (sizeof(T) == 2) {
+        auto* w_ptr = gpu_ptr<T>(w);
+        if (group_size == 32 &&
+            (reinterpret_cast<uintptr_t>(w_ptr) % 16 == 0)) {
+          int64_t num_blocks = static_cast<int64_t>(w.size()) / 32;
+          constexpr int THREADS = 256;
+          if (num_blocks >= (12ll << 20) / 32) {
+            constexpr int BLOCKS_PER_LANE = 2;
+            constexpr int BLOCKS_PER_CTA = (THREADS / 2) * BLOCKS_PER_LANE;
+            dim3 grid(cuda::ceil_div(num_blocks, int64_t(BLOCKS_PER_CTA)));
+            auto kernel = (bits == 8)
+                ? cu::fp_quantize_rowwise_mx<T, 8, BLOCKS_PER_LANE>
+                : cu::fp_quantize_rowwise_mx<T, 4, BLOCKS_PER_LANE>;
+            enc.add_kernel_node(
+                kernel,
+                grid,
+                dim3(THREADS),
+                reinterpret_cast<const uint4*>(w_ptr),
+                gpu_ptr<uint8_t>(wq),
+                gpu_ptr<uint8_t>(scales),
+                num_blocks);
+          } else {
+            constexpr int BLOCKS_PER_LANE = 1;
+            constexpr int BLOCKS_PER_CTA = (THREADS / 2) * BLOCKS_PER_LANE;
+            dim3 grid(cuda::ceil_div(num_blocks, int64_t(BLOCKS_PER_CTA)));
+            auto kernel = (bits == 8)
+                ? cu::fp_quantize_rowwise_mx<T, 8, BLOCKS_PER_LANE>
+                : cu::fp_quantize_rowwise_mx<T, 4, BLOCKS_PER_LANE>;
+            enc.add_kernel_node(
+                kernel,
+                grid,
+                dim3(THREADS),
+                reinterpret_cast<const uint4*>(w_ptr),
+                gpu_ptr<uint8_t>(wq),
+                gpu_ptr<uint8_t>(scales),
+                num_blocks);
+          }
+          return;
+        }
+      }
       auto kernel = cu::fp_quantize_rowwise<T, 32, 4, true, false>;
       if (bits == 8) {
         kernel = cu::fp_quantize_rowwise<T, 32, 8, true, false>;
@@ -235,15 +276,15 @@ void fp_quantize_columnwise_fallback(
       });
 }
 
-void fp_quantize_columnwise_mxfp8(
+void fp_quantize_columnwise_mx_tma(
     const array& w,
     array& wq,
     array& scales,
     int group_size,
     int bits,
-    const std::optional<array>& global_scale /* = std::nullopt */,
     cu::CommandEncoder& enc,
-    const Stream& s) {
+    const Stream& s,
+    bool swizzled_scales /* = false */) {
   enc.set_input_array(w);
   enc.set_output_array(wq);
   enc.set_output_array(scales);
@@ -251,22 +292,21 @@ void fp_quantize_columnwise_mxfp8(
   size_t rows = w.shape(-1);
   size_t cols = w.size() / rows;
   size_t stride_bytes = w.strides(-1) * w.itemsize();
+  int elem_per_byte = (bits == 8) ? 1 : 2;
+  size_t out_rows_bytes = rows / elem_per_byte;
 
   dispatch_float_types(
-      w.dtype(), "fp_quantize_columnwise_mxfp8", [&](auto type_tag) {
+      w.dtype(), "fp_quantize_columnwise_mx_tma", [&](auto type_tag) {
         using T = cuda_type_t<MLX_GET_TYPE(type_tag)>;
         if constexpr (!std::is_same_v<T, double>) {
-          constexpr int THREADS_PER_BLOCK = 64;
-          constexpr int ROWS_PER_BLOCK = 64;
-          constexpr int COLS_PER_BLOCK = 64;
+          constexpr int COLS_PER_BLOCK = (sizeof(T) == 2) ? 128 : 64;
+          constexpr int THREADS_PER_BLOCK = COLS_PER_BLOCK;
           constexpr size_t TILE_M = 32;
           constexpr size_t TILE_K = COLS_PER_BLOCK;
-          constexpr size_t STAGES = ROWS_PER_BLOCK / TILE_M;
+          const size_t rows_per_block = (bits == 8) ? 128 : 256;
 
-          // For columnwise: grid.x = cols, grid.y = rows
-          // scales_per_stage = TILE_K (one scale per column per stage)
           auto [grid, block] = cu::get_columnwise_quantize_mxfp8_launch_args(
-              cols, rows, COLS_PER_BLOCK, ROWS_PER_BLOCK, THREADS_PER_BLOCK);
+              cols, rows, COLS_PER_BLOCK, rows_per_block, THREADS_PER_BLOCK);
 
           CUtensorMap tensor_map_input;
           CUtensorMap tensor_map_output;
@@ -286,17 +326,60 @@ void fp_quantize_columnwise_mxfp8(
               gpu_ptr<uint8_t>(wq),
               CU_TENSOR_MAP_DATA_TYPE_UINT8,
               cols,
-              rows,
+              out_rows_bytes,
               TILE_K,
-              TILE_M,
-              rows);
+              128,
+              out_rows_bytes,
+              CU_TENSOR_MAP_SWIZZLE_128B);
 
-          auto kernel = cu::fp_quantize_columnwise_mxfp8<
-              T,
-              false,
-              THREADS_PER_BLOCK,
-              COLS_PER_BLOCK,
-              ROWS_PER_BLOCK>;
+          if constexpr (COLS_PER_BLOCK == 128) {
+            if (swizzled_scales) {
+              auto kernel = (bits == 8)
+                  ? cu::fp_quantize_columnwise_mx_tma<
+                        T,
+                        8,
+                        false,
+                        THREADS_PER_BLOCK,
+                        COLS_PER_BLOCK,
+                        128,
+                        true>
+                  : cu::fp_quantize_columnwise_mx_tma<
+                        T,
+                        4,
+                        false,
+                        THREADS_PER_BLOCK,
+                        COLS_PER_BLOCK,
+                        256,
+                        true>;
+              enc.add_kernel_node(
+                  kernel,
+                  grid,
+                  block,
+                  tensor_map_input,
+                  tensor_map_output,
+                  gpu_ptr<uint8_t>(scales),
+                  rows,
+                  cols);
+              return;
+            }
+          }
+          auto kernel = (bits == 8)
+              ? cu::fp_quantize_columnwise_mx_tma<
+                    T,
+                    8,
+                    false,
+                    THREADS_PER_BLOCK,
+                    COLS_PER_BLOCK,
+                    128,
+                    false>
+              : cu::fp_quantize_columnwise_mx_tma<
+                    T,
+                    4,
+                    false,
+                    THREADS_PER_BLOCK,
+                    COLS_PER_BLOCK,
+                    256,
+                    false>;
           enc.add_kernel_node(
               kernel,
               grid,
@@ -321,18 +404,19 @@ void fp_quantize_columnwise(
     int bits,
     const std::optional<array>& global_scale /* = std::nullopt */,
     cu::CommandEncoder& enc,
-    const Stream& s) {
-  // Use TMA version for SM100+ with MXFP8 (bits=8, group_size=32)
-  // NVFP4 todo
+    const Stream& s,
+    bool swizzled_scales /* = false */) {
   const size_t rows = w.shape(-1);
   const size_t cols = w.size() / rows;
-  const bool has_full_tma_tiles = ((rows % 128) == 0) && ((cols % 128) == 0);
-  bool use_tma =
-      (enc.device().compute_capability_major() >= 10 && bits == 8 &&
-       group_size == 32 && has_full_tma_tiles);
+  const size_t stride_bytes = w.strides(-1) * w.itemsize();
+  const bool tma_aligned = (w.ndim() == 2) && (w.strides(-2) == 1) &&
+      (reinterpret_cast<uintptr_t>(gpu_ptr<void>(w)) % 16 == 0) &&
+      (stride_bytes % 16 == 0) && (rows % 32 == 0) && (cols > 0);
+  bool use_tma = (enc.device().compute_capability_major() >= 10) &&
+      (group_size == 32) && (bits == 8 || bits == 4) && tma_aligned;
   if (use_tma) {
-    fp_quantize_columnwise_mxfp8(
-        w, wq, scales, group_size, bits, global_scale, enc, s);
+    fp_quantize_columnwise_mx_tma(
+        w, wq, scales, group_size, bits, enc, s, swizzled_scales);
   } else {
     fp_quantize_columnwise_fallback(
         w, wq, scales, group_size, bits, global_scale, enc, s);
@@ -347,13 +431,46 @@ void fp_quantize(
     int bits,
     const std::optional<array>& global_scale /* = std::nullopt */,
     cu::CommandEncoder& enc,
-    const Stream& s) {
-  if (w.strides(-1) == 1) {
-    fp_quantize_rowwise(w, wq, scales, group_size, bits, global_scale, enc, s);
+    const Stream& s,
+    bool swizzled_scales /* = false */) {
+  bool rowwise = (w.strides(-1) == 1);
+  if (!swizzled_scales) {
+    if (rowwise) {
+      fp_quantize_rowwise(w, wq, scales, group_size, bits, global_scale, enc, s);
+    } else {
+      fp_quantize_columnwise(
+          w, wq, scales, group_size, bits, global_scale, enc, s, false);
+    }
+    return;
+  }
+
+  // Fuse GEMM scale swizzling into TMA columnwise MX kernels.
+  if (!rowwise && (group_size == 32) && (w.itemsize() == 2) &&
+      (w.ndim() == 2) && (w.strides(-2) == 1) &&
+      (enc.device().compute_capability_major() >= 10) &&
+      (bits == 8 || bits == 4) &&
+      (reinterpret_cast<uintptr_t>(gpu_ptr<void>(w)) % 16 == 0) &&
+      ((w.strides(-1) * w.itemsize()) % 16 == 0) &&
+      (w.shape(-1) % 32 == 0) && (w.size() > 0)) {
+    fp_quantize_columnwise(
+        w, wq, scales, group_size, bits, global_scale, enc, s, true);
+    return;
+  }
+
+  auto lin_shape = w.shape();
+  lin_shape.back() = w.shape(-1) / group_size;
+  int64_t lin_bytes = w.size() / group_size;
+  array scales_lin(
+      cu::malloc_async(lin_bytes, enc), std::move(lin_shape), uint8);
+  enc.add_temporary(scales_lin);
+  if (rowwise) {
+    fp_quantize_rowwise(
+        w, wq, scales_lin, group_size, bits, global_scale, enc, s);
   } else {
     fp_quantize_columnwise(
-        w, wq, scales, group_size, bits, global_scale, enc, s);
+        w, wq, scales_lin, group_size, bits, global_scale, enc, s, false);
   }
+  swizzle_scales(scales_lin, scales, enc, s);
 }
 
 void fp_dequantize(
