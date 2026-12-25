@@ -1428,6 +1428,15 @@ class TestLinalg(mlx_tests.MLXTestCase):
         expected = np.linalg.solve(a, b)
         self.assertTrue(np.allclose(result, expected))
 
+    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
+    def test_solve_triangular_metal(self):
+        with mx.stream(mx.gpu), mx.config.scoped_update(MLX_ENABLE_TF32=1):
+            a = 3 * mx.eye(64) + mx.eye(64, k=-1)
+            for upper, tri in [(False, a), (True, a.T)]:
+                for b in [mx.ones(64), mx.ones((2, 64, 64))]:
+                    out = mx.linalg.solve_triangular(tri, b, upper=upper)
+                    assert_allclose(out, np.linalg.solve(tri, b), atol=1e-6)
+
     def test_det(self):
         # 1x1 fast path
         A = mx.array([[5.0]])
