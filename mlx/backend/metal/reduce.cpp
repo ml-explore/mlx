@@ -376,9 +376,7 @@ void all_reduce_dispatch(
     }
 
     // Allocate an intermediate tensor to hold results if needed
-    array intermediate({n_rows}, out_type, nullptr, {});
-    intermediate.set_data(allocator::malloc(intermediate.nbytes()));
-    compute_encoder.add_temporary(intermediate);
+    array intermediate = scratch_alloc({n_rows}, out_type, compute_encoder);
 
     // 1st pass
     size_t row_size = (in_size + n_rows - 1) / n_rows;
@@ -422,18 +420,15 @@ void row_reduce_small(
   int n = get_kernel_reduce_ndim(args.reduce_ndim);
   auto [in_type, out_type] = remap_reduce_types(in, op_name);
   const std::string func_name = "row_reduce_small";
-  std::string kname = func_name;
+  std::string kname;
+  kname.reserve(64);
+  kname += func_name;
+
   bool large = in.size() > INT32_MAX || in.data_size() > INT32_MAX;
   if (large) {
     kname += "_large";
   }
-  concatenate(
-      kname,
-      "_",
-      std::to_string(n),
-      "_reduce_",
-      op_name,
-      type_to_name(in_type));
+  concatenate(kname, "_", n, "_reduce_", op_name, type_to_name(in_type));
   auto kernel = get_reduce_kernel(
       d,
       kname,
@@ -519,18 +514,14 @@ void row_reduce_looped(
   // Set the kernel
   int n = get_kernel_reduce_ndim(args.reduce_ndim);
   const std::string func_name = "row_reduce_looped";
-  std::string kname = func_name;
+  std::string kname;
+  kname.reserve(64);
+  kname += func_name;
   bool large = in.size() > INT32_MAX || in.data_size() > INT32_MAX;
   if (large) {
     kname += "_large";
   }
-  concatenate(
-      kname,
-      "_",
-      std::to_string(n),
-      "_reduce_",
-      op_name,
-      type_to_name(in_type));
+  concatenate(kname, "_", n, "_reduce_", op_name, type_to_name(in_type));
   auto kernel = get_reduce_kernel(
       d,
       kname,
@@ -603,18 +594,15 @@ void strided_reduce_small(
 
   int n = get_kernel_reduce_ndim(args.reduce_ndim);
   const std::string func_name = "col_reduce_small";
-  std::string kname = func_name;
+  std::string kname;
+  kname.reserve(64);
+  kname += func_name;
+
   bool large = in.size() > INT32_MAX || in.data_size() > INT32_MAX;
   if (large) {
     kname += "_large";
   }
-  concatenate(
-      kname,
-      "_",
-      std::to_string(n),
-      "_reduce_",
-      op_name,
-      type_to_name(in_type));
+  concatenate(kname, "_", n, "_reduce_", op_name, type_to_name(in_type));
   auto kernel = get_reduce_kernel(
       d,
       kname,
@@ -670,9 +658,8 @@ void strided_reduce_longcolumn(
   intermediate_shape.push_back(outer_blocks);
   intermediate_shape.insert(
       intermediate_shape.end(), out.shape().begin(), out.shape().end());
-  array intermediate(std::move(intermediate_shape), out_type, nullptr, {});
-  intermediate.set_data(allocator::malloc(intermediate.nbytes()));
-  compute_encoder.add_temporary(intermediate);
+  array intermediate =
+      scratch_alloc(intermediate_shape, out_type, compute_encoder);
 
   // Prepare the arguments for the kernel
   args.reduce_shape.push_back(args.reduction_size);
@@ -694,18 +681,14 @@ void strided_reduce_longcolumn(
   // Set the kernel
   int n = get_kernel_reduce_ndim(args.reduce_ndim);
   std::string func_name = "col_reduce_longcolumn";
-  std::string kname = func_name;
+  std::string kname;
+  kname.reserve(64);
+  kname += func_name;
   bool large = in.size() > INT32_MAX || in.data_size() > INT32_MAX;
   if (large) {
     kname += "_large";
   }
-  concatenate(
-      kname,
-      "_",
-      std::to_string(n),
-      "_reduce_",
-      op_name,
-      type_to_name(in_type));
+  concatenate(kname, "_", n, "_reduce_", op_name, type_to_name(in_type));
   auto kernel = get_reduce_kernel(
       d,
       kname,
@@ -787,7 +770,9 @@ void strided_reduce_looped(
   // Set the kernel
   int n = get_kernel_reduce_ndim(args.reduce_ndim);
   std::string func_name = "col_reduce_looped";
-  std::string kname = func_name;
+  std::string kname;
+  kname.reserve(64);
+  kname += func_name;
   bool large = in.size() > INT32_MAX || in.data_size() > INT32_MAX;
   if (large) {
     kname += "_large";
@@ -795,11 +780,11 @@ void strided_reduce_looped(
   concatenate(
       kname,
       "_",
-      std::to_string(n),
+      n,
       "_",
-      std::to_string(BM),
+      BM,
       "_",
-      std::to_string(BN),
+      BN,
       "_reduce_",
       op_name,
       type_to_name(in_type));
@@ -845,9 +830,8 @@ void strided_reduce_2pass(
   intermediate_shape.push_back(32);
   intermediate_shape.insert(
       intermediate_shape.end(), out.shape().begin(), out.shape().end());
-  array intermediate(std::move(intermediate_shape), out_type, nullptr, {});
-  intermediate.set_data(allocator::malloc(intermediate.nbytes()));
-  compute_encoder.add_temporary(intermediate);
+  array intermediate =
+      scratch_alloc(intermediate_shape, out_type, compute_encoder);
 
   // Prepare the arguments for the kernel
   args.reduce_shape.push_back(args.reduction_size);
@@ -865,7 +849,10 @@ void strided_reduce_2pass(
   // Set the kernel
   int n = get_kernel_reduce_ndim(args.reduce_ndim);
   std::string func_name = "col_reduce_2pass";
-  std::string kname = func_name;
+  std::string kname;
+  kname.reserve(64);
+  kname += func_name;
+
   bool large = in.size() > INT32_MAX || in.data_size() > INT32_MAX;
   if (large) {
     kname += "_large";
@@ -873,11 +860,11 @@ void strided_reduce_2pass(
   concatenate(
       kname,
       "_",
-      std::to_string(n),
+      n,
       "_",
-      std::to_string(BM),
+      BM,
       "_",
-      std::to_string(BN),
+      BN,
       "_reduce_",
       op_name,
       type_to_name(in_type));
@@ -996,7 +983,9 @@ void Reduce::eval_gpu(const std::vector<array>& inputs, array& out) {
   // Minimum of 4 bytes since we use size 4 structs for all reduce
   // and metal will complain o/w
   size_t min_bytes = std::max(out.nbytes(), 4ul);
-  out.set_data(allocator::malloc(min_bytes));
+  auto& s = stream();
+  auto& compute_encoder = metal::get_command_encoder(s);
+  out.set_data(compute_encoder.malloc(min_bytes));
   std::string op_name;
   switch (reduce_type_) {
     case Reduce::And:
@@ -1020,9 +1009,7 @@ void Reduce::eval_gpu(const std::vector<array>& inputs, array& out) {
   }
 
   // Initialize output
-  auto& s = stream();
   auto& d = metal::device(s.device);
-  auto& compute_encoder = metal::get_command_encoder(s);
 
   // Reduce
   if (in.size() > 0) {

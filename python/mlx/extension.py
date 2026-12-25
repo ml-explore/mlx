@@ -262,7 +262,7 @@ def _metal_extension_cmake(
         "set(CMAKE_CXX_STANDARD_REQUIRED ON)",
         "set(CMAKE_POSITION_INDEPENDENT_CODE ON)",
         "",
-        "find_package(Python 3.10 COMPONENTS Interpreter Development.Module REQUIRED)",
+        "find_package(Python 3.11 COMPONENTS Interpreter Development.Module REQUIRED)",
         "if(NOT nanobind_ROOT)",
         "  execute_process(",
         '    COMMAND "${Python_EXECUTABLE}" -m nanobind --cmake_dir',
@@ -498,8 +498,7 @@ class BuildExtension(build_ext):
         if platform.system() != "Darwin":
             raise RuntimeError("MetalExtension is only supported on macOS.")
 
-        ext_fullpath = Path.cwd() / self.get_ext_fullpath(ext.name)  # type: ignore[no-untyped-call]
-        output_dir = ext_fullpath.parent.resolve()
+        output_dir = Path(self.get_ext_fullpath(ext.name)).parent.resolve()
         output_dir.mkdir(parents=True, exist_ok=True)
 
         extra_cmake_args = shlex.split(os.environ.get("CMAKE_ARGS", ""))
@@ -593,9 +592,7 @@ class CMakeExtension(Extension):
 
 class CMakeBuild(build_ext):
     def build_extension(self, ext: CMakeExtension) -> None:
-        # Must be in this form due to bug in .resolve() only fixed in Python 3.10+
-        ext_fullpath = Path.cwd() / self.get_ext_fullpath(ext.name)  # type: ignore[no-untyped-call]
-        extdir = ext_fullpath.parent.resolve()
+        extdir = Path(self.get_ext_fullpath(ext.name)).parent.resolve()
 
         debug = int(os.environ.get("DEBUG", 0)) if self.debug is None else self.debug
         cfg = "Debug" if debug else "Release"

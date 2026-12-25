@@ -957,11 +957,10 @@ class Muon(Optimizer):
                 update = mx.reshape(update, (update.shape[0], -1))
 
             update = self._zeropower_via_newtonschulz5(update, steps=self.ns_steps)
+            lr *= max(1, update.shape[-2] / update.shape[-1]) ** 0.5
 
             if reshape_needed:
                 update = mx.reshape(update, original_shape)
-
-            lr *= max(1, update.shape[-2] / update.shape[-1]) ** 0.5
 
         return parameter - lr * update
 

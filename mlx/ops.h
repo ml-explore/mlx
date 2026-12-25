@@ -384,9 +384,14 @@ MLX_API array matrix_transpose(const array& a, StreamOrDevice s = {});
 MLX_API array
 swapaxes(const array& a, int axis1, int axis2, StreamOrDevice s = {});
 
-/** Move an axis of an array. */
+/** Move axes of an array to new positions. */
 MLX_API array
 moveaxis(const array& a, int source, int destination, StreamOrDevice s = {});
+MLX_API array moveaxis(
+    const array& a,
+    const std::vector<int>& source,
+    const std::vector<int>& destination,
+    StreamOrDevice s = {});
 
 /** Pad an array with a constant value */
 MLX_API array
@@ -579,6 +584,17 @@ MLX_API array isclose(
     StreamOrDevice s = {});
 
 /**
+ * Returns a boolean array of the same shape as `a` that is true where the
+ * element of `a` is in `test_elements`, or false where it is not (inverted
+ * when `invert` is true).
+ */
+MLX_API array isin(
+    const array& a,
+    const array& test_elements,
+    bool invert = false,
+    StreamOrDevice s = {});
+
+/**
  * Reduces the input along the given axes. An output value is true
  * if all the corresponding inputs are true.
  */
@@ -625,6 +641,12 @@ inline array sum(const array& a, StreamOrDevice s = {}) {
 }
 
 /** Sums the elements of an array along the given axes. */
+MLX_API array
+sum(const array& a,
+    const std::vector<int>& axes,
+    bool keepdims,
+    Dtype dtype,
+    StreamOrDevice s = {});
 MLX_API array
 sum(const array& a,
     const std::vector<int>& axes,
@@ -742,6 +764,12 @@ inline array prod(const array& a, StreamOrDevice s = {}) {
 }
 
 /** The product of the elements of an array along the given axes. */
+MLX_API array prod(
+    const array& a,
+    const std::vector<int>& axes,
+    bool keepdims,
+    Dtype dtype,
+    StreamOrDevice s = {});
 MLX_API array prod(
     const array& a,
     const std::vector<int>& axes,
@@ -890,6 +918,16 @@ MLX_API array searchsorted(
     const array& sorted_sequence,
     const array& values,
     const std::string& side = "left",
+    StreamOrDevice s = {});
+
+/**
+ * Find the indices of `values` in `sorted_sequence` using a `sorter`.
+ */
+MLX_API array searchsorted(
+    const array& sorted_sequence,
+    const array& values,
+    const std::string& side,
+    const array& sorter,
     StreamOrDevice s = {});
 
 /** Returns topk elements of the flattened array. */
@@ -1092,6 +1130,9 @@ MLX_API array arctan(const array& a, StreamOrDevice s = {});
 
 /** Inverse tangent of the ratio of two arrays */
 MLX_API array arctan2(const array& a, const array& b, StreamOrDevice s = {});
+
+/** Element-wise hypotenuse of two arrays */
+MLX_API array hypot(const array& a, const array& b, StreamOrDevice s = {});
 
 /** Hyperbolic Sine of the elements of an array */
 MLX_API array sinh(const array& a, StreamOrDevice s = {});
@@ -1618,6 +1659,7 @@ MLX_API array quantized_matmul(
     std::optional<int> group_size = std::nullopt,
     std::optional<int> bits = std::nullopt,
     const std::string& mode = "affine",
+    const std::optional<array>& global_scale = std::nullopt,
     StreamOrDevice s = {});
 
 /** Quantize a matrix along its last axis */
@@ -1646,9 +1688,8 @@ MLX_API array qqmm(
     const array& w, // maybe quantized weights
     const std::optional<array>& w_scales = std::nullopt, // optional scales if w
                                                          // is quantized
-    std::optional<int> group_size = std::nullopt,
-    std::optional<int> bits = std::nullopt,
-    const std::string& mode = "nvfp4",
+    const std::string& mode_x = "nvfp4",
+    const std::optional<std::string>& mode_w = std::nullopt,
     const std::optional<array>& global_scale_x = std::nullopt,
     const std::optional<array>& global_scale_w = std::nullopt,
     StreamOrDevice s = {});
@@ -1681,9 +1722,8 @@ MLX_API array gather_qqmm(
     const std::optional<array>& scales_w = std::nullopt,
     const std::optional<array>& lhs_indices = std::nullopt,
     const std::optional<array>& rhs_indices = std::nullopt,
-    std::optional<int> group_size = std::nullopt,
-    std::optional<int> bits = std::nullopt,
-    const std::string& mode = "nvfp4",
+    const std::string& mode_x = "nvfp4",
+    const std::optional<std::string>& mode_w = std::nullopt,
     const std::optional<array>& global_scale_x = std::nullopt,
     const std::optional<array>& global_scale_w = std::nullopt,
     bool sorted_indices = false,

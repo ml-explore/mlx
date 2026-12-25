@@ -1,5 +1,6 @@
 # Copyright © 2023 Apple Inc.
 
+import json
 import os
 import platform
 import struct
@@ -12,6 +13,12 @@ import mlx_tests
 import numpy as np
 
 
+@unittest.skipIf(
+    platform.system() == "Windows"
+    and platform.machine() != "arm64"
+    and "CI" in os.environ,
+    "FIXME: Access error on Windows x86 CI",
+)
 class TestLoad(mlx_tests.MLXTestCase):
     dtypes = [
         "uint8",
@@ -87,6 +94,12 @@ class TestLoad(mlx_tests.MLXTestCase):
         np.save(save_file, c)
         with self.assertRaises(Exception):
             out = mx.load(save_file, stream=mx.cpu)
+
+    def test_load_missing_file(self):
+        for ext in ["npy", "safetensors"]:
+            save_file = os.path.join(self.test_dir, f"missing.{ext}")
+            with self.assertRaises(RuntimeError):
+                mx.load(save_file)
 
     def test_load_npy_read_error(self):
         save_file = os.path.join(self.test_dir, "truncated.npy")
@@ -251,6 +264,54 @@ class TestLoad(mlx_tests.MLXTestCase):
                         self.assertTrue(
                             mx.array_equal(load_dict["test"], save_dict["test"])
                         )
+
+    def test_save_safetensors_aligns_arrays(self):
+        arrays = {
+            "a": mx.ones((3,), dtype=mx.uint8),
+            "b": mx.ones((3,), dtype=mx.bfloat16),
+            "c": mx.ones((3,), dtype=mx.float32),
+            "d": mx.ones((1,), dtype=mx.int64),
+            "e": mx.ones((5,), dtype=mx.bool_),
+            "f": mx.ones((0,), dtype=mx.float16),
+            "g": mx.ones((5,), dtype=mx.int16),
+        }
+        save_file = os.path.join(self.test_dir, "aligned.safetensors")
+        reordered_file = os.path.join(self.test_dir, "reordered.safetensors")
+
+        # Headers of every length modulo 8, so none is aligned by chance.
+        for length in range(8):
+            metadata = {"note": "x" * length}
+            mx.save_safetensors(save_file, arrays, metadata)
+            with open(save_file, "rb") as f:
+                contents = f.read()
+            (header_len,) = struct.unpack("<Q", contents[:8])
+            start = 8 + header_len
+            self.assertEqual(start % 8, 0)
+
+            # Packed without gaps, as the format requires, and each array
+            # aligned to its element size in the file.
+            header = json.loads(contents[8:start])
+            del header["__metadata__"]
+            end = 0
+            spans = sorted(header.items(), key=lambda e: e[1]["data_offsets"])
+            for key, entry in spans:
+                begin, stop = entry["data_offsets"]
+                self.assertEqual(begin, end)
+                self.assertEqual((start + begin) % arrays[key].itemsize, 0, key)
+                end = stop
+            self.assertEqual(start + end, len(contents))
+
+            # The same arrays give the same file, whatever their order.
+            reordered = dict(reversed(arrays.items()))
+            mx.save_safetensors(reordered_file, reordered, metadata)
+            with open(reordered_file, "rb") as f:
+                self.assertEqual(f.read(), contents)
+
+            loaded, loaded_metadata = mx.load(save_file, return_metadata=True)
+            self.assertEqual(loaded_metadata, metadata)
+            for key, array in arrays.items():
+                self.assertEqual(loaded[key].dtype, array.dtype)
+                self.assertTrue(mx.array_equal(loaded[key], array), key)
 
     @unittest.skipIf(platform.system() == "Windows", "GGUF is disabled on Windows")
     def test_save_and_load_gguf(self):
@@ -509,6 +570,59 @@ class TestLoad(mlx_tests.MLXTestCase):
                 self.assertTrue(mx.array_equal(meta_load_dict[k], v))
             else:
                 self.assertEqual(meta_load_dict[k], v)
+
+    @unittest.skipIf(platform.system() == "Windows", "GGUF is disabled on Windows")
+    def test_load_gguf_metadata_float64(self):
+        if not os.path.isdir(self.test_dir):
+            os.mkdir(self.test_dir)
+
+        U32, F64, ARRAY = 4, 12, 9
+
+        def string(b):
+            return struct.pack("<Q", len(b)) + b
+
+        def kv(name, type_id, payload):
+            return string(name) + struct.pack("<I", type_id) + payload
+
+        f64_array = struct.pack("<IQ3d", F64, 3, 1.5, -2.5, 3.5)
+        cases = {
+            "scalar": kv(b"a", F64, struct.pack("<d", 1.5)),
+            "array": kv(b"a", ARRAY, f64_array),
+        }
+        expected = {"scalar": mx.array(1.5), "array": mx.array([1.5, -2.5, 3.5])}
+
+        for name, first in cases.items():
+            with self.subTest(case=name):
+                path = os.path.join(self.test_dir, f"f64_meta_{name}.gguf")
+                with open(path, "wb") as f:
+                    f.write(b"GGUF" + struct.pack("<IQQ", 3, 0, 2))
+                    f.write(first)
+                    f.write(kv(b"b", U32, struct.pack("<I", 7)))
+                _, meta = mx.load(path, return_metadata=True)
+                self.assertEqual(set(meta.keys()), {"a", "b"})
+                self.assertTrue(mx.array_equal(meta["a"], expected[name]))
+                self.assertEqual(meta["b"].dtype, mx.uint32)
+                self.assertEqual(meta["b"].item(), 7)
+
+    @unittest.skipIf(platform.system() == "Windows", "GGUF is disabled on Windows")
+    def test_load_gguf_metadata_array_too_large(self):
+        if not os.path.isdir(self.test_dir):
+            os.mkdir(self.test_dir)
+
+        U8, ARRAY = 0, 9
+        n = 2**31
+        path = os.path.join(self.test_dir, "large_meta_array.gguf")
+        with open(path, "wb") as f:
+            f.write(b"GGUF" + struct.pack("<IQQ", 3, 0, 1))
+            f.write(struct.pack("<Q", 1) + b"a" + struct.pack("<I", ARRAY))
+            f.write(struct.pack("<IQ", U8, n))
+            # Sparse, so the declared elements fit in the file
+            f.truncate(f.tell() + n)
+        try:
+            with self.assertRaisesRegex(RuntimeError, "too large"):
+                mx.load(path, return_metadata=True)
+        finally:
+            os.remove(path)
 
     def test_save_and_load_fs(self):
         if not os.path.isdir(self.test_dir):

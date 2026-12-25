@@ -208,9 +208,9 @@ template <
 
     kb_min_causal = (q_min / BK);
   } else if (has_window) {
-    int k_max = q_max + window_size - 1;
-    kb_lim = (k_max + BK - 1) / BK;
-    kb_lim = min(params->NK, kb_lim);
+    int64_t k_max = int64_t(q_max) + window_size - 1;
+    int64_t kb_lim_64 = (k_max + BK - 1) / BK;
+    kb_lim = min(int64_t(params->NK), kb_lim_64);
   }
 
   if (has_window) {
@@ -224,8 +224,9 @@ template <
 
     // All queries in the block [q_min, q_max) attend to
     // keys [common_k_min, common_k_max)
-    auto common_k_min = max(0, q_max - window_size);
-    auto common_k_max = q_min + window_size;
+    int common_k_min = max(0, q_max - window_size);
+    int64_t common_k_max =
+        min(int64_t(params->NK) * BK, int64_t(q_min) + window_size);
     kb_win_lo = (common_k_min + BK - 1) / BK;
     kb_win_hi = common_k_max / BK;
   }
@@ -700,9 +701,9 @@ template <
 
     kb_min_causal = (q_min / BK);
   } else if (has_window) {
-    int k_max = q_max + window_size - 1;
-    kb_lim = (k_max + BK - 1) / BK;
-    kb_lim = min(params->NK, kb_lim);
+    int64_t k_max = int64_t(q_max) + window_size - 1;
+    int64_t kb_lim_64 = (k_max + BK - 1) / BK;
+    kb_lim = min(int64_t(params->NK), kb_lim_64);
   }
 
   if (has_window) {
@@ -716,8 +717,9 @@ template <
 
     // All queries in the block [q_min, q_max) attend to
     // keys [common_k_min, common_k_max)
-    auto common_k_min = max(0, q_max - window_size);
-    auto common_k_max = q_min + window_size;
+    int common_k_min = max(0, q_max - window_size);
+    int64_t common_k_max =
+        min(int64_t(params->NK) * BK, int64_t(q_min) + window_size);
     kb_win_lo = (common_k_min + BK - 1) / BK;
     kb_win_hi = common_k_max / BK;
   }

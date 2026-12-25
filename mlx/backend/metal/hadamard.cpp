@@ -185,7 +185,7 @@ void Hadamard::eval_gpu(const std::vector<array>& inputs, array& out) {
     if (in.is_donatable()) {
       out.copy_shared_buffer(in);
     } else {
-      out.set_data(allocator::malloc(out.nbytes()));
+      out.set_data(metal::get_command_encoder(stream()).malloc(out.nbytes()));
     }
     hadamard_mn_contiguous(in, out, m, n1, n2, scale_, d, s);
   } else {

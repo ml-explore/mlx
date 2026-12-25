@@ -98,6 +98,13 @@ class TestCompile(mlx_tests.MLXTestCase):
 
             self.assertTrue(mx.array_equal(mx.compile(fun)(x), fun(x)))
 
+    def test_compile_constants_do_not_collide(self):
+        x = mx.array([1.0, 2.0, 3.0])
+        f1 = mx.compile(lambda x: x * 1.0 + 23.0)
+        f2 = mx.compile(lambda x: x * 12.0 + 3.0)
+        self.assertTrue(mx.array_equal(f1(x), mx.array([24.0, 25.0, 26.0])))
+        self.assertTrue(mx.array_equal(f2(x), mx.array([15.0, 27.0, 39.0])))
+
     def test_compile_tuple_output_in_thread(self):
         @mx.compile
         def fun(x):
@@ -708,6 +715,39 @@ class TestCompile(mlx_tests.MLXTestCase):
         cfun = mx.compile(fun, shapeless=True)
         self.assertTrue(mx.array_equal(fun(x2), cfun(x2)))
 
+        # Reduced axis becoming size 1 at runtime (including CPU backend,
+        # non-contiguous views, and dtype-changing reductions)
+        for dev in [mx.cpu, mx.default_device()]:
+            with mx.stream(dev):
+                csum0 = mx.compile(lambda x: x.sum(axis=0), shapeless=True)
+                mx.eval(csum0(mx.ones((4, 8))))
+                out1 = csum0(mx.arange(8, dtype=mx.float32).reshape(1, 8))
+                mx.eval(out1)
+                self.assertEqual(out1.shape, (8,))
+                self.assertTrue(mx.array_equal(out1, mx.arange(8, dtype=mx.float32)))
+
+                # Strided singleton input
+                s_in = mx.arange(16, dtype=mx.float32).reshape(1, 16)[:, ::2]
+                out_s = csum0(s_in)
+                mx.eval(out_s)
+                self.assertTrue(mx.array_equal(out_s, s_in.sum(axis=0)))
+
+                # Bool -> int32 sum and float (-0.0) -> bool all
+                mx.eval(csum0(mx.ones((3, 4), dtype=mx.bool_)))
+                b_in = mx.array([[True, False, True, False]])
+                out_b = csum0(b_in)
+                mx.eval(out_b)
+                self.assertEqual(out_b.dtype, mx.int32)
+                self.assertTrue(mx.array_equal(out_b, b_in.sum(axis=0)))
+
+                call0 = mx.compile(lambda x: mx.all(x, axis=0), shapeless=True)
+                mx.eval(call0(mx.ones((3, 2), dtype=mx.float32)))
+                nz = mx.array([[-0.0, 1.5]], dtype=mx.float32)
+                out_all = call0(nz)
+                mx.eval(out_all)
+                self.assertEqual(out_all.dtype, mx.bool_)
+                self.assertTrue(mx.array_equal(out_all, mx.array([False, True])))
+
     def test_shapeless_compile_scan(self):
         ops = (mx.cumsum, mx.cumprod, mx.cummin, mx.cummax, mx.logcumsumexp)
         for op, axis, reverse, inclusive in product(
@@ -813,6 +853,25 @@ class TestCompile(mlx_tests.MLXTestCase):
             self.assertEqual(actual.shape, expected.shape)
             self.assertTrue(mx.array_equal(actual, expected))
 
+    def test_shapeless_compile_grouped_conv_grad(self):
+        grad_fn = mx.grad(lambda x, w: mx.conv2d(x, w, groups=2).sum(), (0, 1))
+        trace_count = 0
+
+        def fun(x, w):
+            nonlocal trace_count
+            trace_count += 1
+            return grad_fn(x, w)
+
+        cfun = mx.compile(fun, shapeless=True)
+        w = mx.random.normal((4, 3, 3, 2))
+        # Only the batch size may change after the trace
+        for n in (2, 3, 0):
+            x = mx.random.normal((n, 5, 5, 4))
+            for actual, expected in zip(cfun(x, w), grad_fn(x, w)):
+                self.assertEqual(actual.shape, expected.shape)
+                self.assertTrue(mx.allclose(actual, expected, atol=1e-5))
+        self.assertEqual(trace_count, 1)
+
     def test_shapeless_compile_gather(self):
         x = mx.zeros((1, 1, 32))
 
@@ -899,6 +958,39 @@ class TestCompile(mlx_tests.MLXTestCase):
         value, grad = fun(mx.array(2.0))
         self.assertEqual(value.item(), 3.0)
         self.assertEqual(grad.item(), 1.0)
+
+    def test_compile_container_sizes_in_cache_key(self):
+        def fun(a, *rest):
+            if len(rest) == 1:
+                return a[0] * 10 + rest[0]
+            return a[0] * 10 + rest[0] * 100 + rest[1]
+
+        x, y, z = mx.array([1.0]), mx.array([2.0]), mx.array([3.0])
+        cfun = mx.compile(fun)
+        for _ in range(2):
+            self.assertEqual(cfun([x], y, z).item(), fun([x], y, z).item())
+        self.assertEqual(cfun([x, y], z).item(), fun([x, y], z).item())
+
+        def fun(*args):
+            if len(args) == 1:
+                return args[0]["a"] + args[0]["b"]
+            return args[0]["a"] * 10 + args[2]
+
+        cfun = mx.compile(fun)
+        for _ in range(2):
+            self.assertEqual(
+                cfun({"a": x}, "b", y).item(), fun({"a": x}, "b", y).item()
+            )
+        self.assertEqual(cfun({"a": x, "b": y}).item(), fun({"a": x, "b": y}).item())
+
+    def test_compile_tuple_list_in_cache_key(self):
+        x = mx.array([1.0])
+        cfun = mx.compile(lambda t: type(t)(e * 2 for e in t))
+        for _ in range(2):
+            self.assertIsInstance(cfun([x]), list)
+        out = cfun((x,))
+        self.assertIsInstance(out, tuple)
+        self.assertEqual(out[0].item(), 2.0)
 
     def test_compile_with_constant(self):
         # Test float
@@ -1955,6 +2047,47 @@ class TestCompile(mlx_tests.MLXTestCase):
         out = mx.compile(grad_fn)(wg, wu, x)
         for a, b in zip(out, expected):
             self.assertTrue(mx.allclose(a, b, atol=1e-5))
+
+    def test_compile_recompute(self):
+        # A training step gives the same results when the backward recomputes
+        # forward values. tests/compile_tests.cpp checks what is recomputed.
+        def train_step(w1, w2, x, step):
+            def loss(w1, w2):
+                h = x @ w1
+                return ((h * mx.sigmoid(h)) @ w2).square().mean()
+
+            value, (g1, g2) = mx.value_and_grad(loss, argnums=(0, 1))(w1, w2)
+            lr = 0.1 * mx.exp(-step)
+            return value, w1 - lr * g1, w2 - lr * g2
+
+        w1 = 0.1 * mx.random.normal((8, 16))
+        w2 = 0.1 * mx.random.normal((16, 8))
+        x = mx.random.normal((4, 8))
+        step = mx.array(3.0)
+        expected = train_step(w1, w2, x, step)
+        with mx.config.scoped_update(MLX_COMPILE_RECOMPUTE=1):
+            out = mx.compile(train_step)(w1, w2, x, step)
+        for a, b in zip(out, expected):
+            self.assertTrue(mx.allclose(a, b, atol=1e-5))
+
+    def test_compile_simplify_masked_outer_merge(self):
+        x = mx.array([1.0, 2.0])
+
+        # n = 1 exercises the N <= 100 branch; n = 105 exercises N > 100.
+        for n in (1, 105):
+
+            def fn(x):
+                s = mx.stop_gradient(x)
+                out = mx.sin(s) + mx.sin(x)
+                for _ in range(n):
+                    out = out + mx.sin(s)
+                return out
+
+            out = mx.compile(fn)(x)
+            buf = io.StringIO()
+            mx.export_to_dot(buf, out)
+            self.assertEqual(buf.getvalue().count("Sin"), 1)
+            self.assertTrue(mx.allclose(out, fn(x)))
 
 
 if __name__ == "__main__":

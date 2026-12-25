@@ -6,6 +6,7 @@
 #include <cassert>
 #include <functional>
 #include <map>
+#include <new>
 
 namespace mlx::core {
 
@@ -45,14 +46,22 @@ class BufferCache {
     return buf;
   }
 
-  void recycle_to_cache(T* buf) {
+  bool recycle_to_cache(T* buf) noexcept {
     assert(buf);
-    // Add to cache.
-    BufferHolder* bh = new BufferHolder(buf);
-    add_at_head(bh);
     size_t size = get_size_(buf);
+    auto* bh = new (std::nothrow) BufferHolder(buf);
+    if (!bh) {
+      return false;
+    }
+    try {
+      buffer_pool_.emplace(size, bh);
+    } catch (const std::bad_alloc&) {
+      delete bh;
+      return false;
+    }
+    add_at_head(bh);
     pool_size_ += size;
-    buffer_pool_.emplace(size, bh);
+    return true;
   }
 
   int release_cached_buffers(size_t min_bytes_to_free) {

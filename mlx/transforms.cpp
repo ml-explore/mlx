@@ -9,7 +9,6 @@
 #include <sstream>
 #include <stack>
 #include <unordered_map>
-#include <unordered_set>
 
 #include "mlx/backend/cpu/eval.h"
 #include "mlx/backend/gpu/eval.h"
@@ -138,6 +137,10 @@ int& detail::InExportTracing::counter() {
 int& detail::RetainGraph::tracing_counter() {
   static thread_local int tracing_counter_{0};
   return tracing_counter_;
+}
+int& detail::InBackward::counter() {
+  static thread_local int counter_{0};
+  return counter_;
 }
 
 array eval_impl(std::vector<array> outputs, bool async) {
@@ -333,7 +336,7 @@ array eval_impl(std::vector<array> outputs, bool async) {
       }
 
       if (arr.primitive().device() == Device::gpu) {
-        gpu::eval(arr);
+        gpu::eval(arr, needs_fence.contains(arr.id()));
       } else {
         cpu::eval(arr);
       }
@@ -359,27 +362,35 @@ array eval_impl(std::vector<array> outputs, bool async) {
             }
           };
 
-      arr.set_status(array::Status::evaluated);
       // TODO Maybe always want the fence coherent kernel in the same cbuf
       // as the other kernels?
       maybe_update_fence(arr);
       for (auto& sib : arr.siblings()) {
-        sib.set_status(array::Status::evaluated);
         maybe_update_fence(sib);
       }
       if (!arr.is_tracer()) {
         arr.detach();
       }
     }
+
+    // Signal the event in its stream
+    for (auto& s : open_streams) {
+      if (auto e = events.find(s.index); e != events.end()) {
+        e->second.signal(s);
+      }
+      if (s.device == Device::gpu) {
+        gpu::finalize(s);
+      }
+    }
   } catch (...) {
     // A primitive threw from inside its eval (e.g. argument validation in
-    // eval_gpu, or a JIT compile failure). Arrays evaluated earlier in this
-    // tape are already marked evaluated, but their kernels sit in pending
-    // command buffers that only the epilogue below would commit, and events
-    // attached during this eval would never be signaled. Left that way, a
-    // later read of an affected array returns an unwritten buffer or blocks
-    // forever. Signal the events and flush the touched streams, then let the
-    // exception propagate.
+    // eval_gpu, or a JIT compile failure), or signaling or finalizing a stream
+    // failed. Arrays evaluated earlier in this tape are already marked
+    // evaluated, but their kernels sit in pending command buffers that only
+    // the finalize step would commit, and events attached during this eval
+    // would never be signaled. Left that way, a later read of an affected
+    // array returns an unwritten buffer or blocks forever. Signal the events
+    // and flush the touched streams, then let the exception propagate.
     for (auto& [idx, e] : events) {
       try {
         auto es = e.stream();
@@ -405,16 +416,6 @@ array eval_impl(std::vector<array> outputs, bool async) {
       }
     }
     throw;
-  }
-
-  // Signal the event in its stream
-  for (auto& s : open_streams) {
-    if (auto e = events.find(s.index); e != events.end()) {
-      e->second.signal(s);
-    }
-    if (s.device == Device::gpu) {
-      gpu::finalize(s);
-    }
   }
 
   return synchronizer;
@@ -503,8 +504,8 @@ std::pair<std::vector<array>, std::vector<array>> vjp(
 
   // Topologically sort the compute graph, add graph nodes
   // to the tape which need a gradient.
-  std::unordered_set<std::uintptr_t> cache;
-  std::unordered_set<std::uintptr_t> calc_grad;
+  SmallUnorderedSet<std::uintptr_t> cache;
+  SmallUnorderedSet<std::uintptr_t> calc_grad;
   for (int i = 0, j = 0; i < primals_.size(); ++i) {
     auto& primal = primals_[i];
     primal.set_tracer(false);
@@ -555,12 +556,17 @@ std::pair<std::vector<array>, std::vector<array>> vjp(
 
   // Run the tape backwards, computing vector-jacobian
   // products for each primitive
+  detail::InBackward in_backward;
   std::unordered_map<std::uintptr_t, array> cotan_map;
   for (auto [out_idx, cotan_idx] : output_cotan_pairs) {
     auto& o = outputs[out_idx];
     auto s = o.has_primitive() ? o.primitive().stream()
                                : default_stream(default_device());
-    cotan_map.insert({o.id(), astype(cotans[cotan_idx], o.dtype(), s)});
+    auto cotan = astype(cotans[cotan_idx], o.dtype(), s);
+    auto [it, inserted] = cotan_map.try_emplace(o.id(), cotan);
+    if (!inserted) {
+      it->second = add(it->second, cotan, s);
+    }
   }
   for (auto it = tape.rbegin(); it != tape.rend(); ++it) {
     auto& a = *it;
@@ -672,8 +678,8 @@ std::pair<std::vector<array>, std::vector<array>> jvp(
 
   // Topologically sort the compute graph, record outputs
   // in the tape if a gradient is needed.
-  std::unordered_set<std::uintptr_t> cache;
-  std::unordered_set<std::uintptr_t> calc_grad;
+  SmallUnorderedSet<std::uintptr_t> cache;
+  SmallUnorderedSet<std::uintptr_t> calc_grad;
   for (auto& primal : primals_) {
     primal.set_tracer(false);
     calc_grad.insert(primal.id());
@@ -894,8 +900,8 @@ std::vector<array> vmap_replace(
   }
 
   std::unordered_map<std::uintptr_t, std::pair<array, int>> tmap;
-  std::unordered_set<std::uintptr_t> needs_vmap;
-  std::unordered_set<std::uintptr_t> cache;
+  SmallUnorderedSet<std::uintptr_t> needs_vmap;
+  SmallUnorderedSet<std::uintptr_t> cache;
   for (int i = 0; i < s_inputs.size(); ++i) {
     auto in = s_inputs[i];
     if (in_axes[i] != -1) {

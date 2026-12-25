@@ -534,7 +534,10 @@ void init_array(nb::module_& m) {
                      nb::dtype<mx::bfloat16_t>()),
                   mx::bfloat16));
             } else {
-              new (&arr) mx::array(nd_array_to_mlx(nd, std::nullopt));
+              auto dtype = (val == mx::Dtype::Val::float64)
+                  ? std::optional<mx::Dtype>(mx::float64)
+                  : std::nullopt;
+              new (&arr) mx::array(nd_array_to_mlx(nd, dtype));
             }
           })
       .def(
@@ -1253,7 +1256,23 @@ void init_array(nb::module_& m) {
           "See :func:`any`.")
       .def(
           "moveaxis",
-          &mx::moveaxis,
+          [](const mx::array& a,
+             const std::variant<int, std::vector<int>>& source,
+             const std::variant<int, std::vector<int>>& destination,
+             mx::StreamOrDevice s) {
+            if (std::holds_alternative<int>(source) &&
+                std::holds_alternative<int>(destination)) {
+              return mx::moveaxis(
+                  a, std::get<int>(source), std::get<int>(destination), s);
+            }
+            auto to_vec = [](const std::variant<int, std::vector<int>>& v) {
+              if (auto pv = std::get_if<int>(&v); pv) {
+                return std::vector<int>{*pv};
+              }
+              return std::get<std::vector<int>>(v);
+            };
+            return mx::moveaxis(a, to_vec(source), to_vec(destination), s);
+          },
           "source"_a,
           "destination"_a,
           nb::kw_only(),

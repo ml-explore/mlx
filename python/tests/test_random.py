@@ -40,6 +40,17 @@ class TestRandom(mlx_tests.MLXTestCase):
         keys = mx.random.split(key, 10)
         self.assertEqual(keys.shape, (10, 2))
 
+    def test_key_negative_stride(self):
+        key = mx.random.key(7)[::-1]
+        expected = mx.random.uniform(shape=(16,), key=mx.contiguous(key))
+        self.assertTrue(
+            mx.array_equal(mx.random.uniform(shape=(16,), key=key), expected)
+        )
+        k1, k2 = mx.random.split(key)
+        r1, r2 = mx.random.split(mx.contiguous(key))
+        self.assertTrue(mx.array_equal(k1, r1))
+        self.assertTrue(mx.array_equal(k2, r2))
+
     def test_uniform(self):
         key = mx.random.key(0)
         a = mx.random.uniform(key=key)
@@ -65,6 +76,14 @@ class TestRandom(mlx_tests.MLXTestCase):
 
         with self.assertRaises(ValueError):
             mx.random.uniform(shape=(2, -3))
+
+        # float64 is supported on the CPU
+        with mx.stream(mx.cpu):
+            a = mx.random.uniform(shape=(1000,), dtype=mx.float64)
+            self.assertEqual(a.dtype, mx.float64)
+            self.assertTrue(mx.all((a >= 0) & (a < 1)).item())
+            a = mx.random.truncated_normal(-1, 1, shape=(10,), dtype=mx.float64)
+            self.assertEqual(a.dtype, mx.float64)
 
     def test_normal_and_laplace(self):
         # Same tests for normal and laplace.

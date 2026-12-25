@@ -61,6 +61,24 @@ norm(const array& a, int axis, bool keepdims = false, StreamOrDevice s = {}) {
   return norm(a, std::vector<int>{axis}, keepdims, s);
 }
 
+/**
+ * Compute vector norm.
+ */
+MLX_API array vector_norm(
+    const array& a,
+    const double ord = 2.0,
+    const std::optional<std::vector<int>>& axis = std::nullopt,
+    bool keepdims = false,
+    StreamOrDevice s = {});
+inline array vector_norm(
+    const array& a,
+    const double ord,
+    int axis,
+    bool keepdims = false,
+    StreamOrDevice s = {}) {
+  return vector_norm(a, ord, std::vector<int>{axis}, keepdims, s);
+}
+
 MLX_API std::pair<array, array> qr(const array& a, StreamOrDevice s = {});
 
 MLX_API std::vector<array>
@@ -74,10 +92,17 @@ MLX_API array inv(const array& a, StreamOrDevice s = {});
 MLX_API array
 tri_inv(const array& a, bool upper = false, StreamOrDevice s = {});
 
+MLX_API array matrix_power(const array& a, int n, StreamOrDevice s = {});
+
 MLX_API array
 cholesky(const array& a, bool upper = false, StreamOrDevice s = {});
 
 MLX_API array pinv(const array& a, StreamOrDevice s = {});
+
+MLX_API array matrix_rank(
+    const array& a,
+    const std::optional<array>& rtol = std::nullopt,
+    StreamOrDevice s = {});
 
 MLX_API array
 cholesky_inv(const array& a, bool upper = false, StreamOrDevice s = {});

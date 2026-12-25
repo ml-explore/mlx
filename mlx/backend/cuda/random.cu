@@ -101,7 +101,7 @@ __global__ void rbits(
     return;
   }
 
-  auto kidx = 2 * index_x;
+  int64_t kidx = 2 * index_x;
   auto k1_elem = elem_to_loc(kidx, key_shape.data(), key_strides.data(), ndim);
   auto k2_elem =
       elem_to_loc(kidx + 1, key_shape.data(), key_strides.data(), ndim);

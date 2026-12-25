@@ -26,8 +26,10 @@ void RMSNorm::eval_gpu(
     return;
   }
 
+  auto& compute_encoder = metal::get_command_encoder(s);
+
   // Make sure that the last dimension is contiguous
-  auto set_output = [&s, &out](const array& x) {
+  auto set_output = [&s, &out, &compute_encoder](const array& x) {
     bool no_copy = x.flags().contiguous && x.strides()[x.ndim() - 1] == 1;
     if (no_copy && x.ndim() > 1) {
       auto s = x.strides()[x.ndim() - 2];
@@ -38,7 +40,7 @@ void RMSNorm::eval_gpu(
         out.copy_shared_buffer(x);
       } else {
         out.set_data(
-            allocator::malloc(x.data_size() * x.itemsize()),
+            compute_encoder.malloc(x.data_size() * x.itemsize()),
             x.data_size(),
             x.strides(),
             x.flags());
@@ -65,7 +67,6 @@ void RMSNorm::eval_gpu(
     op_name += "_looped";
   }
   op_name += type_to_name(out);
-  auto& compute_encoder = metal::get_command_encoder(s);
   {
     auto kernel = d.get_kernel(op_name);
 
@@ -138,7 +139,7 @@ void RMSNormVJP::eval_gpu(
     gx.copy_shared_buffer(g);
     g_in_gx = true;
   } else {
-    gx.set_data(allocator::malloc(gx.nbytes()));
+    gx.set_data(compute_encoder.malloc(gx.nbytes()));
   }
   if (g_copied && !g_in_gx) {
     compute_encoder.add_temporary(g);
@@ -157,14 +158,10 @@ void RMSNormVJP::eval_gpu(
 
   // Allocate the gradient accumulator gw and a temporary to store the
   // gradients before they are accumulated.
-  array gw_temp = (has_w)
-      ? array({n_groups, x.shape().back()}, gw.dtype(), nullptr, {})
+  array gw_temp = has_w
+      ? scratch_alloc({n_groups, x.shape().back()}, gw.dtype(), compute_encoder)
       : w;
-  if (has_w) {
-    gw_temp.set_data(allocator::malloc(gw_temp.nbytes()));
-    compute_encoder.add_temporary(gw_temp);
-  }
-  gw.set_data(allocator::malloc(gw.nbytes()));
+  gw.set_data(compute_encoder.malloc(gw.nbytes()));
 
   const int simd_size = 32;
   const int n_reads = RMS_N_READS;
@@ -244,8 +241,10 @@ void LayerNorm::eval_gpu(
     return;
   }
 
+  auto& compute_encoder = metal::get_command_encoder(s);
+
   // Make sure that the last dimension is contiguous
-  auto set_output = [&s, &out](const array& x) {
+  auto set_output = [&s, &out, &compute_encoder](const array& x) {
     bool no_copy = x.flags().contiguous && x.strides()[x.ndim() - 1] == 1;
     if (no_copy && x.ndim() > 1) {
       auto s = x.strides()[x.ndim() - 2];
@@ -256,7 +255,7 @@ void LayerNorm::eval_gpu(
         out.copy_shared_buffer(x);
       } else {
         out.set_data(
-            allocator::malloc(x.data_size() * x.itemsize()),
+            compute_encoder.malloc(x.data_size() * x.itemsize()),
             x.data_size(),
             x.strides(),
             x.flags());
@@ -285,7 +284,6 @@ void LayerNorm::eval_gpu(
     n_reads = 4;
   }
   op_name += type_to_name(out);
-  auto& compute_encoder = metal::get_command_encoder(s);
   {
     auto kernel = d.get_kernel(op_name);
 
@@ -372,7 +370,7 @@ void LayerNormVJP::eval_gpu(
     gx.copy_shared_buffer(g);
     g_in_gx = true;
   } else {
-    gx.set_data(allocator::malloc(gx.nbytes()));
+    gx.set_data(compute_encoder.malloc(gx.nbytes()));
   }
   if (g_copied && !g_in_gx) {
     compute_encoder.add_temporary(g);
@@ -389,12 +387,12 @@ void LayerNormVJP::eval_gpu(
     if (!g_in_gx && donate_g) {
       gw_temp.copy_shared_buffer(g);
     } else {
-      gw_temp.set_data(allocator::malloc(gw_temp.nbytes()));
+      gw_temp.set_data(compute_encoder.malloc(gw_temp.nbytes()));
       compute_encoder.add_temporary(gw_temp);
     }
   }
-  gw.set_data(allocator::malloc(gw.nbytes()));
-  gb.set_data(allocator::malloc(gb.nbytes()));
+  gw.set_data(compute_encoder.malloc(gw.nbytes()));
+  gb.set_data(compute_encoder.malloc(gb.nbytes()));
 
   // Finish with the gradient for b in case we had a b
   if (gb.ndim() == 1 && gb.size() == axis_size) {

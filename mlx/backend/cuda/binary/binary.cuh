@@ -229,7 +229,7 @@ constexpr bool supports_binary_op() {
   if (std::is_same_v<Op, LogAddExp>) {
     return std::is_same_v<In, Out> && is_inexact_v<In>;
   }
-  if (std::is_same_v<Op, ArcTan2>) {
+  if (std::is_same_v<Op, ArcTan2> || std::is_same_v<Op, Hypot>) {
     return std::is_same_v<In, Out> && is_floating_v<In>;
   }
   if (std::is_same_v<Op, BitwiseAnd> || std::is_same_v<Op, BitwiseOr> ||

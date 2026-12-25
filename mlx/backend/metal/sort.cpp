@@ -60,15 +60,17 @@ void single_block_sort(
   contiguous &= single_dim(nc_shape, out_nc_str, out_stride_segment_axis);
 
   // Prepare kernel name
-  std::ostringstream kname;
-  kname << (contiguous ? "c" : "nc");
-  if (argsort) {
-    kname << "arg";
-  }
-
-  kname << "_block_sort_" << type_to_name(in) << "_" << type_to_name(out)
-        << "_bn" << bn << "_tn" << tn;
-  auto kernel = get_sort_kernel(d, kname.str(), in, out, bn, tn);
+  std::string kname;
+  kname.reserve(64);
+  // clang-format off
+  concatenate(
+      kname,
+      contiguous ? "c" : "nc",
+      argsort ? "arg" : "",
+      "_block_sort_", type_to_name(in),
+      '_', type_to_name(out),
+      "_bn", bn, "_tn", tn); // clang-format on
+  auto kernel = get_sort_kernel(d, kname, in, out, bn, tn);
 
   // Prepare command encoder
   auto& compute_encoder = metal::get_command_encoder(s);
@@ -138,6 +140,8 @@ void multi_block_sort(
   int size_sorted_axis = in.shape(axis);
   int stride_sorted_axis = in.strides()[axis];
 
+  auto& compute_encoder = metal::get_command_encoder(s);
+
   // Make temporary copies
   array dev_vals_0({n_rows, size_sorted_axis}, in.dtype(), nullptr, {});
   array dev_vals_1({n_rows, size_sorted_axis}, in.dtype(), nullptr, {});
@@ -148,25 +152,26 @@ void multi_block_sort(
   array block_partitions({n_rows, n_blocks + 1}, uint32, nullptr, {});
 
   // Do allocations
-  dev_vals_0.set_data(allocator::malloc(dev_vals_0.nbytes()));
-  dev_vals_1.set_data(allocator::malloc(dev_vals_1.nbytes()));
-  dev_idxs_0.set_data(allocator::malloc(dev_idxs_0.nbytes()));
-  dev_idxs_1.set_data(allocator::malloc(dev_idxs_1.nbytes()));
-  block_partitions.set_data(allocator::malloc(block_partitions.nbytes()));
+  dev_vals_0.set_data(compute_encoder.malloc(dev_vals_0.nbytes()));
+  dev_vals_1.set_data(compute_encoder.malloc(dev_vals_1.nbytes()));
+  dev_idxs_0.set_data(compute_encoder.malloc(dev_idxs_0.nbytes()));
+  dev_idxs_1.set_data(compute_encoder.malloc(dev_idxs_1.nbytes()));
+  block_partitions.set_data(compute_encoder.malloc(block_partitions.nbytes()));
 
   std::vector<array> copies = {
       dev_vals_0, dev_vals_1, dev_idxs_0, dev_idxs_1, block_partitions};
 
-  // Prepare command encoder
-  auto& compute_encoder = metal::get_command_encoder(s);
-
   // Do blockwise sort
   {
-    std::ostringstream kname;
-    kname << "sort_mbsort_" << type_to_name(dev_vals_0) << "_"
-          << type_to_name(dev_idxs_0) << "_bn" << bn << "_tn" << tn;
-    auto kernel =
-        get_mb_sort_kernel(d, kname.str(), dev_vals_0, dev_idxs_0, bn, tn);
+    std::string kname;
+    kname.reserve(64);
+    // clang-format off
+    concatenate(
+        kname,
+        "sort_mbsort_", type_to_name(dev_vals_0),
+        '_', type_to_name(dev_idxs_0),
+        "_bn", bn, "_tn", tn); // clang-format on
+    auto kernel = get_mb_sort_kernel(d, kname, dev_vals_0, dev_idxs_0, bn, tn);
     compute_encoder.set_compute_pipeline_state(kernel);
 
     compute_encoder.set_input_array(in, 0);
@@ -202,12 +207,17 @@ void multi_block_sort(
 
     // Do partition
     {
-      std::ostringstream kname;
-      kname << "partition_mbsort_" << type_to_name(dev_vals_in) << "_"
-            << type_to_name(dev_idxs_in) << "_bn" << bn << "_tn" << tn;
+      std::string kname;
+      kname.reserve(64);
+      // clang-format off
+      concatenate(
+          kname,
+          "partition_mbsort_", type_to_name(dev_vals_in),
+          '_', type_to_name(dev_idxs_in),
+          "_bn", bn, "_tn", tn); // clang-format on
 
       auto kernel =
-          get_mb_sort_kernel(d, kname.str(), dev_vals_0, dev_idxs_0, bn, tn);
+          get_mb_sort_kernel(d, kname, dev_vals_0, dev_idxs_0, bn, tn);
       compute_encoder.set_compute_pipeline_state(kernel);
 
       compute_encoder.set_output_array(block_partitions, 0);
@@ -225,12 +235,17 @@ void multi_block_sort(
 
     // Do merge
     {
-      std::ostringstream kname;
-      kname << "merge_mbsort_" << type_to_name(dev_vals_in) << "_"
-            << type_to_name(dev_idxs_in) << "_bn" << bn << "_tn" << tn;
+      std::string kname;
+      kname.reserve(64);
+      // clang-format off
+      concatenate(
+          kname,
+          "merge_mbsort_", type_to_name(dev_vals_in),
+          '_', type_to_name(dev_idxs_in),
+          "_bn", bn, "_tn", tn); // clang-format on
 
       auto kernel =
-          get_mb_sort_kernel(d, kname.str(), dev_vals_0, dev_idxs_0, bn, tn);
+          get_mb_sort_kernel(d, kname, dev_vals_0, dev_idxs_0, bn, tn);
       compute_encoder.set_compute_pipeline_state(kernel);
 
       compute_encoder.set_input_array(block_partitions, 0);
@@ -249,22 +264,30 @@ void multi_block_sort(
     }
   }
 
-  // Copy outputs with appropriate strides
-  auto strides = out.strides();
-  for (int ax = axis + 1; ax < strides.size(); ax++) {
-    strides[ax] *= out.shape(axis);
+  const auto& sorted = argsort ? dev_idxs_out : dev_vals_out;
+  if (axis == in.ndim() - 1) {
+    out.copy_shared_buffer(
+        sorted, out.strides(), sorted.flags(), sorted.data_size());
+    std::erase_if(
+        copies, [&sorted](const array& a) { return a.id() == sorted.id(); });
+  } else {
+    // Copy outputs with appropriate strides
+    auto strides = out.strides();
+    for (int ax = axis + 1; ax < strides.size(); ax++) {
+      strides[ax] *= out.shape(axis);
+    }
+    strides[axis] = 1;
+    copy_gpu_inplace(
+        sorted,
+        out,
+        out.shape(),
+        strides,
+        out.strides(),
+        0,
+        0,
+        CopyType::General,
+        s);
   }
-  strides[axis] = 1;
-  copy_gpu_inplace(
-      (argsort) ? dev_idxs_out : dev_vals_out,
-      out,
-      out.shape(),
-      strides,
-      out.strides(),
-      0,
-      0,
-      (axis == in.ndim() - 1) ? CopyType::Vector : CopyType::General,
-      s);
 
   compute_encoder.add_temporaries(std::move(copies));
 }
@@ -277,6 +300,7 @@ void gpu_merge_sort(
     int axis_,
     bool argsort) {
   if (out.size() == 0) {
+    out.set_data(allocator::malloc(0));
     return;
   }
 
@@ -308,6 +332,10 @@ void gpu_merge_sort(
   int n_per_block = bn * tn;
   int n_blocks = (size_sorted_axis + n_per_block - 1) / n_per_block;
 
+  if (n_blocks == 1 || axis != in.ndim() - 1) {
+    out.set_data(metal::get_command_encoder(s).malloc(out.nbytes()));
+  }
+
   if (n_blocks > 1) {
     return multi_block_sort(s, d, in, out, axis, bn, tn, n_blocks, argsort);
   } else {
@@ -320,8 +348,6 @@ void gpu_merge_sort(
 void ArgSort::eval_gpu(const std::vector<array>& inputs, array& out) {
   assert(inputs.size() == 1);
 
-  out.set_data(allocator::malloc(out.nbytes()));
-
   auto& s = stream();
   auto& d = metal::device(s.device);
   auto& in = inputs[0];
@@ -331,8 +357,6 @@ void ArgSort::eval_gpu(const std::vector<array>& inputs, array& out) {
 
 void Sort::eval_gpu(const std::vector<array>& inputs, array& out) {
   assert(inputs.size() == 1);
-
-  out.set_data(allocator::malloc(out.nbytes()));
 
   auto& s = stream();
   auto& d = metal::device(s.device);
@@ -345,8 +369,6 @@ void ArgPartition::eval_gpu(const std::vector<array>& inputs, array& out) {
   // We direct arg partition to sort for now
   assert(inputs.size() == 1);
 
-  out.set_data(allocator::malloc(out.nbytes()));
-
   auto& s = stream();
   auto& d = metal::device(s.device);
   auto& in = inputs[0];
@@ -357,8 +379,6 @@ void ArgPartition::eval_gpu(const std::vector<array>& inputs, array& out) {
 void Partition::eval_gpu(const std::vector<array>& inputs, array& out) {
   // We direct partition to sort for now
   assert(inputs.size() == 1);
-
-  out.set_data(allocator::malloc(out.nbytes()));
 
   auto& s = stream();
   auto& d = metal::device(s.device);
@@ -372,14 +392,14 @@ void SearchSorted::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto& a = inputs[0];
   auto v = inputs[1];
 
-  out.set_data(allocator::malloc(out.nbytes()));
+  auto& s = stream();
+  auto& compute_encoder = metal::get_command_encoder(s);
+  out.set_data(compute_encoder.malloc(out.nbytes()));
   if (out.size() == 0) {
     return;
   }
 
-  auto& s = stream();
   auto& d = metal::device(s.device);
-  auto& compute_encoder = metal::get_command_encoder(s);
 
   if (a.size() == 0) {
     array zero = array(0, out.dtype());

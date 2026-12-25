@@ -659,7 +659,7 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int C>
     device float* dh [[buffer(14)]],
     // Cached, chunk-local forward intermediates produced by the forward-save
     // pass (see gated_delta_fused_nax): avoids redoing the K@K^T contraction,
-    // the 15-step Neumann inversion, and the W/U/S contraction for delta.
+    // the chunk inversion, and the W/U/S contraction for delta.
     const device float* chunk_mats [[buffer(15)]],
     const device float* chunk_delta [[buffer(16)]], // [B, Hv, n_chunks, C, Dv]
     uint3 thread_position_in_grid [[thread_position_in_grid]],
@@ -1186,7 +1186,7 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int C>
     device float* dh [[buffer(14)]],
     // Cached, chunk-local forward intermediates produced by the forward-save
     // pass (see gated_delta_fused_nax): avoids redoing the K@K^T contraction,
-    // the 15-step Neumann inversion, and the W/U/S contraction for delta.
+    // the chunk inversion, and the W/U/S contraction for delta.
     const device float* chunk_mats [[buffer(15)]],
     const device float* chunk_delta [[buffer(16)]], // [B, Hv, n_chunks, C, Dv]
     uint3 thread_position_in_grid [[thread_position_in_grid]],

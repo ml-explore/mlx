@@ -785,6 +785,17 @@ TEST_CASE("test swap and move axes") {
   CHECK_EQ(moveaxis(a, 0, 1).shape(), Shape{3, 2, 4});
   CHECK_EQ(moveaxis(a, 0, -1).shape(), Shape{3, 4, 2});
   CHECK_EQ(moveaxis(a, -2, 2).shape(), Shape{2, 4, 3});
+
+  // Sequence overloads for moveaxis
+  CHECK_EQ(
+      moveaxis(a, std::vector<int>{}, std::vector<int>{}).shape(),
+      Shape{2, 3, 4});
+  CHECK_EQ(moveaxis(a, {0, 1}, {2, 1}).shape(), Shape{4, 3, 2});
+  CHECK_EQ(moveaxis(a, {0, -1}, {-1, 0}).shape(), Shape{4, 3, 2});
+  CHECK_THROWS_AS(moveaxis(a, {0, 1}, {0}), std::invalid_argument);
+  CHECK_THROWS_AS(moveaxis(a, {0, 0}, {1, 2}), std::invalid_argument);
+  CHECK_THROWS_AS(moveaxis(a, {0, 1}, {2, -1}), std::invalid_argument);
+  CHECK_THROWS_AS(moveaxis(a, {0, 3}, {1, 2}), std::out_of_range);
 }
 
 TEST_CASE("test transpose") {
@@ -1117,6 +1128,31 @@ TEST_CASE("test is close") {
   }
 }
 
+TEST_CASE("test isin") {
+  {
+    array a({1, 2, 3, 4});
+    array test({2, 4});
+    CHECK(array_equal(isin(a, test), array({false, true, false, true}))
+              .item<bool>());
+    CHECK(array_equal(isin(a, test, true), array({true, false, true, false}))
+              .item<bool>());
+  }
+  {
+    // Keeps the shape of the first argument; test_elements is flattened.
+    array a({1, 2, 3, 4}, {2, 2});
+    array test({3, 1}, {2, 1});
+    CHECK(array_equal(isin(a, test), array({true, false, true, false}, {2, 2}))
+              .item<bool>());
+  }
+  {
+    // An empty test set matches nothing.
+    array a({1, 2, 3});
+    array test({});
+    CHECK(
+        array_equal(isin(a, test), array({false, false, false})).item<bool>());
+  }
+}
+
 TEST_CASE("test reduction ops") {
   // Check shapes and throws correctly
   {
@@ -1209,6 +1245,12 @@ TEST_CASE("test reduction ops") {
     x = array({1.0f, 1.0f, 1.0f, 2.0f, 2.0f, 2.0f}, {2, 3});
     CHECK(array_equal(sum(x, 0), full({3}, 3.0f)).item<bool>());
     CHECK(array_equal(sum(x, 1), array({3.0f, 6.0f}, {2})).item<bool>());
+  }
+
+  {
+    auto x = array({1.5f, 2.5f, 3.5f, 4.5f}, {2, 2});
+    CHECK_EQ(sum(x, {0, 1}, false, int32).item<int>(), 10);
+    CHECK_EQ(prod(x, {0, 1}, false, uint8).dtype(), uint8);
   }
 
   // Test unsigned sum
@@ -2395,6 +2437,20 @@ TEST_CASE("test gather") {
   CHECK_EQ(out.item<int>(), 2);
 }
 
+TEST_CASE("test gather partial rows") {
+  auto x = reshape(arange(12), {3, 4});
+  auto out = gather(x, array({0, -2}), 0, {2, 2});
+  CHECK_EQ(out.shape(), Shape{2, 2, 2});
+  CHECK(array_equal(out, array({0, 1, 4, 5, 4, 5, 8, 9}, {2, 2, 2}))
+            .item<bool>());
+
+  x = reshape(arange(24), {3, 2, 4});
+  out = gather(x, array({1}), 0, {2, 1, 4});
+  CHECK_EQ(out.shape(), Shape{1, 2, 1, 4});
+  CHECK(array_equal(out, array({8, 9, 10, 11, 16, 17, 18, 19}, {1, 2, 1, 4}))
+            .item<bool>());
+}
+
 TEST_CASE("test take") {
   // Empty takes
   auto empty = astype(array({}), int32);
@@ -2552,6 +2608,7 @@ TEST_CASE("test take along axis") {
   // Empty arrays
   a = reshape(array({}), {1, 0});
   CHECK_THROWS(take_along_axis(a, array({1}), 0));
+  CHECK_THROWS(take_along_axis(a, array({0}, {1, 1}), 1));
 
   out = take_along_axis(a, reshape(array({1}), {1, 1}), 0);
   eval(out); // Make sure it runs
@@ -2618,6 +2675,8 @@ TEST_CASE("test put along axis") {
   // Empty arrays
   a = reshape(array({}), {1, 0});
   CHECK_THROWS(put_along_axis(a, array({1}), array({0}), 0));
+  CHECK_THROWS(put_along_axis(a, array({0}, {1, 1}), array({0}), 1));
+  CHECK_THROWS(scatter_add_axis(a, array({0}, {1, 1}), array({0}), 1));
 
   auto inds = reshape(astype(array({}), int32), {1, 0});
   out = take_along_axis(a, inds, 0);
@@ -5117,4 +5176,30 @@ TEST_CASE("test ops and their gradients keep the caller's stream") {
     check_stream(outs[0], default_stream(default_device()));
     check_stream(outs[1], s);
   }
+}
+
+TEST_CASE("test searchsorted with sorter") {
+  auto a = array({4.0f, 1.0f, 2.0f, 2.0f});
+  auto sorter = argsort(a);
+  auto v = array({0.0f, 1.0f, 2.0f, 3.0f, 5.0f});
+
+  auto left = searchsorted(a, v, "left", sorter);
+  CHECK(array_equal(left, array({0u, 0u, 1u, 3u, 4u}, uint32)).item<bool>());
+
+  auto right = searchsorted(a, v, "right", sorter);
+  CHECK(array_equal(right, array({0u, 1u, 3u, 3u, 4u}, uint32)).item<bool>());
+
+  auto s = new_stream(Device::cpu);
+  auto on_stream = searchsorted(a, v, "left", sorter, s);
+  CHECK(on_stream.primitive().stream() == s);
+
+  // Invalid sorter checks
+  CHECK_THROWS_AS(
+      searchsorted(a, v, "left", zeros({2, 2}, int32)), std::invalid_argument);
+  CHECK_THROWS_AS(
+      searchsorted(a, v, "left", array({0.0f, 1.0f, 2.0f, 3.0f})),
+      std::invalid_argument);
+  CHECK_THROWS_AS(
+      searchsorted(a, v, "left", array({0, 1, 2}, int32)),
+      std::invalid_argument);
 }

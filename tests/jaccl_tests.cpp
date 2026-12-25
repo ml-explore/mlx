@@ -155,7 +155,7 @@ class FakeRDMAFabric {
     instance_ = this;
 
     std::ranges::transform(
-        std::views::iota(0, 4), std::back_inserter(devices_), [](int i) {
+        std::views::iota(0, 16), std::back_inserter(devices_), [](int i) {
           auto dev = std::make_unique<ibv_device>();
           std::snprintf(dev->name, sizeof(dev->name), "fake_rdma_%d", i);
           return dev;
@@ -232,6 +232,13 @@ class FakeRDMAFabric {
   std::atomic<int> mmio_faults{};
   std::atomic<int> query_qp_calls{};
   std::atomic<int> query_qp_rc{};
+  std::atomic<int> active_qps{};
+  std::atomic<int> active_cqs{};
+  std::atomic<int> active_mrs{};
+  std::atomic<int> dereg_while_qp_alive{};
+  std::atomic<int> dealloc_pd_while_mr_alive{};
+  std::atomic<int> dereg_null_mr{};
+  std::atomic<bool> fail_next_reg_mr{false};
 
  private:
   struct AllGatherSlot {
@@ -279,6 +286,15 @@ class FakeRDMAFabric {
   }
 
   static int dealloc_pd(ibv_pd* pd) {
+    auto* self = instance_;
+    {
+      std::lock_guard lock(self->mutex_);
+      if (self->pd_mrs_[pd] > 0 || self->pd_qps_[pd] > 0) {
+        self->dealloc_pd_while_mr_alive.fetch_add(1);
+      }
+      self->pd_mrs_.erase(pd);
+      self->pd_qps_.erase(pd);
+    }
     delete pd;
     return 0;
   }
@@ -290,10 +306,12 @@ class FakeRDMAFabric {
     fcq->cq.cq_context = fcq;
     fcq->cq.cqe = cqe;
     fcq->cq.channel = channel;
+    instance_->active_cqs.fetch_add(1);
     return &fcq->cq;
   }
 
   static int destroy_cq(ibv_cq* cq) {
+    instance_->active_cqs.fetch_sub(1);
     delete fake_cq(cq);
     return 0;
   }
@@ -314,13 +332,17 @@ class FakeRDMAFabric {
     fqp->send_cq = fake_cq(init_attr->send_cq);
     fqp->recv_cq = fake_cq(init_attr->recv_cq);
     auto& stored = self->qps_[qpn] = std::move(fqp);
+    self->pd_qps_[pd]++;
+    self->active_qps.fetch_add(1);
     return &stored->qp;
   }
 
   static int destroy_qp(ibv_qp* qp) {
     auto* self = instance_;
     std::lock_guard lock(self->mutex_);
+    self->pd_qps_[qp->pd]--;
     self->qps_.erase(qp->qp_num);
+    self->active_qps.fetch_sub(1);
     return 0;
   }
 
@@ -363,6 +385,10 @@ class FakeRDMAFabric {
   }
 
   static ibv_mr* reg_mr(ibv_pd* pd, void* addr, size_t length, int) {
+    auto* self = instance_;
+    if (self->fail_next_reg_mr.exchange(false)) {
+      return nullptr;
+    }
     auto* mr = new ibv_mr{};
     mr->context = pd->context;
     mr->pd = pd;
@@ -370,10 +396,28 @@ class FakeRDMAFabric {
     mr->length = length;
     mr->lkey = 1;
     mr->rkey = 1;
+    {
+      std::lock_guard lock(self->mutex_);
+      self->pd_mrs_[pd]++;
+    }
+    self->active_mrs.fetch_add(1);
     return mr;
   }
 
   static int dereg_mr(ibv_mr* mr) {
+    auto* self = instance_;
+    if (mr == nullptr) {
+      self->dereg_null_mr.fetch_add(1);
+      return -1;
+    }
+    {
+      std::lock_guard lock(self->mutex_);
+      if (self->pd_qps_[mr->pd] > 0) {
+        self->dereg_while_qp_alive.fetch_add(1);
+      }
+      self->pd_mrs_[mr->pd]--;
+    }
+    self->active_mrs.fetch_sub(1);
     delete mr;
     return 0;
   }
@@ -525,6 +569,8 @@ class FakeRDMAFabric {
   std::mutex mutex_;
   uint32_t next_qpn_{1};
   std::unordered_map<uint32_t, std::unique_ptr<FakeQP>> qps_;
+  std::unordered_map<ibv_pd*, int> pd_qps_;
+  std::unordered_map<ibv_pd*, int> pd_mrs_;
   std::atomic<UnplugMode> unplug_mode_{UnplugMode::None};
 
   std::mutex ag_mutex_;
@@ -626,6 +672,56 @@ TEST_CASE("test jaccl device-free mesh and unplug error handling") {
     CHECK_THROWS_AS(
         g0->all_gather(in0.data(), out0.data(), count), std::runtime_error);
     CHECK_EQ(fabric.mmio_faults.load(), 0);
+  }
+}
+
+TEST_CASE(
+    "test jaccl mesh all_gather with messages over 2 GiB" * doctest::skip()) {
+  constexpr size_t page = 4096;
+  constexpr size_t n_bytes = (size_t{1} << 31) + (size_t{1} << 20);
+  constexpr size_t n_pages = n_bytes / page;
+  auto pattern = [](int rank, size_t p) {
+    return static_cast<char>(((p + 1) * 0x9E3779B97F4A7C15ULL >> 56) + rank);
+  };
+
+  FakeRDMAFabric fabric;
+  auto [g0, g1] = make_groups(
+      fabric,
+      {
+          {{}, {"fake_rdma_0"}},
+          {{"fake_rdma_1"}, {}},
+      },
+      false);
+  REQUIRE(g0);
+  REQUIRE(g1);
+
+  auto make_input = [&](int rank) {
+    auto in = std::make_unique_for_overwrite<char[]>(n_bytes);
+    std::ranges::for_each(std::views::iota(size_t{0}, n_pages), [&](size_t p) {
+      std::fill_n(in.get() + p * page, page, pattern(rank, p));
+    });
+    return in;
+  };
+  auto in0 = make_input(0);
+  auto in1 = make_input(1);
+  auto out0 = std::make_unique_for_overwrite<char[]>(2 * n_bytes);
+  auto out1 = std::make_unique_for_overwrite<char[]>(2 * n_bytes);
+
+  std::thread t0([&] { g0->all_gather(in0.get(), out0.get(), n_bytes); });
+  std::thread t1([&] { g1->all_gather(in1.get(), out1.get(), n_bytes); });
+  t0.join();
+  t1.join();
+
+  for (auto* out : {out0.get(), out1.get()}) {
+    for (int src = 0; src < 2; src++) {
+      const char* slot = out + src * n_bytes;
+      CHECK(
+          std::ranges::all_of(
+              std::views::iota(size_t{0}, n_pages), [&](size_t p) {
+                return slot[p * page] == pattern(src, p) &&
+                    slot[p * page + page - 1] == pattern(src, p);
+              }));
+    }
   }
 }
 
@@ -855,4 +951,64 @@ TEST_CASE("test jaccl treats a send queue error as dead") {
   fabric.set_kernel_state(c.queue_pair, IBV_QPS_SQE);
 
   CHECK(contains(poll_error_for(c, std::chrono::seconds(5)), "error state"));
+}
+
+TEST_CASE("test jaccl mesh teardown order, failed reg_mr, and config default") {
+  jaccl::Config cfg;
+  CHECK_FALSE(cfg.get_prefer_ring());
+
+  for (int size : {2, 4}) {
+    FakeRDMAFabric fabric;
+    std::vector<std::vector<std::vector<std::string>>> devices(
+        size, std::vector<std::vector<std::string>>(size));
+    int dev_id = 0;
+    for (int i = 0; i < size; i++) {
+      for (int j = 0; j < size; j++) {
+        if (i != j) {
+          devices[i][j].push_back("fake_rdma_" + std::to_string(dev_id++));
+        }
+      }
+    }
+    auto factory = fabric.make_all_gather_factory();
+    std::vector<std::shared_ptr<jaccl::Group>> groups(size);
+    std::vector<std::thread> threads;
+    for (int r = 0; r < size; r++) {
+      threads.emplace_back([&, r] {
+        groups[r] = jaccl::init(
+            jaccl::Config().set_rank(r).set_devices(devices).set_all_gather(
+                factory(r, size)),
+            true);
+      });
+    }
+    for (auto& t : threads) {
+      t.join();
+    }
+
+    groups.clear();
+    CHECK_EQ(fabric.active_qps.load(), 0);
+    CHECK_EQ(fabric.active_cqs.load(), 0);
+    CHECK_EQ(fabric.active_mrs.load(), 0);
+    CHECK_EQ(fabric.dereg_while_qp_alive.load(), 0);
+    CHECK_EQ(fabric.dealloc_pd_while_mr_alive.load(), 0);
+  }
+
+  {
+    FakeRDMAFabric fabric;
+    auto c = make_connection("fake_rdma_0");
+    fabric.fail_next_reg_mr.store(true);
+    {
+      jaccl::SharedBuffer buf(4096);
+      CHECK_THROWS_AS(
+          buf.register_to_protection_domain(c.protection_domain),
+          std::runtime_error);
+      buf.register_to_protection_domain(c.protection_domain);
+      CHECK_EQ(fabric.active_mrs.load(), 1);
+      CHECK_THROWS_AS(
+          buf.register_to_protection_domain(c.protection_domain),
+          std::runtime_error);
+      CHECK_EQ(fabric.active_mrs.load(), 1);
+    }
+    CHECK_EQ(fabric.dereg_null_mr.load(), 0);
+    CHECK_EQ(fabric.active_mrs.load(), 0);
+  }
 }

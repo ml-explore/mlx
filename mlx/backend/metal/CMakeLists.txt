@@ -31,9 +31,16 @@ make_jit_source(indexing/scatter kernels/indexing/indexing.h)
 make_jit_source(indexing/masked_scatter)
 make_jit_source(indexing/gather kernels/indexing/indexing.h)
 make_jit_source(indexing/gather_front kernels/indexing/indexing.h)
-make_jit_source(indexing/gather_axis)
-make_jit_source(indexing/scatter_axis)
+make_jit_source(indexing/gather_axis kernels/indexing/indexing.h)
+make_jit_source(indexing/scatter_axis kernels/indexing/indexing.h)
 make_jit_source(hadamard)
+
+if(MLX_METAL_VERSION GREATER_EQUAL 400
+   AND MACOS_SDK_VERSION VERSION_GREATER_EQUAL 26.2
+   AND CMAKE_OSX_DEPLOYMENT_TARGET VERSION_GREATER_EQUAL 26.2)
+  set(MLX_METAL_HAS_MPP ON)
+  target_compile_definitions(mlx PRIVATE MLX_METAL_HAS_MPP)
+endif()
 
 if(MLX_METAL_JIT)
   target_sources(mlx PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/jit_kernels.cpp)
@@ -86,9 +93,7 @@ if(MLX_METAL_JIT)
 
   make_jit_source(steel/attn/kernels/steel_attention)
 
-  if(MLX_METAL_VERSION GREATER_EQUAL 400
-     AND MACOS_SDK_VERSION VERSION_GREATER_EQUAL 26.2
-     AND CMAKE_OSX_DEPLOYMENT_TARGET VERSION_GREATER_EQUAL 26.2)
+  if(MLX_METAL_HAS_MPP)
 
     make_jit_source(
       steel/gemm/gemm_nax kernels/steel/utils.h kernels/steel/gemm/nax.h
@@ -137,6 +142,7 @@ target_sources(
           ${CMAKE_CURRENT_SOURCE_DIR}/fft.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/hadamard.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/indexing.cpp
+          ${CMAKE_CURRENT_SOURCE_DIR}/linalg.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/logsumexp.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/cross_entropy.cpp
           ${CMAKE_CURRENT_SOURCE_DIR}/matmul.cpp

@@ -2,6 +2,7 @@
 
 #include <filesystem>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #include "doctest/doctest.h"
@@ -160,6 +161,30 @@ TEST_CASE("test export function on different stream") {
 
   // Should make a new stream that we can run computation on
   eval(import_function(file_path)({array({0, 1, 2})}));
+}
+
+TEST_CASE("test import function in another thread") {
+  std::string file_path = get_temp_file("model.mlxfn");
+
+  auto fun = [](const std::vector<array>& args) -> std::vector<array> {
+    return {abs(args[0])};
+  };
+
+  // Exporting leaves this thread with a stream on the device
+  export_function(file_path, fun, {array({0, 1, 2})});
+
+  bool evaluated = false;
+  std::thread t([&] {
+    try {
+      eval(import_function(file_path)({array({0, 1, 2})}));
+      evaluated = true;
+    } catch (const std::runtime_error&) {
+    }
+    clear_streams();
+  });
+  t.join();
+
+  CHECK(evaluated);
 }
 
 TEST_CASE("test export import with metadata") {

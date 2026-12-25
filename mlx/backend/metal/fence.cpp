@@ -65,6 +65,7 @@ void Fence::wait(Stream stream, const array& x, uint32_t value) {
 
   auto& d = metal::device(stream.device);
   auto& compute_encoder = metal::get_command_encoder(stream);
+  auto kernel = d.get_kernel("fence_wait");
 
   compute_encoder.end_encoding();
 
@@ -72,7 +73,6 @@ void Fence::wait(Stream stream, const array& x, uint32_t value) {
   // output starts before this one is done
   compute_encoder.register_output_array(x);
 
-  auto kernel = d.get_kernel("fence_wait");
   MTL::Size kernel_dims = MTL::Size(1, 1, 1);
   compute_encoder.set_compute_pipeline_state(kernel);
 

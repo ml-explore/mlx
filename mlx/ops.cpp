@@ -13,6 +13,7 @@
 #include "mlx/backend/metal/metal.h"
 #include "mlx/fast_primitives.h"
 #include "mlx/ops.h"
+#include "mlx/ops_impl.h"
 #include "mlx/primitives.h"
 #include "mlx/transforms.h"
 #include "mlx/transforms_impl.h"
@@ -111,6 +112,7 @@ void validate_quantized_input(
     std::string_view tag,
     const array& w,
     const array& scales,
+    QuantizationMode qmode,
     int group_size,
     int bits,
     const std::optional<array>& biases = std::nullopt) {
@@ -139,13 +141,28 @@ void validate_quantized_input(
     throw std::invalid_argument(msg.str());
   }
 
-  if (w.shape(-1) * 32 / bits != scales.shape(-1) * group_size) {
-    std::ostringstream msg;
-    msg << "[" << tag << "] The shapes of the weight and scales are "
-        << "incompatible based on bits and group_size. w.shape() == "
-        << w.shape() << " and scales.shape() == " << scales.shape()
-        << " with group_size=" << group_size << " and bits=" << bits;
-    throw std::invalid_argument(msg.str());
+  if (qmode == QuantizationMode::Fp8) {
+    auto num_tiles = [group_size](int n) {
+      return (n + group_size - 1) / group_size;
+    };
+    if (scales.shape(-2) != num_tiles(w.shape(-2)) ||
+        scales.shape(-1) != num_tiles(w.shape(-1) * 32 / bits)) {
+      std::ostringstream msg;
+      msg << "[" << tag << "] Expected one scale per [" << group_size << ", "
+          << group_size << "] tile of the weight. w.shape() == " << w.shape()
+          << " and scales.shape() == " << scales.shape()
+          << " with bits=" << bits;
+      throw std::invalid_argument(msg.str());
+    }
+  } else {
+    if (w.shape(-1) * 32 / bits != scales.shape(-1) * group_size) {
+      std::ostringstream msg;
+      msg << "[" << tag << "] The shapes of the weight and scales are "
+          << "incompatible based on bits and group_size. w.shape() == "
+          << w.shape() << " and scales.shape() == " << scales.shape()
+          << " with group_size=" << group_size << " and bits=" << bits;
+      throw std::invalid_argument(msg.str());
+    }
   }
 }
 
@@ -156,9 +173,10 @@ std::pair<int, int> extract_quantized_matmul_dims(
     const array& scales,
     const std::optional<array>& biases,
     bool transpose,
+    QuantizationMode qmode,
     int group_size,
     int bits) {
-  validate_quantized_input(tag, w, scales, group_size, bits, biases);
+  validate_quantized_input(tag, w, scales, qmode, group_size, bits, biases);
 
   int x_inner_dims = x.shape(-1);
 
@@ -298,9 +316,11 @@ array linspace(
       s);
 }
 
-// Private API used by python bindings.
-MLX_API array
-astype(array a, Dtype dtype, bool force_copy, StreamOrDevice s = {}) {
+array astype(
+    array a,
+    Dtype dtype,
+    bool force_copy,
+    StreamOrDevice s /* = {} */) {
   if (dtype == a.dtype() && !force_copy) {
     return a;
   }
@@ -1708,6 +1728,74 @@ array moveaxis(
   return transpose(a, reorder, s);
 }
 
+array moveaxis(
+    const array& a,
+    const std::vector<int>& source,
+    const std::vector<int>& destination,
+    StreamOrDevice s /* = {} */) {
+  if (source.size() != destination.size()) {
+    throw std::invalid_argument(
+        "[moveaxis] `source` and `destination` arguments must have the same "
+        "number of elements.");
+  }
+  if (source.empty()) {
+    return a;
+  }
+  auto ndim = static_cast<int>(a.ndim());
+  auto normalize = [ndim](const std::vector<int>& axes, const char* name) {
+    std::vector<int> out;
+    out.reserve(axes.size());
+    std::vector<bool> seen(ndim, false);
+    for (int ax : axes) {
+      if (ax < -ndim || ax >= ndim) {
+        std::ostringstream msg;
+        msg << "[moveaxis] Invalid axis " << ax << " for array with " << ndim
+            << " dimensions.";
+        throw std::out_of_range(msg.str());
+      }
+      int norm = ax < 0 ? ax + ndim : ax;
+      if (seen[norm]) {
+        std::ostringstream msg;
+        msg << "[moveaxis] Repeated axis " << ax << " in `" << name
+            << "` argument.";
+        throw std::invalid_argument(msg.str());
+      }
+      seen[norm] = true;
+      out.push_back(norm);
+    }
+    return out;
+  };
+  auto src = normalize(source, "source");
+  auto dst = normalize(destination, "destination");
+
+  std::vector<bool> in_source(ndim, false);
+  std::vector<int> reorder(ndim, -1);
+  for (size_t i = 0; i < src.size(); ++i) {
+    in_source[src[i]] = true;
+    reorder[dst[i]] = src[i];
+  }
+  int pos = 0;
+  for (int ax = 0; ax < ndim; ++ax) {
+    if (!in_source[ax]) {
+      while (reorder[pos] != -1) {
+        ++pos;
+      }
+      reorder[pos++] = ax;
+    }
+  }
+  bool is_identity = true;
+  for (int i = 0; i < ndim; ++i) {
+    if (reorder[i] != i) {
+      is_identity = false;
+      break;
+    }
+  }
+  if (is_identity) {
+    return a;
+  }
+  return transpose(a, reorder, s);
+}
+
 array swapaxes(
     const array& a,
     int axis1,
@@ -2096,8 +2184,10 @@ array nan_to_num(
     return a;
   }
 
-  auto type_to_max = [](const auto& dtype) -> float {
-    if (dtype == float32) {
+  auto type_to_max = [](const auto& dtype) -> double {
+    if (dtype == float64) {
+      return numeric_limits<double>::max();
+    } else if (dtype == float32) {
       return numeric_limits<float>::max();
     } else if (dtype == bfloat16) {
       return numeric_limits<bfloat16_t>::max();
@@ -2110,8 +2200,8 @@ array nan_to_num(
     }
   };
 
-  float posinf = posinf_ ? *posinf_ : type_to_max(dtype);
-  float neginf = neginf_ ? *neginf_ : -type_to_max(dtype);
+  double posinf = posinf_ ? *posinf_ : type_to_max(dtype);
+  double neginf = neginf_ ? *neginf_ : -type_to_max(dtype);
 
   auto out = where(isnan(a, s), array(nan, dtype), a, s);
   out = where(isposinf(a, s), array(posinf, dtype), out, s);
@@ -2168,6 +2258,24 @@ array isclose(
   }
 
   return out;
+}
+
+array isin(
+    const array& a,
+    const array& test_elements,
+    bool invert /* = false */,
+    StreamOrDevice s /* = {} */) {
+  // Compare each element of `a` against every (flattened) test element and
+  // reduce: `a[..., None] == test_elements.flatten()` reduced with `any` over
+  // the trailing axis. An empty `test_elements` matches nothing.
+  auto test = flatten(test_elements, s);
+  if (test.size() == 0) {
+    auto out = full(a.shape(), invert, bool_, s);
+    return out;
+  }
+  auto matches = equal(expand_dims(a, -1, s), test, s);
+  auto out = any(matches, -1, false, s);
+  return invert ? logical_not(out, s) : out;
 }
 
 array all(const array& a, bool keepdims, StreamOrDevice s /* = {}*/) {
@@ -2238,6 +2346,46 @@ array any(
   return any(a, std::vector<int>{axis}, keepdims, s);
 }
 
+namespace {
+
+array sum_or_prod(
+    const array& a,
+    const std::vector<int>& axes,
+    bool keepdims,
+    std::optional<Dtype> dtype,
+    Reduce::ReduceType op,
+    StreamOrDevice s) {
+  if (dtype == bool_) {
+    return op == Reduce::Sum ? any(a, axes, keepdims, s)
+                             : all(a, axes, keepdims, s);
+  }
+
+  auto x = dtype ? astype(a, *dtype, s) : a;
+  auto out_type = x.dtype();
+  if (out_type == bool_ || out_type == int8 || out_type == int16) {
+    out_type = int32;
+  } else if (out_type == uint8 || out_type == uint16) {
+    out_type = uint32;
+  }
+
+  auto [out_shape, sorted_axes, is_noop] =
+      compute_reduce_shape(axes, x.shape());
+  auto out = is_noop
+      ? astype(x, dtype.value_or(out_type), s)
+      : array(
+            std::move(out_shape),
+            out_type,
+            std::make_shared<Reduce>(to_stream(s), op, sorted_axes),
+            {x});
+  if (!keepdims) {
+    out = squeeze(out, sorted_axes, s);
+  }
+  // The reduction kernels accumulate narrow integers in 32 bits.
+  return dtype && out.dtype() != *dtype ? astype(out, *dtype, s) : out;
+}
+
+} // namespace
+
 array sum(const array& a, bool keepdims, StreamOrDevice s /* = {}*/) {
   std::vector<int> axes(a.ndim());
   std::iota(axes.begin(), axes.end(), 0);
@@ -2248,31 +2396,17 @@ array sum(
     const array& a,
     const std::vector<int>& axes,
     bool keepdims /* = false */,
-    StreamOrDevice s /* = {}*/) {
-  if (axes.empty()) {
-    return a;
-  }
-  auto [out_shape, sorted_axes, is_noop] =
-      compute_reduce_shape(axes, a.shape());
-  Dtype out_type = a.dtype();
-  if (issubdtype(a.dtype(), signedinteger)) {
-    out_type = a.dtype().size() <= 4 ? int32 : int64;
-  } else if (issubdtype(a.dtype(), unsignedinteger)) {
-    out_type = a.dtype().size() <= 4 ? uint32 : uint64;
-  } else if (a.dtype() == bool_) {
-    out_type = int32;
-  }
-  auto out = (is_noop)
-      ? astype(a, out_type, s)
-      : array(
-            std::move(out_shape),
-            out_type,
-            std::make_shared<Reduce>(to_stream(s), Reduce::Sum, sorted_axes),
-            {a});
-  if (!keepdims) {
-    out = squeeze(out, sorted_axes, s);
-  }
-  return out;
+    StreamOrDevice s /* = {} */) {
+  return sum_or_prod(a, axes, keepdims, std::nullopt, Reduce::Sum, s);
+}
+
+array sum(
+    const array& a,
+    const std::vector<int>& axes,
+    bool keepdims,
+    Dtype dtype,
+    StreamOrDevice s /* = {} */) {
+  return sum_or_prod(a, axes, keepdims, dtype, Reduce::Sum, s);
 }
 
 array sum(
@@ -2527,31 +2661,17 @@ array prod(
     const array& a,
     const std::vector<int>& axes,
     bool keepdims /* = false */,
-    StreamOrDevice s /* = {}*/) {
-  if (axes.empty()) {
-    return a;
-  }
-  auto [out_shape, sorted_axes, is_noop] =
-      compute_reduce_shape(axes, a.shape());
-  Dtype out_type = a.dtype();
-  if (issubdtype(a.dtype(), signedinteger)) {
-    out_type = a.dtype().size() <= 4 ? int32 : int64;
-  } else if (issubdtype(a.dtype(), unsignedinteger)) {
-    out_type = a.dtype().size() <= 4 ? uint32 : uint64;
-  } else if (a.dtype() == bool_) {
-    out_type = int32;
-  }
-  auto out = (is_noop)
-      ? astype(a, out_type, s)
-      : array(
-            std::move(out_shape),
-            out_type,
-            std::make_shared<Reduce>(to_stream(s), Reduce::Prod, sorted_axes),
-            {a});
-  if (!keepdims) {
-    out = squeeze(out, sorted_axes, s);
-  }
-  return out;
+    StreamOrDevice s /* = {} */) {
+  return sum_or_prod(a, axes, keepdims, std::nullopt, Reduce::Prod, s);
+}
+
+array prod(
+    const array& a,
+    const std::vector<int>& axes,
+    bool keepdims,
+    Dtype dtype,
+    StreamOrDevice s /* = {} */) {
+  return sum_or_prod(a, axes, keepdims, dtype, Reduce::Prod, s);
 }
 
 array prod(
@@ -2931,6 +3051,34 @@ array searchsorted(
       uint32,
       std::make_shared<SearchSorted>(to_stream(s), side == "right"),
       {astype(sorted_sequence, dtype, s), astype(values, dtype, s)});
+}
+
+array searchsorted(
+    const array& sorted_sequence,
+    const array& values,
+    const std::string& side,
+    const array& sorter,
+    StreamOrDevice s /* = {} */) {
+  if (sorter.ndim() != 1) {
+    std::ostringstream msg;
+    msg << "[searchsorted] The sorter must be 1-D but has " << sorter.ndim()
+        << " dimensions.";
+    throw std::invalid_argument(msg.str());
+  }
+  if (!issubdtype(sorter.dtype(), integer)) {
+    std::ostringstream msg;
+    msg << "[searchsorted] The sorter must have an integer dtype, got "
+        << sorter.dtype() << ".";
+    throw std::invalid_argument(msg.str());
+  }
+  if (sorter.size() != sorted_sequence.size()) {
+    std::ostringstream msg;
+    msg << "[searchsorted] The sorter must have the same length as "
+        << "sorted_sequence (" << sorter.size()
+        << " != " << sorted_sequence.size() << ").";
+    throw std::invalid_argument(msg.str());
+  }
+  return searchsorted(take(sorted_sequence, sorter, 0, s), values, side, s);
 }
 
 /** Returns topk elements of the flattened array. */
@@ -3484,6 +3632,18 @@ array arctan2(const array& a, const array& b, StreamOrDevice s /* = {} */) {
       shape, dtype, std::make_shared<ArcTan2>(to_stream(s)), std::move(inputs));
 }
 
+array hypot(const array& a, const array& b, StreamOrDevice s /* = {} */) {
+  if (issubdtype(a.dtype(), complexfloating) ||
+      issubdtype(b.dtype(), complexfloating)) {
+    throw std::invalid_argument("[hypot] Not supported for complex types.");
+  }
+  auto dtype = at_least_float(promote_types(a.dtype(), b.dtype()));
+  auto inputs = broadcast_arrays({astype(a, dtype, s), astype(b, dtype, s)}, s);
+  auto shape = inputs[0].shape();
+  return array(
+      shape, dtype, std::make_shared<Hypot>(to_stream(s)), std::move(inputs));
+}
+
 array sinh(const array& a, StreamOrDevice s /* = {} */) {
   auto dtype = at_least_float(a.dtype());
   auto input = astype(a, dtype, s);
@@ -3637,10 +3797,15 @@ array round(const array& a, int decimals, StreamOrDevice s /* = {} */) {
   return astype(result, a.dtype(), s);
 }
 
+array matmul(const array& a, const array& b, StreamOrDevice s /* = {} */) {
+  return matmul(a, b, /* allow_tf32 = */ true, s);
+}
+
 array matmul(
     const array& in_a,
     const array& in_b,
-    StreamOrDevice s /* = {} */) {
+    bool allow_tf32,
+    StreamOrDevice s) {
   auto a = in_a;
   auto b = in_b;
   if (a.ndim() == 0 || b.ndim() == 0) {
@@ -3700,7 +3865,7 @@ array matmul(
   auto out = array(
       std::move(out_shape),
       out_type,
-      std::make_shared<Matmul>(to_stream(s)),
+      std::make_shared<Matmul>(to_stream(s), allow_tf32),
       {a, b});
 
   if (flattened_a) {
@@ -3937,6 +4102,12 @@ array take_along_axis(
   auto inputs =
       broadcast_arrays({a, indices}, std::vector<int>{axis - int(a.ndim())}, s);
 
+  // Check after the broadcast because another axis can make the indices empty
+  if (a.shape(axis) == 0 && inputs[1].size() != 0) {
+    throw std::invalid_argument(
+        "[take_along_axis] Cannot do a non-empty take from an empty axis.");
+  }
+
   auto out_shape = inputs[1].shape();
   return array(
       std::move(out_shape),
@@ -3964,10 +4135,6 @@ array scatter_axis(
     throw std::invalid_argument(msg.str());
   }
 
-  if (a.size() == 0) {
-    return a;
-  }
-
   auto upd = astype(values, a.dtype(), s);
 
   // Squeeze leading singletons out of update
@@ -3982,6 +4149,15 @@ array scatter_axis(
 
   // Broadcast src, indices, values while ignoring the take axis
   inputs = broadcast_arrays(inputs, {axis - int(a.ndim())}, s);
+
+  // Check after the broadcast because another axis can make the indices empty
+  if (a.shape(axis) == 0 && inputs[1].size() != 0) {
+    throw std::invalid_argument(
+        prefix + " Cannot do a non-empty scatter into an empty axis.");
+  }
+  if (a.size() == 0) {
+    return a;
+  }
 
   auto out_shape = inputs[0].shape();
   return array(
@@ -4256,8 +4432,9 @@ array softmax(
     const std::vector<int>& axes,
     bool precise /* = false */,
     StreamOrDevice s /* = {}*/) {
+  auto dtype = at_least_float(a.dtype());
   if (a.size() == 0) {
-    return a;
+    return astype(a, dtype, s);
   }
   if (a.ndim() == 0 && !axes.empty()) {
     throw std::invalid_argument(
@@ -4277,21 +4454,20 @@ array softmax(
   }
   bool is_complex = issubdtype(a.dtype(), complexfloating);
   if (!is_complex && reduce_last_dim) {
-    auto dtype = at_least_float(a.dtype());
     return array(
         a.shape(),
         dtype,
         std::make_shared<Softmax>(to_stream(s), precise),
         {astype(a, dtype, s)});
   } else {
-    auto in = a;
+    auto in = astype(a, dtype, s);
     if (precise && !is_complex) {
-      in = astype(a, float32, s);
+      in = astype(in, float32, s);
     }
     auto a_max = stop_gradient(max(in, axes, /*keepdims = */ true, s), s);
     auto ex = exp(subtract(in, a_max, s), s);
     return astype(
-        divide(ex, sum(ex, axes, /*keepdims = */ true, s), s), a.dtype(), s);
+        divide(ex, sum(ex, axes, /*keepdims = */ true, s), s), dtype, s);
   }
 }
 
@@ -4836,26 +5012,7 @@ std::pair<int, int> quantization_params_from_mode(
     QuantizationMode mode,
     std::optional<int> group_size_,
     std::optional<int> bits_) {
-  int default_group_size;
-  int default_bits;
-  switch (mode) {
-    case QuantizationMode::Affine:
-      default_group_size = 64;
-      default_bits = 4;
-      break;
-    case QuantizationMode::Nvfp4:
-      default_group_size = 16;
-      default_bits = 4;
-      break;
-    case QuantizationMode::Mxfp4:
-      default_group_size = 32;
-      default_bits = 4;
-      break;
-    case QuantizationMode::Mxfp8:
-      default_group_size = 32;
-      default_bits = 8;
-      break;
-  }
+  auto [default_group_size, default_bits] = quantization_params_from_mode(mode);
   return {
       group_size_.has_value() ? *group_size_ : default_group_size,
       bits_.has_value() ? *bits_ : default_bits};
@@ -4893,6 +5050,14 @@ std::pair<Dtype, QuantizationMode> validate_mode_with_type(
       return {*out_type, qmode};
     } else {
       return {dtype, qmode};
+    }
+  } else if (qmode == QuantizationMode::Fp8) {
+    if (scales.dtype() != float32 && scales.dtype() != bfloat16) {
+      std::ostringstream msg;
+      msg << "[" << tag << "] Scale type must be float32 or bfloat16 for "
+          << "quantization mode 'fp8' but received type " << scales.dtype()
+          << ".";
+      throw std::invalid_argument(msg.str());
     }
   } else if (scales.dtype() != uint8) {
     std::ostringstream msg;
@@ -4950,15 +5115,25 @@ array quantized_matmul(
     std::optional<int> group_size_ /* = std::nullopt */,
     std::optional<int> bits_ /* = std::nullopt */,
     const std::string& mode /* = "affine" */,
+    const std::optional<array>& global_scale /* = std::nullopt */,
     StreamOrDevice s /* = {} */) {
   auto [dtype, qmode] = validate_mode_with_type(
       "quantized_matmul", scales, biases, std::nullopt, mode);
+  validate_global_scale("quantized_matmul", qmode, global_scale);
 
   auto [group_size, bits] =
       quantization_params_from_mode(qmode, group_size_, bits_);
   // Check and extract the quantized matrix shape against x
   auto [w_inner_dims, w_outer_dims] = extract_quantized_matmul_dims(
-      "quantized_matmul", x, w, scales, biases, transpose, group_size, bits);
+      "quantized_matmul",
+      x,
+      w,
+      scales,
+      biases,
+      transpose,
+      qmode,
+      group_size,
+      bits);
 
   if (qmode == QuantizationMode::Affine) {
     dtype = promote_types(x.dtype(), dtype);
@@ -4979,12 +5154,17 @@ array quantized_matmul(
         w,
         astype(scales, dtype, s),
         astype(*biases, dtype, s)};
+  } else if (qmode == QuantizationMode::Fp8) {
+    inputs = {x, w, astype(scales, float32, s)};
   } else {
     inputs = {x, w, scales};
   }
 
   if (x.ndim() > 2 && w.ndim() > 2) {
     inputs = broadcast_arrays(inputs, {-2, -1}, s);
+  }
+  if (global_scale.has_value()) {
+    inputs.push_back(*global_scale);
   }
   auto out_shape = inputs[0].shape();
   out_shape.back() = w_outer_dims;
@@ -4998,10 +5178,12 @@ array quantized_matmul(
 
 void validate_qqmm_mode(std::string_view tag, QuantizationMode qmode) {
   // Affine mode needs biases, and qqmm does not take them.
-  if (qmode == QuantizationMode::Affine) {
+  if (qmode != QuantizationMode::Nvfp4 && qmode != QuantizationMode::Mxfp4 &&
+      qmode != QuantizationMode::Mxfp8) {
     std::ostringstream msg;
     msg << "[" << tag << "] Only 'nvfp4', 'mxfp4' and 'mxfp8' quantization "
-        << "modes are supported but received 'affine'.";
+        << "modes are supported but received '"
+        << quantization_mode_to_string(qmode) << "'.";
     throw std::invalid_argument(msg.str());
   }
 }
@@ -5010,12 +5192,13 @@ void validate_qqmm_inputs(
     const array& x,
     const array& w,
     const std::optional<array>& scales_w,
-    int group_size,
-    int bits,
+    int group_size_x,
+    int group_size_w,
+    int bits_w,
     const std::optional<array>& global_scale_x,
     const std::optional<array>& global_scale_w,
-    QuantizationMode qmode) {
-  // check 2D (for now)
+    QuantizationMode qmode_x,
+    QuantizationMode qmode_w) {
   if (x.ndim() > 2 || w.ndim() > 2) {
     std::ostringstream msg;
     msg << "[qqmm] Only 2D inputs are supported but "
@@ -5024,56 +5207,54 @@ void validate_qqmm_inputs(
     throw std::invalid_argument(msg.str());
   }
   if (w.dtype() == uint32) {
-    // if w is quantized, scales are provided
     if (!scales_w.has_value()) {
-      std::ostringstream msg;
       throw std::invalid_argument(
           "[qqmm] Scales must be provided if second argument is quantized.");
     }
-    // if scales are provided, check compatibility with quantized w
-    else {
-      validate_quantized_input("qqmm", w, *scales_w, group_size, bits);
+    validate_quantized_input(
+        "qqmm", w, *scales_w, qmode_w, group_size_w, bits_w);
+  } else {
+    if (scales_w.has_value()) {
+      throw std::invalid_argument(
+          "[qqmm] Scales must not be provided if second argument is not quantized.");
     }
-  }
-  // if w is not quantized, dtype must be in {f16, bf16, fp32}
-  else {
     if (!issubdtype(w.dtype(), floating) || w.dtype() == float64) {
       std::ostringstream msg;
       msg << "[qqmm] Only real floating types except float64 are supported but "
           << "second argument dtype == " << w.dtype() << ".";
       throw std::invalid_argument(msg.str());
     }
+    if (w.shape(-1) % group_size_w != 0) {
+      std::ostringstream msg;
+      msg << "[qqmm] The last dimension of w with shape " << w.shape()
+          << " must be divisible by group_size " << group_size_w << ".";
+      throw std::invalid_argument(msg.str());
+    }
   }
-  // x dtype must be in {f16, bf16, fp32}
   if (!issubdtype(x.dtype(), floating) || x.dtype() == float64) {
     std::ostringstream msg;
     msg << "[qqmm] Only real floating types except float64 are supported but "
         << "first argument dtype == " << x.dtype() << ".";
     throw std::invalid_argument(msg.str());
   }
-  // validate global scales
-  validate_global_scale("qqmm", qmode, global_scale_x);
-  validate_global_scale("qqmm", qmode, global_scale_w);
-  // For nvfp4 mode, both global scales must be provided together or neither
-  if (qmode == QuantizationMode::Nvfp4) {
-    bool has_x = global_scale_x.has_value();
-    bool has_w = global_scale_w.has_value();
-    if (has_x != has_w) {
-      throw std::invalid_argument(
-          "[qqmm] For nvfp4 mode, either both global_scale_x and "
-          "global_scale_w must be provided, or neither.");
-    }
+  if (x.shape(-1) % group_size_x != 0) {
+    std::ostringstream msg;
+    msg << "[qqmm] The last dimension of x with shape " << x.shape()
+        << " must be divisible by group_size " << group_size_x << ".";
+    throw std::invalid_argument(msg.str());
   }
+  validate_global_scale("qqmm", qmode_x, global_scale_x);
+  validate_global_scale("qqmm", qmode_w, global_scale_w);
 }
 
 std::pair<int, int> extract_qqmm_dims(
     const array& x,
     const array& w,
     const std::optional<array>& scales_w,
-    int group_size,
-    int bits) {
+    QuantizationMode qmode_w,
+    int group_size_w,
+    int bits_w) {
   if (w.dtype() != uint32) {
-    // if w is not quantized, check that last dims match
     if (x.shape(-1) != w.shape(-1)) {
       std::ostringstream msg;
       msg << "[qqmm] Last dimension of first input with shape " << x.shape()
@@ -5083,7 +5264,6 @@ std::pair<int, int> extract_qqmm_dims(
     }
     return std::make_pair(w.shape(-1), w.shape(-2));
   } else {
-    // if w is quantized, extract dims from quantized w
     return extract_quantized_matmul_dims(
         "qqmm",
         x,
@@ -5091,8 +5271,9 @@ std::pair<int, int> extract_qqmm_dims(
         *scales_w,
         std::nullopt,
         /* transpose = */ true,
-        group_size,
-        bits);
+        qmode_w,
+        group_size_w,
+        bits_w);
   }
 }
 
@@ -5100,36 +5281,41 @@ array qqmm(
     const array& in_x,
     const array& w,
     const std::optional<array>& scales_w,
-    std::optional<int> group_size_ /* = std::nullopt */,
-    std::optional<int> bits_ /* = std::nullopt */,
-    const std::string& mode /* = "nvfp4" */,
+    const std::string& mode_x /* = "nvfp4" */,
+    const std::optional<std::string>& mode_w /* = std::nullopt */,
     const std::optional<array>& global_scale_x /* = std::nullopt */,
     const std::optional<array>& global_scale_w /* = std::nullopt */,
     StreamOrDevice s /* = {} */) {
   auto stream = to_stream(s);
-  auto qmode = string_to_quantization_mode(mode, "qqmm");
-  validate_qqmm_mode("qqmm", qmode);
-  // we need to check 2 cases:
-  // 1. w is quantized, scales is provided
-  // 2. w is not quantized, scales is not provided
-  auto [group_size, bits] =
-      quantization_params_from_mode(qmode, group_size_, bits_);
+  auto qmode_x = string_to_quantization_mode(mode_x, "qqmm");
+  auto qmode_w =
+      mode_w ? string_to_quantization_mode(*mode_w, "qqmm") : qmode_x;
+  validate_qqmm_mode("qqmm", qmode_x);
+  validate_qqmm_mode("qqmm", qmode_w);
+  auto [group_size_x, bits_x] = quantization_params_from_mode(qmode_x);
+  auto [group_size_w, bits_w] = quantization_params_from_mode(qmode_w);
 
   // Allow gemv
   auto x = in_x;
   if (x.ndim() == 1) {
-    // Insert a singleton dim in the beginning
     x = expand_dims(x, 0, s);
   } else if (w.ndim() == 2 && x.ndim() > 2) {
     x = flatten(x, 0, -2, s);
   }
 
-  // validate inputs
   validate_qqmm_inputs(
-      x, w, scales_w, group_size, bits, global_scale_x, global_scale_w, qmode);
-  // validate and extract shapes
+      x,
+      w,
+      scales_w,
+      group_size_x,
+      group_size_w,
+      bits_w,
+      global_scale_x,
+      global_scale_w,
+      qmode_x,
+      qmode_w);
   auto [w_inner_dims, w_outer_dims] =
-      extract_qqmm_dims(x, w, scales_w, group_size, bits);
+      extract_qqmm_dims(x, w, scales_w, qmode_w, group_size_w, bits_w);
   std::vector<array> inputs = {
       x,
       w,
@@ -5137,8 +5323,10 @@ array qqmm(
   if (scales_w.has_value()) {
     inputs.push_back(*scales_w);
   }
-  if (global_scale_x.has_value() && global_scale_w.has_value()) {
+  if (global_scale_x.has_value()) {
     inputs.push_back(*global_scale_x);
+  }
+  if (global_scale_w.has_value()) {
     inputs.push_back(*global_scale_w);
   }
 
@@ -5146,8 +5334,13 @@ array qqmm(
   out_shape.back() = w_outer_dims;
   auto out = array(
       std::move(out_shape),
-      x.dtype(), // output dtype is the same as x dtype
-      std::make_shared<QQMatmul>(stream, group_size, bits, qmode),
+      x.dtype(),
+      std::make_shared<QQMatmul>(
+          stream,
+          qmode_x,
+          qmode_w,
+          global_scale_x.has_value(),
+          global_scale_w.has_value()),
       std::move(inputs));
   if (in_x.ndim() > 2) {
     auto orig_shape = in_x.shape();
@@ -5399,6 +5592,10 @@ std::vector<array> quantize(
     const std::optional<array>& global_scale /* = std::nullopt */,
     StreamOrDevice s /* = {} */) {
   auto qmode = string_to_quantization_mode(mode, "quantize");
+  if (qmode == QuantizationMode::Fp8) {
+    throw std::invalid_argument(
+        "[quantize] Quantizing to 'fp8' is not supported yet.");
+  }
   auto [group_size, bits] =
       quantization_params_from_mode(qmode, group_size_, bits_);
   if (!issubdtype(w.dtype(), floating)) {
@@ -5662,6 +5859,10 @@ array dequantize(
     StreamOrDevice s /* = {} */) {
   auto [out_type, qmode] =
       validate_mode_with_type("dequantize", scales, biases, dtype, mode);
+  if (qmode == QuantizationMode::Fp8) {
+    throw std::invalid_argument(
+        "[dequantize] Dequantizing 'fp8' is not supported yet.");
+  }
   auto [group_size, bits] =
       quantization_params_from_mode(qmode, group_size_, bits_);
   if (bits <= 0) {
@@ -5753,12 +5954,17 @@ array gather_qmm(
     bool sorted_indices /* = false */,
     StreamOrDevice s /* = {} */) {
   if (!lhs_indices_ && !rhs_indices_) {
-    if (global_scale) {
-      throw std::invalid_argument(
-          "[gather_qmm] Global scale is not supported without indices.");
-    }
     return quantized_matmul(
-        x, w, scales, biases, transpose, group_size_, bits_, mode, s);
+        x,
+        w,
+        scales,
+        biases,
+        transpose,
+        group_size_,
+        bits_,
+        mode,
+        global_scale,
+        s);
   }
 
   auto [out_type, qmode] =
@@ -5766,7 +5972,7 @@ array gather_qmm(
   auto [group_size, bits] =
       quantization_params_from_mode(qmode, group_size_, bits_);
   auto [w_inner_dims, w_outer_dims] = extract_quantized_matmul_dims(
-      "gather_qmm", x, w, scales, biases, transpose, group_size, bits);
+      "gather_qmm", x, w, scales, biases, transpose, qmode, group_size, bits);
   if (global_scale) {
     if (qmode != QuantizationMode::Nvfp4) {
       throw std::invalid_argument(
@@ -5826,7 +6032,11 @@ array gather_qmm(
         std::move(lhs_indices),
         std::move(rhs_indices)};
   } else {
-    inputs = {astype(x, out_type, s), std::move(w), std::move(scales)};
+    inputs = {
+        astype(x, out_type, s),
+        std::move(w),
+        qmode == QuantizationMode::Fp8 ? astype(scales, float32, s)
+                                       : std::move(scales)};
     if (global_scale) {
       inputs.push_back(*global_scale);
     }
@@ -5853,18 +6063,62 @@ array gather_qqmm(
     const std::optional<array>& scales_w,
     const std::optional<array>& lhs_indices_,
     const std::optional<array>& rhs_indices_,
-    std::optional<int> group_size_,
-    std::optional<int> bits_,
-    const std::string& mode,
+    const std::string& mode_x,
+    const std::optional<std::string>& mode_w,
     const std::optional<array>& global_scale_x,
     const std::optional<array>& global_scale_w,
     bool sorted_indices,
     StreamOrDevice s) {
   auto stream = to_stream(s);
-  auto qmode = string_to_quantization_mode(mode, "gather_qqmm");
-  validate_qqmm_mode("gather_qqmm", qmode);
-  auto [group_size, bits] =
-      quantization_params_from_mode(qmode, group_size_, bits_);
+  auto qmode_x = string_to_quantization_mode(mode_x, "gather_qqmm");
+  auto qmode_w =
+      mode_w ? string_to_quantization_mode(*mode_w, "gather_qqmm") : qmode_x;
+  validate_qqmm_mode("gather_qqmm", qmode_x);
+  validate_qqmm_mode("gather_qqmm", qmode_w);
+  auto [group_size_x, bits_x] = quantization_params_from_mode(qmode_x);
+  auto [group_size_w, bits_w] = quantization_params_from_mode(qmode_w);
+
+  if (w.dtype() == uint32 && !scales_w.has_value()) {
+    throw std::invalid_argument(
+        "[gather_qqmm] Scales must be provided if second argument is quantized.");
+  }
+  if (w.dtype() != uint32 && scales_w.has_value()) {
+    throw std::invalid_argument(
+        "[gather_qqmm] Scales must not be provided if second argument is not quantized.");
+  }
+  if (x.shape(-1) % group_size_x != 0) {
+    std::ostringstream msg;
+    msg << "[gather_qqmm] The last dimension of x with shape " << x.shape()
+        << " must be divisible by group_size " << group_size_x << ".";
+    throw std::invalid_argument(msg.str());
+  }
+  if (w.dtype() != uint32 && w.shape(-1) % group_size_w != 0) {
+    std::ostringstream msg;
+    msg << "[gather_qqmm] The last dimension of w with shape " << w.shape()
+        << " must be divisible by group_size " << group_size_w << ".";
+    throw std::invalid_argument(msg.str());
+  }
+  validate_global_scale("gather_qqmm", qmode_x, global_scale_x);
+  if (global_scale_w.has_value()) {
+    if (qmode_w != QuantizationMode::Nvfp4) {
+      throw std::invalid_argument(
+          "[gather_qqmm] Global scale is only supported for 'nvfp4' "
+          "quantization mode.");
+    }
+    if (global_scale_w->dtype() != float32) {
+      std::ostringstream msg;
+      msg << "[gather_qqmm] Global scale must have dtype float32 but got "
+          << global_scale_w->dtype() << ".";
+      throw std::invalid_argument(msg.str());
+    }
+    Shape expected(w.shape().begin(), w.shape().end() - 2);
+    if (global_scale_w->size() != 1 && global_scale_w->shape() != expected) {
+      std::ostringstream msg;
+      msg << "[gather_qqmm] Global scale must be a scalar or have shape "
+          << expected << " but got " << global_scale_w->shape() << ".";
+      throw std::invalid_argument(msg.str());
+    }
+  }
 
   // Extract indices and broadcast them
   array lhs_indices = indices_or_default("[gather_qqmm]", lhs_indices_, x, s);
@@ -5881,13 +6135,15 @@ array gather_qqmm(
   if (scales_w.has_value()) {
     inputs.push_back(*scales_w);
   }
-  if (global_scale_x.has_value() && global_scale_w.has_value()) {
+  if (global_scale_x.has_value()) {
     inputs.push_back(*global_scale_x);
+  }
+  if (global_scale_w.has_value()) {
     inputs.push_back(*global_scale_w);
   }
 
   auto [w_inner_dims, w_outer_dims] =
-      extract_qqmm_dims(x, w, scales_w, group_size, bits);
+      extract_qqmm_dims(x, w, scales_w, qmode_w, group_size_w, bits_w);
   auto out_shape = lhs_indices.shape();
   out_shape.push_back(x.shape(-2));
   out_shape.push_back(w_outer_dims);
@@ -5896,9 +6152,10 @@ array gather_qqmm(
       x.dtype(),
       std::make_shared<GatherQQMM>(
           stream,
-          group_size,
-          bits,
-          qmode,
+          qmode_x,
+          qmode_w,
+          global_scale_x.has_value(),
+          global_scale_w.has_value(),
           sorted_indices && !rhs_indices_,
           sorted_indices && !lhs_indices_),
       std::move(inputs));
@@ -5990,6 +6247,9 @@ array tensordot(
 }
 
 array outer(const array& a, const array& b, StreamOrDevice s /* = {} */) {
+  if (a.ndim() != 1 || b.ndim() != 1) {
+    throw std::invalid_argument("[outer] Inputs must be 1-D arrays.");
+  }
   return multiply(
       reshape(a, {static_cast<int>(a.size()), 1}, s), flatten(b, s), s);
 }
@@ -6623,13 +6883,14 @@ array diag(const array& a, int k /* = 0 */, StreamOrDevice s /* = {} */) {
   }
 }
 
-array trace(
+namespace {
+
+array trace_diagonal(
     const array& a,
     int offset,
     int axis1,
     int axis2,
-    Dtype dtype,
-    StreamOrDevice s /* = {} */) {
+    StreamOrDevice s) {
   int ndim = a.ndim();
   if (ndim < 2) {
     std::ostringstream msg;
@@ -6659,24 +6920,32 @@ array trace(
         "[trace] axis1 and axis2 cannot be the same axis");
   }
 
-  return sum(
-      astype(diagonal(a, offset, axis1, axis2, s), dtype, s),
-      /* axis = */ -1,
-      /* keepdims = */ false,
-      s);
+  return diagonal(a, offset, axis1, axis2, s);
 }
+
+} // namespace
+
+array trace(
+    const array& a,
+    int offset,
+    int axis1,
+    int axis2,
+    Dtype dtype,
+    StreamOrDevice s /* = {} */) {
+  return sum(trace_diagonal(a, offset, axis1, axis2, s), {-1}, false, dtype, s);
+}
+
 array trace(
     const array& a,
     int offset,
     int axis1,
     int axis2,
     StreamOrDevice s /* = {} */) {
-  auto dtype = a.dtype();
-  return trace(a, offset, axis1, axis2, dtype, s);
+  return sum(trace_diagonal(a, offset, axis1, axis2, s), -1, false, s);
 }
+
 array trace(const array& a, StreamOrDevice s /* = {} */) {
-  auto dtype = a.dtype();
-  return trace(a, 0, 0, 1, dtype, s);
+  return trace(a, 0, 0, 1, s);
 }
 
 std::vector<array> depends(

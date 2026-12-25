@@ -1,7 +1,6 @@
 // Copyright © 2023-2024 Apple Inc.
 
 #include <unordered_map>
-#include <unordered_set>
 
 #include "mlx/compile_impl.h"
 #include "mlx/primitives.h"
@@ -41,15 +40,15 @@ std::pair<std::vector<array>, ParentsMap> compile_dfs(
       parents_map;
   {
     std::function<void(const array&)> recurse;
-    std::unordered_set<std::uintptr_t> input_set;
-    std::unordered_set<std::uintptr_t> original_input_set;
+    SmallUnorderedSet<std::uintptr_t> input_set;
+    SmallUnorderedSet<std::uintptr_t> original_input_set;
     for (int i = 0; i < inputs.size(); ++i) {
       input_set.insert(inputs[i].id());
       original_input_set.insert(original_inputs[i].id());
     }
 
     // DFS the graph to build the tape, and log parents and scalars
-    std::unordered_set<std::uintptr_t> cache;
+    SmallUnorderedSet<std::uintptr_t> cache;
     recurse = [&](const array& a) {
       auto id = a.id();
       if (original_input_set.find(id) != original_input_set.end()) {
@@ -84,7 +83,7 @@ std::pair<std::vector<array>, ParentsMap> compile_dfs(
 
   // Deep copy the tape and parents map while preserving inputs and outputs
   std::vector<array> new_tape;
-  std::unordered_set<uintptr_t> io_set;
+  SmallUnorderedSet<uintptr_t> io_set;
   std::unordered_map<uintptr_t, array> old_to_new;
   for (auto& o : outputs) {
     old_to_new.insert({o.id(), o});
@@ -122,12 +121,14 @@ std::pair<std::vector<array>, ParentsMap> compile_dfs(
       auto as = array::make_arrays(
           std::move(shapes), types, arr.primitive_ptr(), std::move(inputs));
       for (int i = 0; i < out.size(); ++i) {
+        as[i].set_backward(out[i].is_backward());
         old_to_new.insert({out[i].id(), as[i]});
       }
       new_tape.push_back(as[arr.sibling_position()]);
     } else {
       auto a = array(
           arr.shape(), arr.dtype(), arr.primitive_ptr(), std::move(inputs));
+      a.set_backward(arr.is_backward());
       old_to_new.insert({arr.id(), a});
       new_tape.push_back(a);
     }

@@ -138,6 +138,7 @@ array uniform(
   auto get_upper = [&dtype]() {
     switch (dtype) {
       case float32:
+      case float64:
         return array(std::nextafter(1.0f, 0.0f), float32);
       case float16:
         return array(below_one<float16_t>(), float32);

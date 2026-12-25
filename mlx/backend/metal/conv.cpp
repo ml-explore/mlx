@@ -49,12 +49,9 @@ inline int max_unfold_rows(metal::Device& d, size_t row_bytes, int total_rows) {
 }
 
 inline auto winograd_padded_size(const MLXConvParams<2>& conv_params) {
-  int64_t pad_h = static_cast<int64_t>(conv_params.iS[0]) +
-      2 * static_cast<int64_t>(conv_params.pad[0]);
-  int64_t pad_w = static_cast<int64_t>(conv_params.iS[1]) +
-      2 * static_cast<int64_t>(conv_params.pad[1]);
-  int padded_h = safe_cast(6 * ceildiv(pad_h - 2, 6) + 2, "conv");
-  int padded_w = safe_cast(6 * ceildiv(pad_w - 2, 6) + 2, "conv");
+  // pad has only the low padding, so size the buffer from the output tiles.
+  int padded_h = safe_cast(6 * ceildiv(conv_params.oS[0], 6) + 2, "conv");
+  int padded_w = safe_cast(6 * ceildiv(conv_params.oS[1], 6) + 2, "conv");
   return std::make_tuple(padded_h, padded_w);
 }
 
@@ -148,7 +145,7 @@ void explicit_gemm_conv_ND_gpu(
   int max_rows = max_unfold_rows(d, row_bytes, implicit_M);
 
   array in_unfolded({max_rows, implicit_K}, in.dtype(), nullptr, {});
-  in_unfolded.set_data(allocator::malloc(in_unfolded.nbytes()));
+  in_unfolded.set_data(compute_encoder.malloc(in_unfolded.nbytes()));
 
   for (int row_offset = 0; row_offset < implicit_M; row_offset += max_rows) {
     int tile_rows = std::min(max_rows, implicit_M - row_offset);
@@ -229,7 +226,8 @@ void explicit_gemm_conv_group_ND_gpu(
   // Prepare unfolding kernel
   std::string kname;
   kname.reserve(32);
-  concatenate(kname, "naive_unfold_transpose_nd_", type_to_name(in), "_", N);
+  concatenate(kname, "naive_unfold_transpose_nd_", type_to_name(in), '_', N);
+
   auto& compute_encoder = metal::get_command_encoder(s);
   auto kernel = d.get_kernel(kname);
 
@@ -254,7 +252,7 @@ void explicit_gemm_conv_group_ND_gpu(
   int max_rows = max_unfold_rows(d, row_bytes, implicit_M);
 
   array in_unfolded({max_rows, implicit_K * groups}, in.dtype(), nullptr, {});
-  in_unfolded.set_data(allocator::malloc(in_unfolded.nbytes()));
+  in_unfolded.set_data(compute_encoder.malloc(in_unfolded.nbytes()));
 
   for (int row_offset = 0; row_offset < implicit_M; row_offset += max_rows) {
     int tile_rows = std::min(max_rows, implicit_M - row_offset);
@@ -406,24 +404,17 @@ void implicit_gemm_conv_2D_gpu(
   // Determine kernel
   std::string kname;
   kname.reserve(64);
+
+  // clang-format off
   concatenate(
       kname,
       "implicit_gemm_conv_2d_",
       type_to_name(out),
-      "_bm",
-      bm,
-      "_bn",
-      bn,
-      "_bk",
-      bk,
-      "_wm",
-      wm,
-      "_wn",
-      wn,
+      "_bm", bm, "_bn", bn, "_bk", bk,
+      "_wm", wm, "_wn", wn,
       "_channel_",
       n_channel_specialization ? std::to_string(n_channel_specialization) : "l",
-      "_filter_",
-      small_filter ? 's' : 'l');
+      "_filter_", small_filter ? 's' : 'l'); // clang-format on
 
   // Encode and dispatch kernel
   auto& compute_encoder = metal::get_command_encoder(s);
@@ -590,20 +581,15 @@ void implicit_gemm_conv_2D_general_gpu(
   // Determine kernel
   std::string kname;
   kname.reserve(64);
+
+  // clang-format off
   concatenate(
       kname,
       "implicit_gemm_conv_2d_general_",
       type_to_name(out),
-      "_bm",
-      bm,
-      "_bn",
-      bn,
-      "_bk",
-      bk,
-      "_wm",
-      wm,
-      "_wn",
-      wn);
+      "_bm", bm, "_bn", bn, "_bk", bk,
+      "_wm", wm, "_wn", wn); // clang-format on
+
   std::string hash_name;
   hash_name.reserve(64);
   concatenate(hash_name, kname, "_alC_", align_C);
@@ -722,22 +708,15 @@ void implicit_gemm_conv_3D_gpu(
   // Determine kernel
   std::string kname;
   kname.reserve(64);
+
+  // clang-format off
   concatenate(
       kname,
       "implicit_gemm_conv_3d_",
       type_to_name(out),
-      "_bm",
-      bm,
-      "_bn",
-      bn,
-      "_bk",
-      bk,
-      "_wm",
-      wm,
-      "_wn",
-      wn,
-      "_filter_",
-      small_filter ? 's' : 'l');
+      "_bm", bm, "_bn", bn, "_bk", bk,
+      "_wm", wm, "_wn", wn, 
+      "_filter_", small_filter ? 's' : 'l'); // clang-format on
 
   // Encode and dispatch kernel
   auto& compute_encoder = metal::get_command_encoder(s);
@@ -776,6 +755,7 @@ void pad_and_slice_conv_3D_gpu(
   // For now assume conv_params.groups == 1
   int extra_c = ((conv_params.C + 15) / 16) * 16 - conv_params.C;
   int extra_o = ((conv_params.O + 15) / 16) * 16 - conv_params.O;
+  auto& compute_encoder = metal::get_command_encoder(s);
 
   // Pad function
   auto pad_array = [&](const array& x, int pad_ax_first, int pad_ax_last) {
@@ -789,8 +769,8 @@ void pad_and_slice_conv_3D_gpu(
     array x_copy(xshape, x.dtype(), nullptr, {});
     array zero(0, x.dtype());
     pad_gpu(x, zero, x_copy, {0, -1}, {0, 0}, s);
-    metal::get_command_encoder(s).add_temporary(zero);
-    metal::get_command_encoder(s).add_temporary(x_copy);
+    compute_encoder.add_temporary(zero);
+    compute_encoder.add_temporary(x_copy);
 
     return x_copy;
   };
@@ -800,7 +780,7 @@ void pad_and_slice_conv_3D_gpu(
   auto oshape = out.shape();
   oshape.back() += extra_o;
   array intermediate(oshape, out.dtype(), nullptr, {});
-  intermediate.set_data(allocator::malloc(intermediate.nbytes()));
+  intermediate.set_data(compute_encoder.malloc(intermediate.nbytes()));
 
   // Actually pad and conv
   array in = pad_array(in_pre, 0, extra_c);
@@ -945,6 +925,7 @@ void stride_two_conv_transpose_3D_gpu(
   constexpr int kernel_volume = 8;
   const int C = p.C;
   const int O = p.O;
+  auto& compute_encoder = metal::get_command_encoder(s);
 
   // The input and weight are contiguous by the time this helper is called.
   // Every phase covers the complete input volume; the phase bit only selects
@@ -977,7 +958,7 @@ void stride_two_conv_transpose_3D_gpu(
     in_matrix.copy_shared_buffer(in, {C, 1}, in.flags(), in.data_size());
 
     array phase_out({M, O}, out.dtype(), nullptr, {});
-    phase_out.set_data(allocator::malloc(phase_out.nbytes()));
+    phase_out.set_data(compute_encoder.malloc(phase_out.nbytes()));
 
     std::vector<array> gemm_copies;
     steel_matmul(
@@ -1052,7 +1033,7 @@ void dispatch_conv_3D_gpu(
   }
 
   // Allocate the output and ensure contiguous inputs
-  out.set_data(allocator::malloc(out.nbytes()));
+  out.set_data(metal::get_command_encoder(s).malloc(out.nbytes()));
   auto in = ensure_row_contiguous(in_pre, d, s);
   auto wt = ensure_row_contiguous(wt_pre, d, s);
 
@@ -1061,12 +1042,13 @@ void dispatch_conv_3D_gpu(
         s, d, in, wt, out, conv_params, copies);
   }
 
-  // Decompose 3D conv to per-frame 2D convs
+  // Decompose 3D conv to per-frame 2D convs when there is no depth padding.
+  // pad has only the low padding, so check the output depth.
   constexpr int kSmallKdLimit3D = 7;
   if (is_idil_one && mod16_channels && conv_params.groups == 1 &&
       conv_params.N == 1 && conv_params.wS[0] <= kSmallKdLimit3D &&
       conv_params.str[0] == 1 && conv_params.kdil[0] == 1 &&
-      conv_params.pad[0] == 0) {
+      conv_params.oS[0] == conv_params.iS[0] - conv_params.wS[0] + 1) {
     return small_kd_conv_3D_gpu(s, d, in, wt, out, conv_params, copies);
   }
 
@@ -1099,24 +1081,25 @@ void winograd_conv_2D_gpu(
   int N_tiles_h = ceildiv(conv_params.oS[0], 6);
   int N_tiles_w = ceildiv(conv_params.oS[1], 6);
   int tiles_per_n = N_tiles_h * N_tiles_w;
+  auto& compute_encoder = metal::get_command_encoder(s);
 
   // Do filter transform.
   Shape filt_wg_shape = {8 * 8, conv_params.C, conv_params.O};
   array filt_wg(std::move(filt_wg_shape), wt.dtype(), nullptr, {});
-  filt_wg.set_data(allocator::malloc(filt_wg.nbytes()));
+  filt_wg.set_data(compute_encoder.malloc(filt_wg.nbytes()));
   copies_w.push_back(filt_wg);
   {
     int bc = 32;
     int bo = 4;
     std::string kname;
     kname.reserve(32);
+    // clang-format off
     concatenate(
         kname,
         "winograd_conv_2d_weight_transform_",
         type_to_name(out),
-        "_bc",
-        bc);
-    auto& compute_encoder = metal::get_command_encoder(s);
+        "_bc", bc); // clang-format on
+
     auto kernel = d.get_kernel(kname);
     compute_encoder.set_compute_pipeline_state(kernel);
 
@@ -1134,11 +1117,11 @@ void winograd_conv_2D_gpu(
 
   // Scratch space reused by every batch tile.
   array inp_wg({8 * 8, n_step * tiles_per_n, C_c}, in.dtype(), nullptr, {});
-  inp_wg.set_data(allocator::malloc(inp_wg.nbytes()));
+  inp_wg.set_data(compute_encoder.malloc(inp_wg.nbytes()));
   copies_w.push_back(inp_wg);
 
   array out_wg({8 * 8, n_step * tiles_per_n, O_c}, in.dtype(), nullptr, {});
-  out_wg.set_data(allocator::malloc(out_wg.nbytes()));
+  out_wg.set_data(compute_encoder.malloc(out_wg.nbytes()));
   copies_w.push_back(out_wg);
 
   array in_padded({n_step, padded_h, padded_w, C_c}, in.dtype(), nullptr, {});
@@ -1231,13 +1214,14 @@ void winograd_conv_2D_gpu(
       int wn = 2;
       std::string kname;
       kname.reserve(32);
+
+      // clang-format off
       concatenate(
           kname,
           "winograd_conv_2d_input_transform_",
           type_to_name(out),
-          "_bc",
-          bc);
-      auto& compute_encoder = metal::get_command_encoder(s);
+          "_bc", bc); // clang-format on
+
       auto kernel = d.get_kernel(kname);
       compute_encoder.set_compute_pipeline_state(kernel);
 
@@ -1293,13 +1277,14 @@ void winograd_conv_2D_gpu(
       int wn = 2;
       std::string kname;
       kname.reserve(32);
+
+      // clang-format off
       concatenate(
           kname,
           "winograd_conv_2d_output_transform_",
           type_to_name(out),
-          "_bo",
-          bc);
-      auto& compute_encoder = metal::get_command_encoder(s);
+          "_bo", bc); // clang-format on
+
       auto kernel = d.get_kernel(kname);
       compute_encoder.set_compute_pipeline_state(kernel);
 
@@ -1561,7 +1546,7 @@ void conv_1D_gpu(
     bool flip,
     std::vector<array>& copies) {
   // Allocate space and ensure weights are contiguous
-  out.set_data(allocator::malloc(out.nbytes()));
+  out.set_data(metal::get_command_encoder(s).malloc(out.nbytes()));
   auto in = ensure_row_contiguous(in_pre, d, s);
   auto wt = ensure_row_contiguous(wt_pre, d, s);
 
@@ -1652,7 +1637,7 @@ void conv_2D_gpu(
     bool flip,
     std::vector<array>& copies) {
   // Allocate space and ensure weights are contiguous
-  out.set_data(allocator::malloc(out.nbytes()));
+  out.set_data(metal::get_command_encoder(s).malloc(out.nbytes()));
   auto in = ensure_row_contiguous(in_pre, d, s);
   auto wt = ensure_row_contiguous(wt_pre, d, s);
 

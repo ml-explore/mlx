@@ -2,6 +2,7 @@
 
 #include "doctest/doctest.h"
 
+#include <climits>
 #include <cmath>
 #include <limits>
 
@@ -618,6 +619,11 @@ TEST_CASE("test lu") {
   L = take_along_axis(out[1], expand_dims(out[0], -1), -2);
   expected = matmul(L, out[2]);
   CHECK(allclose(a, expected).item<bool>());
+
+  // data_size counts elements
+  auto [lu, pivots] = linalg::lu_factor(a, Device::cpu);
+  eval(lu);
+  CHECK_EQ(lu.data_size(), lu.size());
 }
 
 TEST_CASE("test solve") {
@@ -752,4 +758,87 @@ TEST_CASE("test slogdet") {
     CHECK(std::isinf(logabs.item<float>()));
     CHECK(logabs.item<float>() < 0);
   }
+}
+
+TEST_CASE("[mlx.core.linalg.vector_norm]") {
+  // Default args (ord=2, axis=nullopt, keepdims=false)
+  {
+    array x = array({3.0f, 4.0f});
+    auto n = vector_norm(x);
+    CHECK_EQ(n.item<float>(), doctest::Approx(5.0f));
+    CHECK_EQ(n.dtype(), float32);
+  }
+
+  // Int axis and keepdims
+  {
+    array x = reshape(arange(1, 7, float32), {2, 3});
+    auto n = vector_norm(x, 1.0, 1, true);
+    CHECK_EQ(n.shape(), Shape{2, 1});
+    CHECK(allclose(n, array({6.0f, 15.0f}, {2, 1})).item<bool>());
+  }
+
+  // 3-axis reduction
+  {
+    array x = ones({2, 2, 2}, float32);
+    auto n = vector_norm(x, 2.0, std::vector<int>{0, 1, 2});
+    CHECK_EQ(n.item<float>(), doctest::Approx(std::sqrt(8.0f)));
+  }
+
+  // complex64 -> float32
+  {
+    array x = array({complex64_t{3.0f, 4.0f}});
+    auto n = vector_norm(x);
+    CHECK_EQ(n.dtype(), float32);
+    CHECK_EQ(n.item<float>(), doctest::Approx(5.0f));
+  }
+
+  // 0-D scalar
+  {
+    array x(-3.5f);
+    CHECK_EQ(vector_norm(x).item<float>(), doctest::Approx(3.5f));
+    CHECK_EQ(vector_norm(x, 0.0).item<float>(), doctest::Approx(1.0f));
+    CHECK_EQ(
+        vector_norm(array(0.0f), 0.0).item<float>(), doctest::Approx(0.0f));
+  }
+}
+
+TEST_CASE("test matrix_power") {
+  array shear = array({1.0f, 1.0f, 0.0f, 1.0f}, {2, 2});
+
+  // n = 0 gives the identity
+  {
+    array a = array({2.0f, 0.0f, 0.0f, 3.0f}, {2, 2});
+    CHECK(allclose(matrix_power(a, 0), eye(2)).item<bool>());
+  }
+
+  // shear^5 = [[1, 5], [0, 1]]
+  {
+    array expected = array({1.0f, 5.0f, 0.0f, 1.0f}, {2, 2});
+    CHECK(allclose(matrix_power(shear, 5), expected).item<bool>());
+  }
+
+  // shear^-3 = [[1, -3], [0, 1]]
+  {
+    array expected = array({1.0f, -3.0f, 0.0f, 1.0f}, {2, 2});
+    CHECK(
+        allclose(matrix_power(shear, -3, Device::cpu), expected).item<bool>());
+  }
+
+  // -INT_MIN does not fit in an int. This checks that the loop does not hang
+  {
+    array expected =
+        array({1.0f, static_cast<float>(INT_MIN), 0.0f, 1.0f}, {2, 2});
+    CHECK(allclose(matrix_power(shear, INT_MIN, Device::cpu), expected)
+              .item<bool>());
+  }
+
+  // 1D throws
+  CHECK_THROWS(matrix_power(array({1.0f, 2.0f}), 2));
+
+  // Non-square throws
+  CHECK_THROWS(
+      matrix_power(array({1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f}, {2, 3}), 1));
+
+  // Unsupported types throw
+  CHECK_THROWS(matrix_power(array({1, 0, 0, 1}, {2, 2}), 1));
 }

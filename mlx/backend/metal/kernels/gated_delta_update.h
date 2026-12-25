@@ -5,6 +5,8 @@
 
 constant bool save_state [[function_constant(200)]];
 constant bool vectorized_g [[function_constant(201)]];
+constant bool store_steps [[function_constant(202)]];
+constant bool has_mask [[function_constant(203)]];
 
 #define AT(TILE, IDX) TILE.thread_elements()[IDX]
 #define SUB(TILE0, TILE1, TILE2)                \
@@ -278,9 +280,16 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int Ckpt>
     const device float* g [[buffer(4)]], // [B, T, Hv]
     const device float* beta [[buffer(5)]], // [B, T, Hv]
     device InT* y [[buffer(6)]], // [B, T, Hv, Dv]
-    device float* state_out [[buffer(7)]], // [B, Hv, Dv, Dk]
+    // [B, Hv, Dv, Dk], or [S, B, Hv, Dv, Dk] with store_steps
+    device float* state_out [[buffer(7)]],
     constant int& T [[buffer(8)]],
     device float* state_cache [[buffer(9), function_constant(save_state)]],
+    // 0 < step < T stores the states after `step` and after T time steps
+    // (S = 2); step == T stores the state after every time step (S = T).
+    constant int& step [[buffer(10), function_constant(store_steps)]],
+    constant size_t& state_stride
+    [[buffer(11), function_constant(store_steps)]],
+    const device bool* mask [[buffer(12), function_constant(has_mask)]],
     uint3 thread_position_in_grid [[thread_position_in_grid]],
     uint3 thread_position_in_threadgroup [[thread_position_in_threadgroup]],
     uint thread_index_in_simdgroup [[thread_index_in_simdgroup]]) {
@@ -314,6 +323,7 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int Ckpt>
   // g: [B, T, Hv] or [B, T, Hv, Dk]
   auto g_ = g + (vectorized_g ? (b_idx * T * Hv * Dk) : (b_idx * T * Hv));
   auto beta_ = beta + b_idx * T * Hv;
+  auto mask_ = has_mask ? (mask + b_idx * T) : nullptr;
 
   // Checkpoint every Ckpt-th step rather than every step: at T = 4096 with
   // B = 4, Hv = 32 a dense cache is 34 GB, which the backward's replay makes
@@ -332,26 +342,38 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int Ckpt>
       }
     }
 
-    float kv_mem = 0.0f;
-    for (int i = 0; i < n_per_t; ++i) {
-      auto s_idx = n_per_t * dk_idx + i;
-      auto g_idx = vectorized_g ? (hv_idx * Dk + s_idx) : hv_idx;
-      state[i] = state[i] * g_[g_idx];
-      kv_mem += state[i] * k_[s_idx];
-    }
-    kv_mem = simd_sum(kv_mem);
+    if (has_mask && !mask_[t]) {
+      if (thread_index_in_simdgroup == 0) {
+        y[dv_idx] = static_cast<InT>(0.0f);
+      }
+    } else {
+      float kv_mem = 0.0f;
+      for (int i = 0; i < n_per_t; ++i) {
+        auto s_idx = n_per_t * dk_idx + i;
+        auto g_idx = vectorized_g ? (hv_idx * Dk + s_idx) : hv_idx;
+        state[i] = state[i] * g_[g_idx];
+        kv_mem += state[i] * k_[s_idx];
+      }
+      kv_mem = simd_sum(kv_mem);
 
-    auto delta = (v_[dv_idx] - kv_mem) * beta_[hv_idx];
+      auto delta = (v_[dv_idx] - kv_mem) * beta_[hv_idx];
 
-    float out = 0.0f;
-    for (int i = 0; i < n_per_t; ++i) {
-      auto s_idx = n_per_t * dk_idx + i;
-      state[i] = state[i] + k_[s_idx] * delta;
-      out += state[i] * q_[s_idx];
+      float out = 0.0f;
+      for (int i = 0; i < n_per_t; ++i) {
+        auto s_idx = n_per_t * dk_idx + i;
+        state[i] = state[i] + k_[s_idx] * delta;
+        out += state[i] * q_[s_idx];
+      }
+      out = simd_sum(out);
+      if (thread_index_in_simdgroup == 0) {
+        y[dv_idx] = static_cast<InT>(out);
+      }
     }
-    out = simd_sum(out);
-    if (thread_index_in_simdgroup == 0) {
-      y[dv_idx] = static_cast<InT>(out);
+    if (store_steps && (step == T || t == step - 1)) {
+      auto s_out = o_state + (step == T ? t : 0) * state_stride;
+      for (int i = 0; i < n_per_t; ++i) {
+        s_out[n_per_t * dk_idx + i] = state[i];
+      }
     }
     // Increment data pointers to next time step
     q_ += Hk * Dk;
@@ -360,6 +382,12 @@ template <typename InT, int Dk, int Dv, int Hk, int Hv, int Ckpt>
     y += Hv * Dv;
     g_ += vectorized_g ? (Hv * Dk) : Hv;
     beta_ += Hv;
+  }
+  if (store_steps) {
+    if (step == T) {
+      return; // the last step already stored the final state
+    }
+    o_state += state_stride;
   }
   for (int i = 0; i < n_per_t; ++i) {
     auto s_idx = n_per_t * dk_idx + i;

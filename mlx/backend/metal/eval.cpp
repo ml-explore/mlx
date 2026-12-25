@@ -26,13 +26,16 @@ void new_thread_unsafe_stream(Stream s) {
   encoders.try_emplace(s.index, d, s.index, d.residency_sets());
 }
 
-void eval(array& arr) {
+void eval(array& arr, bool needs_fence) {
   auto pool = metal::new_scoped_memory_pool();
   auto s = arr.primitive().stream();
   auto& encoder = metal::get_command_encoder(s);
   auto* command_buffer = encoder.get_command_buffer();
 
   auto outputs = arr.outputs();
+  // Reserve retention capacity before eval_gpu queues work so retention
+  // cannot fail with bad_alloc after the kernel is encoded.
+  encoder.reserve_retained(arr, needs_fence);
   {
     // If the array is a tracer hold a reference
     // to its inputs so they don't get donated
@@ -44,31 +47,31 @@ void eval(array& arr) {
     debug_set_primitive_buffer_label(command_buffer, arr.primitive());
     arr.primitive().eval_gpu(arr.inputs(), outputs);
   }
-  std::unordered_set<std::shared_ptr<array::Data>> buffers;
-  for (auto& in : arr.inputs()) {
-    buffers.insert(in.data_shared_ptr());
+  // The kernel is queued, so a later failure must not run it again.
+  arr.set_status(array::Status::evaluated);
+  for (auto& sib : arr.siblings()) {
+    sib.set_status(array::Status::evaluated);
   }
-  for (auto& s : arr.siblings()) {
-    buffers.insert(s.data_shared_ptr());
-  }
-  // Remove the output if it was donated to by an input
-  if (auto it = buffers.find(arr.data_shared_ptr()); it != buffers.end()) {
-    buffers.erase(it);
-  }
+
+  // Accumulate input/sibling retention into the encoder so one completion
+  // handler per commit retains all buffers for this command buffer (capacity
+  // was reserved above, so this cannot throw).
+  encoder.retain_inputs(arr);
 
 #ifndef NDEBUG
   encoder.verify_graph(arr.primitive().name(), arr.inputs(), outputs);
 #endif
 
+  // Retain the raw buffer of output when it is passed to another stream, see
+  // test_gpu_output_read_on_other_stream_lifetime for the test case.
+  if (needs_fence) {
+    encoder.retain_output(arr);
+  }
+
   if (encoder.needs_commit()) {
     encoder.end_encoding();
-    scheduler::notify_new_task(s);
-    encoder.commit([s, buffers = std::move(buffers)]() {
-      scheduler::notify_task_completion(s);
-    });
-  } else {
-    command_buffer->addCompletedHandler(
-        [buffers = std::move(buffers)](MTL::CommandBuffer* cbuf) {});
+    auto active = std::make_shared<scheduler::ActiveTask>(s);
+    encoder.commit([active]() { active->done(); });
   }
 }
 

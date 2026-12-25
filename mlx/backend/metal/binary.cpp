@@ -44,7 +44,7 @@ std::string get_kernel_name(
       if (ndim <= 3) {
         kname += std::to_string(ndim);
       } else {
-        concatenate(kname, "n", std::to_string(work_per_thread));
+        concatenate(kname, "n", work_per_thread);
       }
       if (large) {
         kname += "large";
@@ -171,8 +171,10 @@ void binary_op_gpu(
   auto& a = inputs[0];
   auto& b = inputs[1];
   auto bopt = get_binary_op_type(a, b);
-  set_binary_op_output_data(a, b, outputs[0], bopt);
-  set_binary_op_output_data(a, b, outputs[1], bopt);
+  auto& compute_encoder = metal::get_command_encoder(s);
+  auto mallocfn = [&](size_t size) { return compute_encoder.malloc(size); };
+  set_binary_op_output_data(a, b, outputs[0], bopt, mallocfn);
+  set_binary_op_output_data(a, b, outputs[1], bopt, mallocfn);
   binary_op_gpu_inplace(inputs, outputs, op, s);
 }
 
@@ -202,7 +204,9 @@ void binary_op_gpu(
   auto& a = inputs[0];
   auto& b = inputs[1];
   auto bopt = get_binary_op_type(a, b);
-  set_binary_op_output_data(a, b, out, bopt);
+  set_binary_op_output_data(a, b, out, bopt, [&](size_t size) {
+    return metal::get_command_encoder(s).malloc(size);
+  });
   binary_op_gpu_inplace(inputs, out, op, s);
 }
 
@@ -223,6 +227,7 @@ BINARY_GPU(Equal)
 BINARY_GPU(FloorDivide)
 BINARY_GPU(Greater)
 BINARY_GPU(GreaterEqual)
+BINARY_GPU(Hypot)
 BINARY_GPU(Less)
 BINARY_GPU(LessEqual)
 BINARY_GPU(LogicalAnd)

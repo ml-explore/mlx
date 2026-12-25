@@ -2,13 +2,190 @@
 
 import itertools
 import math
+import unittest
 
 import mlx.core as mx
 import mlx_tests
 import numpy as np
+from numpy.testing import assert_allclose
 
 
 class TestLinalg(mlx_tests.MLXTestCase):
+    def test_vector_norm(self):
+        ords = [0, 1, 2, 3, 0.5, -1, -2, float("inf"), -float("inf")]
+
+        # Shapes, axes, keepdims, ords across float32 and float16
+        cases = [
+            ((), [None, ()]),
+            ((4,), [None, 0, -1, ()]),
+            ((2, 3), [None, 0, 1, -1, (0, 1), ()]),
+            ((2, 3, 4), [None, 1, -1, (0, 2), (0, 1, 2)]),
+        ]
+        for dtype_mx, dtype_np, tol in [
+            (mx.float32, np.float32, 1e-5),
+            (mx.float16, np.float16, 1e-2),
+        ]:
+            for shape, axes_list in cases:
+                n = math.prod(shape)
+                x_np = (
+                    np.arange(1, n + 1, dtype=dtype_np).reshape(shape) / max(n, 1)
+                    if n > 0
+                    else np.array(2.5, dtype=dtype_np)
+                )
+                if shape == ():
+                    x_np = np.array(-2.5, dtype=dtype_np)
+                x_mx = mx.array(x_np)
+                for axis in axes_list:
+                    for keepdims in [False, True]:
+                        for o in ords:
+                            with self.subTest(
+                                dtype=dtype_mx,
+                                shape=shape,
+                                axis=axis,
+                                keepdims=keepdims,
+                                ord=o,
+                            ):
+                                out_mx = mx.linalg.vector_norm(
+                                    x_mx, axis=axis, keepdims=keepdims, ord=o
+                                )
+                                out_np = np.linalg.vector_norm(
+                                    x_np, axis=axis, keepdims=keepdims, ord=o
+                                )
+                                self.assertEqual(out_mx.dtype, dtype_mx)
+                                self.assertEqual(out_mx.shape, out_np.shape)
+                                self.assertTrue(
+                                    np.allclose(out_np, out_mx, atol=tol, rtol=tol)
+                                )
+
+        # bfloat16 check
+        x_np = np.arange(1, 7, dtype=np.float32).reshape(2, 3) / 2.0
+        x_bf16 = mx.array(x_np, dtype=mx.bfloat16)
+        for o in ords:
+            for axis in [None, -1, (0, 1)]:
+                out_mx = mx.linalg.vector_norm(x_bf16, axis=axis, ord=o)
+                out_np = np.linalg.vector_norm(
+                    np.array(x_bf16.astype(mx.float32)), axis=axis, ord=o
+                )
+                self.assertEqual(out_mx.dtype, mx.bfloat16)
+                self.assertEqual(out_mx.shape, out_np.shape)
+                self.assertTrue(
+                    np.allclose(out_np, out_mx.astype(mx.float32), atol=2e-2, rtol=2e-2)
+                )
+
+        # complex64 -> float32
+        x_c = np.array([[1 + 2j, -3 + 4j], [0 - 1j, 2 - 2j]], dtype=np.complex64)
+        x_mx_c = mx.array(x_c)
+        for axis in [None, 0, -1, (0, 1)]:
+            for keepdims in [False, True]:
+                for o in ords:
+                    out_mx = mx.linalg.vector_norm(
+                        x_mx_c, axis=axis, keepdims=keepdims, ord=o
+                    )
+                    out_np = np.linalg.vector_norm(
+                        x_c, axis=axis, keepdims=keepdims, ord=o
+                    )
+                    self.assertEqual(out_mx.dtype, mx.float32)
+                    self.assertEqual(out_mx.shape, out_np.shape)
+                    self.assertTrue(np.allclose(out_np, out_mx, atol=1e-5, rtol=1e-5))
+
+        # Empty shapes: reduction over a zero-sized axis
+        for shape, axis, keepdims, expected_shape in [
+            ((0,), None, False, ()),
+            ((0,), None, True, (1,)),
+            ((2, 0), -1, False, (2,)),
+            ((2, 0), -1, True, (2, 1)),
+            ((2, 0), None, False, ()),
+            ((3, 0, 3), 1, False, (3, 3)),
+            ((3, 0, 3), 1, True, (3, 1, 3)),
+        ]:
+            x_empty = mx.zeros(shape, dtype=mx.float32)
+            for o in ords:
+                if o == -float("inf"):
+                    with self.assertRaises(ValueError):
+                        mx.linalg.vector_norm(
+                            x_empty, axis=axis, keepdims=keepdims, ord=o
+                        )
+                    continue
+                out_mx = mx.linalg.vector_norm(
+                    x_empty, axis=axis, keepdims=keepdims, ord=o
+                )
+                self.assertEqual(out_mx.shape, expected_shape)
+                self.assertEqual(out_mx.dtype, mx.float32)
+                expected_val = 0.0 if o >= 0 else float("inf")
+                self.assertTrue(
+                    np.array_equal(
+                        np.array(out_mx),
+                        np.full(expected_shape, expected_val, dtype=np.float32),
+                    )
+                )
+
+        # Empty shapes: reduction over a non-zero axis
+        x_empty_np = np.zeros((3, 0, 3), dtype=np.float32)
+        x_empty_mx = mx.array(x_empty_np)
+        for keepdims in [False, True]:
+            for o in ords:
+                out_mx = mx.linalg.vector_norm(
+                    x_empty_mx, axis=0, keepdims=keepdims, ord=o
+                )
+                out_np = np.linalg.vector_norm(
+                    x_empty_np, axis=0, keepdims=keepdims, ord=o
+                )
+                self.assertEqual(out_mx.shape, out_np.shape)
+                self.assertEqual(out_mx.dtype, mx.float32)
+
+        # NaN and inf handling
+        x_nan = mx.array([0.0, float("nan"), 2.0], dtype=mx.float32)
+        for o in [1, 2, -1, -2, float("inf"), -float("inf")]:
+            with self.subTest(nan_ord=o):
+                self.assertTrue(mx.isnan(mx.linalg.vector_norm(x_nan, ord=o)).item())
+
+        x_inf_np = np.array([1.0, float("inf"), 2.0], dtype=np.float32)
+        x_inf_mx = mx.array(x_inf_np)
+        for o in [0, 1, 2, -1, -2, float("inf"), -float("inf")]:
+            with self.subTest(inf_ord=o):
+                out_mx = mx.linalg.vector_norm(x_inf_mx, ord=o)
+                out_np = np.linalg.vector_norm(x_inf_np, ord=o)
+                self.assertTrue(
+                    np.allclose(out_np, out_mx, atol=1e-5, rtol=1e-5, equal_nan=True)
+                )
+
+        # Invalid and duplicate axes
+        x = mx.ones((2, 3))
+        with self.assertRaises(IndexError):
+            mx.linalg.vector_norm(x, axis=2)
+        with self.assertRaises(IndexError):
+            mx.linalg.vector_norm(x, axis=-3)
+        with self.assertRaises(ValueError):
+            mx.linalg.vector_norm(x, axis=(0, 0))
+        with self.assertRaises(ValueError):
+            mx.linalg.vector_norm(x, axis=(1, -1))
+
+    def test_matrix_norm(self):
+        x_np = np.array([[3.0, 4.0], [0.0, 0.0]], dtype=np.float32)
+        x = mx.array(x_np)
+        self.assertEqual(mx.linalg.matrix_norm(x).item(), 5.0)
+        for o in ["fro", 1, -1, 2, -2, "nuc", float("inf"), -float("inf")]:
+            stream = mx.cpu if o in (2, -2, "nuc") else mx.default_device()
+            out = mx.linalg.matrix_norm(x, ord=o, stream=stream)
+            expected = np.linalg.matrix_norm(x_np, ord=o)
+            with self.subTest(ord=o):
+                self.assertAlmostEqual(out.item(), float(expected), places=5)
+
+        # Reduce the last two axes and keep the batch shape
+        b = mx.ones((2, 3, 3))
+        self.assertTrue(np.array_equal(np.array(mx.linalg.matrix_norm(b)), [3.0, 3.0]))
+        self.assertEqual(mx.linalg.matrix_norm(b, keepdims=True).shape, (2, 1, 1))
+
+        # Integer input is promoted, so squares do not wrap
+        i = mx.array([[100, 100], [100, 100]], dtype=mx.int8)
+        self.assertEqual(mx.linalg.matrix_norm(i).dtype, mx.float32)
+        self.assertAlmostEqual(mx.linalg.matrix_norm(i).item(), 200.0)
+
+        # Complex input gives a real dtype
+        c = mx.array([[1 + 2j, -3 + 4j], [0 - 1j, 2 - 2j]], dtype=mx.complex64)
+        for o in [1, -1, float("inf"), -float("inf")]:
+            self.assertEqual(mx.linalg.matrix_norm(c, ord=o).dtype, mx.float32)
+
     def test_norm(self):
         vector_ords = [None, 0.5, 0, 1, 2, 3, -1, float("inf"), -float("inf")]
         matrix_ords = [None, "fro", "nuc", -1, 1, -2, 2, float("inf"), -float("inf")]
@@ -166,6 +343,69 @@ class TestLinalg(mlx_tests.MLXTestCase):
             self.assertEqual(Q.shape, Q_np.shape)
             self.assertEqual(R.shape, R_np.shape)
 
+    def test_qr_metal(self):
+        if not mx.metal.is_available():
+            self.skipTest("Metal is not available")
+
+        def check(a, case, *, triangular=False):
+            with self.subTest(shape=a.shape, case=case):
+                m, n = a.shape[-2:]
+                k = min(m, n)
+                q, r = mx.linalg.qr(a, stream=mx.gpu)
+                self.assertEqual(q.shape, a.shape[:-2] + (m, k))
+                self.assertEqual(r.shape, a.shape[:-2] + (k, n))
+                self.assertTrue(q.dtype == r.dtype == mx.float32)
+
+                # Check each column in FP64 so large columns cannot hide errors.
+                x, q, r = (np.asarray(t, np.float64) for t in (a, q, r))
+                tol = 4 * np.finfo(np.float32).eps * math.sqrt(max(k, 1))
+                error = np.linalg.norm(q @ r - x, axis=-2)
+                self.assertTrue(np.all(error <= tol * np.linalg.norm(x, axis=-2)))
+                gram = q.swapaxes(-1, -2) @ q
+                np.testing.assert_allclose(gram - np.eye(k), 0, atol=2 * tol)
+                np.testing.assert_array_equal(np.tril(r, -1), 0)
+                if triangular:
+                    np.testing.assert_array_equal(abs(r), abs(x))
+
+        for shape in [(3, 3), (2, 3, 31, 32), (32, 33), (65, 65), (1025, 35)]:
+            check(mx.random.normal(shape), "random")
+        for shape in [(0, 4, 4), (5, 0), (0, 5), (40, 33)]:
+            check(mx.zeros(shape), "zeros")
+        for scale in [1e-30, 1e30]:
+            check(mx.random.normal((65, 33)) * scale, scale)
+        view = mx.random.normal((2, 67, 70))[:, :, ::2].swapaxes(-1, -2)
+        check(view, "strided")
+        check(mx.broadcast_to(view, (2, 2) + view.shape), "broadcast")
+        check(mx.ones((33, 35)), "rank deficient")
+
+        # Orthonormal columns spanning two panels.
+        a = np.eye(32768, 33, dtype=np.float32)
+        a[:, [0, -1]] = 0
+        a[32:, 0], a[0, -1] = 1 / np.sqrt(len(a) - 32), 1
+        check(mx.array(a), "long projection")
+        check(mx.array(np.stack([a, -a])), "batched long projection")
+
+        # Each thread adds small squared terms after a leading one.
+        for n in (1, 2):
+            x = np.full((2**20, n), 2.0**-12, dtype=np.float32)
+            x[:1024] = 1
+            check(mx.array(x), "long reduction")
+
+        # Exercise panel and blocked updates near the FP32 limits.
+        for n in (2, 33):
+            a = np.eye(n, dtype=np.float32)
+            a[-1, 0], a[0, -1], a[-1, -1] = 1, 1, 0.5
+            check(mx.array(np.ldexp(a, 127)), "large")
+            a[0, -1], a[-1, -1] = 0, 2
+            check(mx.array(np.ldexp(a, -126)), "small")
+            a[:, [0, -1]] *= [2.0**126, 2.0**-126]
+            check(mx.array(a), "mixed scales")
+
+        # A normwise check alone would miss a lost diagonal.
+        check(mx.array([[1e-40, 0.0], [0.0, -2e-40]]), "subnormal", triangular=True)
+        for d in (1e-24, 1e-38):
+            check(mx.array([[1.0, 2e38], [0.0, d]]), d, triangular=True)
+
     def test_svd_decomposition(self):
         A = mx.array([[1, 2, 3], [4, 5, 6], [7, 8, 9], [10, 11, 12]], dtype=mx.float32)
         U, S, Vt = mx.linalg.svd(A, compute_uv=True, stream=mx.cpu)
@@ -234,7 +474,6 @@ class TestLinalg(mlx_tests.MLXTestCase):
             )
             self.assertEqual(S_f64.dtype, mx.float64)
 
-        # Test complex64 - use CPU stream since complex64 is not supported on GPU
         with mx.stream(mx.cpu):
             A_c64 = mx.array(
                 [[1.0 + 1j, 2.0 + 2j], [3.0 + 3j, 4.0 + 4j]], dtype=mx.complex64
@@ -252,6 +491,224 @@ class TestLinalg(mlx_tests.MLXTestCase):
             self.assertEqual(S_c64.dtype, mx.float32)
             self.assertEqual(U_c64.dtype, mx.complex64)
             self.assertEqual(Vt_c64.dtype, mx.complex64)
+
+    def test_svdvals(self):
+        # svd is CPU-only on some backends (e.g. CUDA), so run on the CPU stream,
+        # like test_svd_decomposition. Full rank with well-separated singular
+        # values: a rank-deficient matrix has a ~0 singular value whose rounding
+        # differs across SVD backends.
+        with mx.stream(mx.cpu):
+            A = mx.array([[3, 1, 1], [1, 3, 1], [1, 1, 3], [2, 0, 1]], dtype=mx.float32)
+
+            # svdvals returns the same singular values as svd(compute_uv=False)
+            self.assertTrue(
+                mx.allclose(
+                    mx.linalg.svdvals(A),
+                    mx.linalg.svd(A, compute_uv=False),
+                    rtol=1e-5,
+                    atol=1e-7,
+                )
+            )
+
+            # and matches numpy
+            self.assertTrue(
+                mx.allclose(
+                    mx.linalg.svdvals(A),
+                    mx.array(np.linalg.svd(np.array(A), compute_uv=False)),
+                    rtol=1e-5,
+                    atol=1e-6,
+                )
+            )
+
+            # batched input: one set of singular values per matrix
+            AB = mx.stack([A, A + 10.0])
+            self.assertEqual(mx.linalg.svdvals(AB).shape, (2, 3))
+            self.assertTrue(
+                mx.allclose(
+                    mx.linalg.svdvals(AB),
+                    mx.linalg.svd(AB, compute_uv=False),
+                    rtol=1e-5,
+                    atol=1e-7,
+                )
+            )
+
+    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
+    def test_svd_metal(self):
+        def check(a, *, rtol=0, atol=None):
+            m, n = a.shape[-2:]
+            k = min(m, n)
+            u, s, vh = mx.linalg.svd(a, stream=mx.gpu)
+            vals = mx.linalg.svd(a, compute_uv=False, stream=mx.gpu)
+            dtype = np.complex128 if a.dtype == mx.complex64 else np.float64
+            ref = np.asarray(a, dtype=dtype)
+            expected = np.linalg.svd(ref, compute_uv=False)
+            if atol is None:
+                atol = 5e-6 * expected.max(axis=-1, keepdims=True, initial=0)
+            for v in (s, vals):
+                self.assertEqual(v.dtype, mx.float32)
+                self.assertEqual(v.shape, expected.shape)
+                self.assertTrue(np.allclose(v, expected, rtol=rtol, atol=atol))
+
+            self.assertEqual((u.dtype, vh.dtype), (a.dtype, a.dtype))
+            u, vh = np.asarray(u, dtype=dtype), np.asarray(vh, dtype=dtype)
+            for q, dim in ((u, m), (vh, n)):
+                self.assertEqual(q.shape, a.shape[:-2] + (dim, dim))
+                gram = q.conj().swapaxes(-1, -2) @ q
+                assert_allclose(gram - np.eye(dim), 0, atol=1e-5)
+            s = np.asarray(s)
+            self.assertTrue(np.all(np.diff(s) <= 0) and np.all(s >= 0))
+            out = (u[..., :k] * s[..., None, :]) @ vh[..., :k, :]
+            error = np.linalg.norm(out - ref, axis=(-2, -1))
+            norm = np.linalg.norm(ref, axis=(-2, -1))
+            self.assertTrue(np.all(error <= 5e-6 * norm))
+            if rtol:
+                assert_allclose(out, ref, rtol=1e-5, atol=1e-5)
+
+        key = mx.random.key(42)
+        for dtype in (mx.float32, mx.complex64):
+            x = mx.random.normal((2, 3, 7, 5), dtype, key=key)
+            y = mx.random.normal((2, 97, 96), dtype, key=key)
+            for a in [
+                mx.random.normal((1, 1), dtype, key=key),
+                x,
+                x.swapaxes(-1, -2),
+                mx.broadcast_to(x[0, 0], (4, 7, 5)),
+                mx.ones((5, 4), dtype=dtype),
+                mx.zeros((2, 0, 5), dtype=dtype),
+                mx.zeros((0, 3, 3), dtype=dtype),
+                mx.random.normal((64, 64), dtype, key=key),
+                y,
+                y.swapaxes(-1, -2),
+                mx.eye(96).astype(dtype)[:, ::2],
+                mx.zeros((96, 96), dtype=dtype),
+            ]:
+                with self.subTest(shape=a.shape, dtype=dtype):
+                    check(a, rtol=1e-5, atol=1e-5)
+
+        rng = np.random.default_rng(42)
+        x = rng.standard_normal((257, 257), dtype=np.float32)
+        for a in [
+            np.stack([x, x * 1e-12]),
+            rng.standard_normal((2, 512, 512), dtype=np.float32),
+            rng.standard_normal((513, 128), dtype=np.float32),
+            rng.standard_normal((127, 511), dtype=np.float32),
+            np.eye(257, 256) + 1.25 * np.eye(257, 256, k=-1),
+            x[:253, :255],
+            x[:, :4] @ x[:4, :131],
+            x[:, :1] @ x[:1, :],
+            x * np.geomspace(1e-35, 1, len(x), dtype=np.float32)[:, None],
+            x * (x > 2.75),
+            np.diag(np.arange(191) % 3),
+        ]:
+            with self.subTest(shape=a.shape):
+                check(mx.array(a, dtype=mx.float32))
+
+        # Jacobi convergence for repeated rows and wide ranges of magnitudes.
+        rows = np.repeat([[6, -1], [5, 4]], 1024, axis=0)
+        for a in (rows, np.tri(512, 64)):
+            check(mx.array(a, dtype=mx.float32), rtol=1e-5, atol=0)
+        a = np.random.default_rng(2).standard_normal((256, 256, 2), dtype=np.float32)
+        a = a.view(np.complex64).reshape(256, 256)
+        check(mx.array(a * np.geomspace(1, 1e-35, 256, dtype=np.float32)[:, None]))
+
+        # Small correlations shift one singular value by (n - 1) * c.
+        for n, dtype, c in [(89, np.float32, 2e-7), (128, np.complex64, -5e-8)]:
+            a = np.full((n, n), c, dtype=dtype)
+            np.fill_diagonal(a, 1)
+            check(mx.array(a))
+
+        # Small reflector updates accumulate in the last column.
+        c = 2.0**-12
+        a = np.eye(513, 512, k=-1, dtype=np.float32)
+        a -= np.triu(np.full_like(a, c * c))
+        a[0, ::2] = 0
+        a[-1] = c
+        a[:-1, -1], a[-1, -1] = -32 * c, 32
+        with self.subTest(shape=a.shape):
+            check(mx.array(a))
+
+        # Small Jacobi rotations must preserve the norm of the first vector.
+        a = np.diag(np.linspace(0.999, 1.001, 256, dtype=np.complex64))
+        a[0, 0], a[1:, 0] = 1.1, 5e-5
+        with self.subTest(shape=a.shape, dtype=a.dtype):
+            check(mx.array(a))
+
+        # Close singular values stress the product used to recover the vectors.
+        a = np.eye(1024) + 1e-3 * np.eye(1024, k=1)
+        _, _, vh = mx.linalg.svd(mx.array(a), stream=mx.gpu)
+        norms = np.sum(np.square(np.asarray(vh), dtype=float), axis=0)
+        assert_allclose(norms, 1, rtol=0, atol=1e-5)
+
+    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
+    def test_svd_metal_numerics(self):
+        def values(a):
+            return np.asarray(
+                mx.linalg.svd(mx.array(a), compute_uv=False, stream=mx.gpu)
+            )
+
+        def full(a):
+            return tuple(map(np.asarray, mx.linalg.svd(mx.array(a), stream=mx.gpu)))
+
+        for n in (1, 257):
+            x = np.random.default_rng(42).standard_normal((n, n), dtype=np.float32)
+            mixed = np.stack([x, x, x * 0.125, x])
+            mixed[1, 0, 0], mixed[3, 0, 0] = np.inf, np.nan
+            vals = values(mixed)
+            for out in (*full(mixed), vals):
+                self.assertTrue(np.isnan(out[[1, 3]]).all())
+                self.assertTrue(np.isfinite(out[[0, 2]]).all())
+            assert_allclose(vals[0] * 0.125, vals[2], rtol=1e-6)
+
+        # Preserve tiny singular values on both sides of the algorithm switch.
+        for n in (2, 89, 90, 91, 96):
+            batch = np.stack([np.eye(n, dtype=np.float32)] * 3)
+            batch[0, -1, -1] = -1e-30
+            batch[1, 0, 0] = 2.0**120
+            batch[2, 0, :2] = [1e-8, 1]
+            u, s, vh = full(batch)
+            expected = [1e-30, 1, 1e-8 / np.sqrt(2)]
+            diag = batch[0].diagonal()
+            for v in (s, values(batch)):
+                assert_allclose(v[0], abs(diag), rtol=1e-6)
+                assert_allclose(v[:, -1], expected, rtol=1e-6)
+            norm = mx.linalg.norm(mx.array(batch), ord=-2, axis=(-2, -1), stream=mx.gpu)
+            assert_allclose(norm, expected, rtol=1e-6)
+            assert_allclose(((u[0] * s[0]) @ vh[0]).diagonal(), diag, rtol=1e-6)
+
+        a = np.array([[1, 1], [1, -1]], dtype=np.float32)
+        b = np.array([[1, 1e-35], [0, 1e-35j]], dtype=np.complex64)
+        for x, scale in [(a, 1e-38), (a, 1e38), (b, 1)]:
+            u, s, vh = full(x * scale)
+            assert_allclose((u * (s / scale)) @ vh, x, rtol=1e-6)
+
+        # The two smaller singular values are subnormal at the first scale.
+        a = np.array(
+            [[1.5, 1, 0, 0], [1, 1.5, 0, 0], [0, 0, 1.25, 1], [0, 0, 1, 1.25]],
+            dtype=np.float32,
+        )
+        scales = np.array([2.0**-126, 2.0**-130, 1], dtype=np.float32)
+        x = a * scales[:, None, None]
+        spectrum = np.array([2.5, 2.25, 0.5, 0.25], dtype=np.float32)
+        for v in (full(x)[1], values(x)):
+            assert_allclose(v, scales[:, None] * spectrum, rtol=1e-6)
+
+        for order, expected in [(2, 2.5), (-2, 0.25), ("nuc", 5.5)]:
+            norm = mx.linalg.norm(mx.array(a), ord=order, stream=mx.gpu)
+            assert_allclose(norm, expected, rtol=1e-6)
+
+        a = np.zeros((2**18, 2), dtype=np.float32)
+        a[0, 0], a[1:, 1] = 1, 1e-30
+        for x in (a, np.linspace(-1, 1, 65536, dtype=np.float32)[:, None]):
+            assert_allclose(
+                values(x), np.linalg.norm(x.astype(float), axis=0), rtol=1e-6
+            )
+
+        rng = np.random.default_rng(42)
+        for m in (4097, 8193):
+            a = rng.standard_normal((2, m, 91), dtype=np.float32)
+            expected = np.linalg.svd(a.astype(float), compute_uv=False)
+            for x in (a, a.swapaxes(-2, -1)):
+                assert_allclose(values(x), expected, rtol=5e-6)
 
     def test_inverse(self):
         A = mx.array([[1, 2, 3], [6, -5, 4], [-9, 8, 7]], dtype=mx.float32)
@@ -305,12 +762,13 @@ class TestLinalg(mlx_tests.MLXTestCase):
         for M, L in zip(AB, Ls):
             self.assertTrue(mx.allclose(L @ L.T, M, rtol=1e-5, atol=1e-7))
 
-        if mx.cuda.is_available():
+        if mx.is_available(mx.gpu):
             # The matrix above is singular, so its factor is undefined past the
-            # rank boundary and the GPU need not match the CPU there. Use
-            # positive definite inputs, sized to hit both cuSOLVER paths.
+            # rank boundary. Compare the GPU and CPU on positive definite inputs.
             mx.random.seed(7)
-            for batch, n in [((), 3), ((2,), 2048), ((16,), 8)]:
+            # Use a partial final panel on Metal and keep the large cuSOLVER case.
+            n_large = 513 if mx.metal.is_available() else 2048
+            for batch, n in [((), 3), ((2,), n_large), ((2, 3), 65), ((16,), 8)]:
                 x = mx.random.normal(batch + (n, n))
                 A = x @ mx.swapaxes(x, -1, -2) + n * mx.eye(n)
                 for upper in [False, True]:
@@ -321,9 +779,10 @@ class TestLinalg(mlx_tests.MLXTestCase):
                     self.assertTrue(mx.all(tri == 0))
 
             # Empty and non contiguous inputs
-            self.assertEqual(
-                mx.linalg.cholesky(mx.zeros((0, 0)), stream=mx.gpu).shape, (0, 0)
-            )
+            for shape in [(0, 0), (0, 3, 3), (2, 0, 0)]:
+                G = mx.linalg.cholesky(mx.zeros(shape), stream=mx.gpu)
+                mx.eval(G)
+                self.assertEqual(G.shape, shape)
             At = mx.swapaxes(A, -1, -2)
             self.assertTrue(
                 mx.allclose(
@@ -357,6 +816,16 @@ class TestLinalg(mlx_tests.MLXTestCase):
             A_plus = mx.linalg.pinv(mx.array(A_np), stream=mx.cpu)
             mx.eval(A_plus)
             self.assertEqual(A_plus.shape, np.linalg.pinv(A_np).shape)
+
+    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
+    def test_pseudo_inverse_metal(self):
+        a = mx.array([[[1, 2, 3], [4, 5, 6]], [[1, 2, 3], [2, 4, 6]]], mx.float32)
+        with mx.stream(mx.gpu), mx.config.scoped_update(MLX_ENABLE_TF32=1):
+            for x in (a, mx.swapaxes(a, -1, -2), mx.zeros((2, 0, 3))):
+                expected = np.linalg.pinv(np.asarray(x))
+                assert_allclose(mx.linalg.pinv(x), expected, atol=1e-5)
+                assert_allclose(mx.vmap(mx.linalg.pinv)(x), expected, atol=1e-5)
+            self.assertEqual(mx.config.get("MLX_ENABLE_TF32", 0), 1)
 
     def test_cholesky_inv(self):
         mx.random.seed(7)
@@ -670,6 +1139,46 @@ class TestLinalg(mlx_tests.MLXTestCase):
         L = mx.add(mx.tril(LU, k=-1), mx.eye(n))
         U = mx.triu(LU)
         self.assertTrue(mx.allclose(L @ U, a[perm, :]))
+
+    def test_lu_factor_vjp(self):
+        def fun(a, c):
+            return (c * mx.linalg.lu_factor(a)[0]).sum()
+
+        mx.random.seed(7)
+        with mx.stream(mx.cpu):
+            for shape in [(4, 4), (3, 5), (5, 3), (2, 4, 4)]:
+                a = mx.random.normal(shape).astype(mx.float64)
+                c = mx.random.normal(shape).astype(mx.float64)
+                grad = mx.grad(fun)(a, c)
+
+                # Central finite differences
+                expected = np.zeros(shape)
+                for idx in np.ndindex(*shape):
+                    e = np.zeros(shape)
+                    e[idx] = 1e-6
+                    e = mx.array(e, dtype=mx.float64)
+                    diff = fun(a + e, c) - fun(a - e, c)
+                    expected[idx] = diff.item() / 2e-6
+                self.assertTrue(np.allclose(grad, expected, atol=1e-6))
+
+            # Reconstructing a from the factors has an identity gradient
+            for shape in [(4, 4), (3, 5), (5, 3)]:
+                a = mx.random.normal(shape)
+                w = mx.random.normal(shape)
+
+                def fun(a):
+                    P, L, U = mx.linalg.lu(a)
+                    return (w * (L[mx.stop_gradient(P)] @ U)).sum()
+
+                self.assertTrue(mx.allclose(mx.grad(fun)(a), w, atol=1e-5))
+
+            # The det and slogdet of a large matrix use lu_factor
+            a = mx.random.normal((5, 5))
+            grad = mx.grad(mx.linalg.det)(a)
+            expected = mx.linalg.det(a) * mx.linalg.inv(a).T
+            self.assertTrue(mx.allclose(grad, expected, atol=1e-5))
+            grad = mx.grad(lambda a: mx.linalg.slogdet(a)[1])(a)
+            self.assertTrue(mx.allclose(grad, mx.linalg.inv(a).T, atol=1e-5))
 
     def test_solve(self):
         mx.random.seed(7)
@@ -991,6 +1500,179 @@ class TestLinalg(mlx_tests.MLXTestCase):
         # Error: complex unsupported (LU path)
         with self.assertRaises(ValueError):
             mx.linalg.slogdet(mx.eye(4).astype(mx.complex64), stream=mx.cpu)
+
+    def test_diagonal(self):
+        a = mx.arange(24).reshape(2, 3, 4)
+        for offset in (0, 1, -1, 5, -5):
+            result = mx.linalg.diagonal(a, offset=offset)
+            expected = np.linalg.diagonal(np.asarray(a), offset=offset)
+            self.assertEqual(result.shape, expected.shape)
+            self.assertTrue(np.allclose(result, expected))
+
+        with self.assertRaises(TypeError):
+            mx.linalg.diagonal(a, 1)
+
+    def test_trace(self):
+        a = mx.arange(24).reshape(2, 3, 4)
+        for offset in (0, 1, -1, 5, -5):
+            result = mx.linalg.trace(a, offset=offset)
+            expected = np.linalg.trace(np.asarray(a), offset=offset)
+            self.assertEqual(result.shape, expected.shape)
+            self.assertTrue(np.allclose(result, expected))
+
+        result = mx.linalg.trace(a, dtype=mx.float32)
+        expected = np.linalg.trace(np.asarray(a), dtype=np.float32)
+        self.assertEqual(result.dtype, mx.float32)
+        self.assertTrue(np.allclose(result, expected))
+
+        small = a.astype(mx.uint8)
+        self.assertEqual(mx.linalg.trace(small).dtype, mx.uint32)
+        self.assertEqualArray(
+            mx.linalg.trace(small, dtype=mx.uint8), mx.array([15, 51], mx.uint8)
+        )
+
+        with self.assertRaises(TypeError):
+            mx.linalg.trace(a, 1)
+
+        self.assertTrue(np.allclose(mx.trace(a), np.trace(np.asarray(a))))
+
+    def test_matrix_power(self):
+        np.random.seed(42)
+        shapes = [(2, 2), (5, 5), (3, 4, 4), (2, 3, 3, 3), (0, 0), (0, 2, 2)]
+
+        def near_identity(shape, dtype=np.float32):
+            # Singular values in [0.8, 1.2], so powers and inverses stay small
+            x = np.random.normal(size=shape)
+            if np.issubdtype(dtype, np.complexfloating):
+                x = x + 1j * np.random.normal(size=shape)
+            if shape[-1] > 0:
+                x = 0.2 * x / np.linalg.norm(x, ord=2, axis=(-2, -1), keepdims=True)
+            return (np.eye(shape[-1]) + x).astype(dtype)
+
+        for dtype_mx, dtype_np, tol in [
+            (mx.float32, np.float32, 1e-5),
+            (mx.float16, np.float16, 1e-2),
+            (mx.complex64, np.complex64, 1e-5),
+        ]:
+            for shape in shapes:
+                x_np = near_identity(shape, dtype_np)
+                for n in [0, 1, 2, 3, 5, 10]:
+                    with self.subTest(dtype=dtype_mx, shape=shape, n=n):
+                        out_mx = mx.linalg.matrix_power(mx.array(x_np), n)
+                        out_np = np.linalg.matrix_power(x_np, n)
+                        self.assertEqual(out_mx.dtype, dtype_mx)
+                        self.assertEqual(out_mx.shape, out_np.shape)
+                        self.assertTrue(np.allclose(out_np, out_mx, atol=tol, rtol=tol))
+
+        # Negative powers use inv, which runs on the CPU only
+        for shape in shapes:
+            x_np = near_identity(shape)
+            for n in [-1, -2, -3]:
+                with self.subTest(shape=shape, n=n):
+                    out_mx = mx.linalg.matrix_power(mx.array(x_np), n, stream=mx.cpu)
+                    out_np = np.linalg.matrix_power(x_np, n)
+                    self.assertEqual(out_mx.dtype, mx.float32)
+                    self.assertEqual(out_mx.shape, out_np.shape)
+                    self.assertTrue(np.allclose(out_np, out_mx, atol=1e-5, rtol=1e-5))
+
+        # bfloat16 check, compared in float32
+        for shape in shapes:
+            x_mx = mx.array(near_identity(shape)).astype(mx.bfloat16)
+            x_np = np.array(x_mx.astype(mx.float32))
+            for n in [0, 1, 2, 3, 5]:
+                with self.subTest(dtype=mx.bfloat16, shape=shape, n=n):
+                    out_mx = mx.linalg.matrix_power(x_mx, n)
+                    out_np = np.linalg.matrix_power(x_np, n)
+                    self.assertEqual(out_mx.dtype, mx.bfloat16)
+                    self.assertEqual(out_mx.shape, out_np.shape)
+                    self.assertTrue(
+                        np.allclose(
+                            out_np, out_mx.astype(mx.float32), atol=2e-2, rtol=2e-2
+                        )
+                    )
+
+        a = mx.array([[1.0, 1.0], [0.0, 1.0]])
+
+        # Error: 1D
+        with self.assertRaises(ValueError):
+            mx.linalg.matrix_power(mx.array([1.0, 2.0]), 2)
+
+        # Error: non-square, for every n
+        for n in [0, 1, 2]:
+            with self.assertRaises(ValueError):
+                mx.linalg.matrix_power(mx.zeros((2, 3)), n)
+
+        # Error: integer types, for every n
+        for n in [0, 1, 2]:
+            with self.assertRaises(ValueError):
+                mx.linalg.matrix_power(mx.array([[1, 0], [0, 1]]), n)
+
+        # Error: negative powers on the GPU
+        if mx.is_available(mx.gpu):
+            with self.assertRaises(ValueError):
+                mx.linalg.matrix_power(a, -1, stream=mx.gpu)
+
+        # Error: negative powers need float32 or float64
+        with self.assertRaises(ValueError):
+            mx.linalg.matrix_power(a.astype(mx.complex64), -1, stream=mx.cpu)
+
+        # Error: a and n are positional-only
+        with self.assertRaises(TypeError):
+            mx.linalg.matrix_power(a, n=2)
+
+    @unittest.skipIf(mx.cuda.is_available(), "svd is not supported on CUDA")
+    def test_matrix_rank(self):
+        # Full rank, rank deficient, zero, non-square and batched.
+        cases = [
+            [[1.0, 0.0], [0.0, 1.0]],
+            [[1.0, 2.0], [2.0, 4.0]],
+            [[0.0, 0.0], [0.0, 0.0]],
+            [[1.0, 2.0], [3.0, 4.0], [5.0, 6.0]],
+            [[1.0, 2.0, 3.0], [2.0, 4.0, 6.0]],
+            [[[1.0, 0.0], [0.0, 1.0]], [[1.0, 1.0], [1.0, 1.0]]],
+        ]
+        for c in cases:
+            a_np = np.array(c, dtype=np.float32)
+            out_mx = mx.linalg.matrix_rank(mx.array(a_np))
+            out_np = np.linalg.matrix_rank(a_np)
+            self.assertEqual(out_mx.dtype, mx.int32)
+            self.assertEqual(out_mx.shape, tuple(a_np.shape[:-2]))
+            self.assertTrue(np.array_equal(np.array(out_mx), out_np))
+
+        # An explicit float rtol drops the small singular value.
+        a_np = np.array([[1.0, 0.0], [0.0, 1e-4]], dtype=np.float32)
+        a = mx.array(a_np)
+        self.assertEqual(mx.linalg.matrix_rank(a).item(), 2)
+        self.assertEqual(mx.linalg.matrix_rank(a, rtol=1e-2).item(), 1)
+        self.assertTrue(
+            np.array_equal(
+                np.array(mx.linalg.matrix_rank(a, rtol=1e-2)),
+                np.linalg.matrix_rank(a_np, tol=1e-2 * np.linalg.svd(a_np)[1].max()),
+            )
+        )
+
+        # An rtol array broadcasts against the batch shape.
+        batch = mx.array(
+            np.array(
+                [[[1.0, 0.0], [0.0, 1e-4]], [[1.0, 0.0], [0.0, 1e-4]]],
+                dtype=np.float32,
+            )
+        )
+        out = mx.linalg.matrix_rank(batch, rtol=mx.array([1e-2, 1e-6]))
+        self.assertEqual(out.shape, (2,))
+        self.assertTrue(np.array_equal(np.array(out), np.array([1, 2])))
+
+        # An empty matrix has rank zero, as in numpy.
+        for shape in [(0, 3), (3, 0), (0, 0), (2, 0, 3)]:
+            a_np = np.zeros(shape, dtype=np.float32)
+            out_mx = mx.linalg.matrix_rank(mx.zeros(shape))
+            self.assertEqual(out_mx.dtype, mx.int32)
+            self.assertTrue(
+                np.array_equal(np.array(out_mx), np.linalg.matrix_rank(a_np))
+            )
+
+        with self.assertRaises(ValueError):
+            mx.linalg.matrix_rank(mx.array([1.0, 2.0]))
 
 
 if __name__ == "__main__":

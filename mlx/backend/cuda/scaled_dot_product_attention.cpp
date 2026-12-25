@@ -27,12 +27,13 @@ array prepare_sdpa_input(const array& x, Stream s) {
 }
 
 array prepare_sdpa_sinks(const array& sinks, Stream s) {
-  // cuDNN requires sinks to be float32.
-  if (sinks.dtype() == float32) {
+  // cuDNN requires a packed float32 sink for each head.
+  bool packed = sinks.flags().row_contiguous;
+  if (packed && sinks.dtype() == float32) {
     return sinks;
   }
   array sinks_f32(sinks.shape(), float32, nullptr, {});
-  copy_gpu(sinks, sinks_f32, CopyType::Vector, s);
+  copy_gpu(sinks, sinks_f32, packed ? CopyType::Vector : CopyType::General, s);
   auto& encoder = cu::get_command_encoder(s);
   encoder.add_temporary(sinks_f32);
   return sinks_f32;
@@ -46,8 +47,8 @@ void malloc_with_same_layout(
     o.set_data(cu::malloc_async(o.nbytes(), encoder));
     return;
   }
-  // fill_order = argsort(q.strides())
-  Shape fill_order(q.ndim());
+  // Keep the embedding axis contiguous, even when q has broadcast strides.
+  Shape fill_order(q.ndim() - 1);
   std::iota(fill_order.begin(), fill_order.end(), 0);
   std::stable_sort(
       fill_order.begin(), fill_order.end(), [&q](int idx1, int idx2) {
@@ -56,8 +57,8 @@ void malloc_with_same_layout(
         return s1 < s2;
       });
   // Generate o_strides with fill_order
-  Strides o_strides(q.ndim());
-  int64_t stride = 1;
+  Strides o_strides(q.ndim(), 1);
+  int64_t stride = o.shape(-1);
   for (int i : fill_order) {
     o_strides[i] = stride;
     stride *= o.shape(i);
@@ -70,6 +71,49 @@ void malloc_with_same_layout(
       {true, false, false});
 }
 
+constexpr int kv_cache_step = 256; // number is from mlx-lm
+
+// If |kv| is kv_cache[..., :offset, :] of a contiguous kv cache, return the
+// capacity of the cache, otherwise 0.
+int64_t kv_cache_capacity(const array& kv) {
+  if (kv.offset() != 0 || kv.shape(2) == 0 || kv.strides(2) == 0 ||
+      kv.strides(2) != kv.shape(3)) {
+    return 0;
+  }
+  int64_t T_kv = kv.strides(1) / kv.strides(2);
+  // A whole array is not a slice: its length cannot change between calls, so
+  // a graph for its exact shape is as reusable and needs no padding.
+  if (T_kv <= kv.shape(2) || kv.strides(1) != T_kv * kv.strides(2) ||
+      (kv.shape(0) > 1 && kv.strides(0) != kv.shape(1) * kv.strides(1))) {
+    return 0;
+  }
+  // The allocator rounds buffers up, so only require the cache to fit. The
+  // capacity is not always a multiple of the cache step: mlx-lm grows the
+  // cache by concatenating steps to keys[..., :offset, :].
+  if (kv.size() / kv.shape(2) * T_kv > kv.buffer_size() / kv.itemsize()) {
+    return 0;
+  }
+  return T_kv;
+}
+
+// Whether to run attention over the whole kv cache with a padding mask, so the
+// cuDNN graph is built for the cache capacity and reused as the cache grows,
+// instead of being rebuilt for every new sequence length.
+bool use_padded_kv(const array& k, const array& v, bool has_arr_mask) {
+  // cuDNN does not support the bottom right causal mask with a bias, and the
+  // mask would need padding too.
+  if (has_arr_mask) {
+    return false;
+  }
+  // Before cuDNN 9.0 the padding mask needs sequence lengths that are
+  // multiples of 64.
+  if (cudnnGetVersion() < 90000) {
+    return false;
+  }
+  int64_t T_kv = kv_cache_capacity(k);
+  return T_kv > 0 && T_kv == kv_cache_capacity(v);
+}
+
 bool use_cudnn_for_decoding(
     const array& q,
     const array& k,
@@ -78,12 +122,8 @@ bool use_cudnn_for_decoding(
   if (q.shape(2) != 1) {
     return false;
   }
-  if (has_arr_mask) {
-    return false;
-  }
   // The cuDNN SDPA is faster than vector kernel but for small sequence the
   // overhead would kill the advantage.
-  constexpr int kv_cache_step = 256; // number is from mlx-lm
   if (k.shape(2) < kv_cache_step) {
     return false;
   }
@@ -93,25 +133,11 @@ bool use_cudnn_for_decoding(
   if ((k.status() != array::evaluated) || (v.status() != array::evaluated)) {
     return false;
   }
-  // Check if k/v are slices from fixed-size kv cache.
-  auto is_slice = [](const array& kv) {
-    // Get pre-sliced sequence length from strides, and check if the buffer
-    // belongs to a contiguous kv cache.
-    if (kv.strides(2) == 0) {
-      return false;
-    }
-    int64_t T_kv = kv.strides(1) / kv.strides(2);
-    if (kv.size() / kv.shape(2) * T_kv != kv.buffer_size() / kv.itemsize()) {
-      return false;
-    }
-    // It is possible to use heuristic to check slices, but for now just make
-    // mlx-lm work.
-    return T_kv % kv_cache_step == 0;
-  };
-  return is_slice(k) && is_slice(v);
+  return use_padded_kv(k, v, has_arr_mask);
 }
 
-// Get original kv from slices, i.e. undo keys[..., :offset, :]
+// Get original kv from slices, i.e. undo keys[..., :offset, :]. The slice
+// must start at the beginning of the buffer, see |kv_cache_capacity|.
 array unslice_kv(const array& kv) {
   Shape shape = kv.shape();
   shape[2] = /* T_kv */ kv.strides(1) / kv.strides(2);
@@ -120,8 +146,7 @@ array unslice_kv(const array& kv) {
       kv,
       make_contiguous_strides(shape),
       {true, true, false},
-      /* data_size */ kv.buffer_size() / kv.itemsize(),
-      /* offset */ -kv.offset());
+      /* data_size */ kv.size() / kv.shape(2) * shape[2]);
   return copy;
 }
 
@@ -153,6 +178,7 @@ struct SDPACacheKey {
   std::array<int64_t, QKV_NDIM> mask_strides;
   bool has_sinks;
   bool output_logsumexp;
+  bool padding_mask;
 };
 
 inline BytesKey<SDPACacheKey> build_sdpa_cache_key(
@@ -164,7 +190,7 @@ inline BytesKey<SDPACacheKey> build_sdpa_cache_key(
     int window_size,
     const std::optional<array>& mask_arr,
     const std::optional<array>& sinks,
-    bool decoding = false,
+    bool padding_mask = false,
     bool output_logsumexp = false) {
   BytesKey<SDPACacheKey> cache_key;
   cache_key.pod.device_id = encoder.device().cuda_device();
@@ -179,16 +205,10 @@ inline BytesKey<SDPACacheKey> build_sdpa_cache_key(
   cache_key.pod.window_size = window_size;
   cache_key.pod.has_sinks = sinks.has_value();
   cache_key.pod.output_logsumexp = output_logsumexp;
+  cache_key.pod.padding_mask = padding_mask;
   if (mask_arr) {
     cache_key.pod.mask_shape = vector_key<QKV_NDIM>(mask_arr->shape());
     cache_key.pod.mask_strides = vector_key<QKV_NDIM>(mask_arr->strides());
-  }
-  if (decoding) {
-    int64_t T_kv = k.strides(1) / k.strides(2);
-    cache_key.pod.k_shape[2] = T_kv;
-    cache_key.pod.v_shape[2] = T_kv;
-    cache_key.pod.k_strides.fill(0);
-    cache_key.pod.v_strides.fill(0);
   }
   return cache_key;
 }
@@ -372,6 +392,7 @@ bool supports_sdpa_cudnn(
     bool has_arr_mask,
     bool do_causal,
     int window_size,
+    bool output_logsumexp,
     Stream s) {
   bool enabled = config::get("MLX_CUDA_USE_CUDNN_SDPA", 1);
 
@@ -406,9 +427,18 @@ bool supports_sdpa_cudnn(
     }
   }
 
-  // D_qk and D_v must be a multiple of 8 with maximum value 128.
-  if ((q.shape(-1) % 8 != 0) || (q.shape(-1) > 128) || (v.shape(-1) % 8 != 0) ||
-      (v.shape(-1) > 128)) {
+  // Without a window, few query rows over many keys can favor the fallback.
+  int64_t rows_per_batch = int64_t(q.shape(1)) * q.shape(2);
+  int max_head_dim = 128;
+  if (q.shape(-1) == 256 && v.shape(-1) == 256 && q.shape(2) >= 128 &&
+      !has_arr_mask && !output_logsumexp &&
+      (window_size > 0 || q.size() / 256 >= 3072 ||
+       k.shape(2) <= 2 * rows_per_batch) &&
+      cudnnGetVersion() >= 91800) {
+    max_head_dim = 256;
+  }
+  if ((q.shape(-1) % 8 != 0) || (q.shape(-1) > max_head_dim) ||
+      (v.shape(-1) % 8 != 0) || (v.shape(-1) > max_head_dim)) {
     return false;
   }
 
@@ -434,11 +464,11 @@ void sdpa_cudnn(
 
   malloc_with_same_layout(encoder, o, q);
 
-  // For decoding, unslice k/v and apply padding mask.
+  // For slices of a kv cache, unslice k/v and apply padding mask.
   std::optional<array> seq_len_q;
   std::optional<array> seq_len_kv;
-  bool decoding = use_cudnn_for_decoding(q, k, v, mask_arr.has_value());
-  if (decoding) {
+  bool padding_mask = use_padded_kv(k, v, mask_arr.has_value());
+  if (padding_mask) {
     int B = q.shape(0);
     std::vector<int> seq_len_q_vec(B, q.shape(2));
     std::vector<int> seq_len_kv_vec(B, k.shape(2));
@@ -481,7 +511,7 @@ void sdpa_cudnn(
       window_size,
       mask_arr,
       sinks,
-      decoding,
+      padding_mask,
       output_logsumexp);
   auto it = sdpa_cache().find(cache_key);
   if (it == sdpa_cache().end()) {
@@ -648,12 +678,16 @@ std::tuple<bool, std::string> has_fused_kernel(
   if (s.device != Device::gpu) {
     return {false, "the fused kernels require a GPU stream."};
   }
+  if (k.shape(2) == 0) {
+    return {false, "the fused kernels require at least one key."};
+  }
   window_size = clip_window(q, k, window_size);
   // The vector kernel supports a window only for one query.
   bool vector_ok =
       supports_sdpa_vector(q, k, v, has_arr_mask, output_logsumexp) &&
       (window_size <= 0 || q.shape(2) == 1);
-  if (!supports_sdpa_cudnn(q, k, v, has_arr_mask, do_causal, window_size, s) &&
+  if (!supports_sdpa_cudnn(
+          q, k, v, has_arr_mask, do_causal, window_size, output_logsumexp, s) &&
       !vector_ok) {
     std::ostringstream msg;
     msg << "neither the cuDNN attention nor the vector attention kernel "
@@ -735,7 +769,15 @@ void ScaledDotProductAttention::eval_gpu(
   }
   int window_size = clip_window(q, k, window_size_);
 
-  if (supports_sdpa_cudnn(q, k, v, has_arr_mask, do_causal_, window_size, s)) {
+  if (supports_sdpa_cudnn(
+          q,
+          k,
+          v,
+          has_arr_mask,
+          do_causal_,
+          window_size,
+          output_logsumexp_,
+          s)) {
     if (sinks) {
       sinks = prepare_sdpa_sinks(*sinks, s);
     }

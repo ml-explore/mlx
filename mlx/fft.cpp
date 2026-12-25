@@ -313,32 +313,48 @@ array ifftshift(const array& a, StreamOrDevice s /* = {} */) {
   return ifftshift(a, axes, s);
 }
 
-array fftfreq(int n, double d /* = 1.0 */, StreamOrDevice s /* = {} */) {
+array fftfreq(
+    int n,
+    double d /* = 1.0 */,
+    Dtype dtype /* = float32 */,
+    StreamOrDevice s /* = {} */) {
   if (n <= 0) {
     throw std::invalid_argument("[fftfreq] `n` must be greater than 0.");
   }
   if (d == 0.0) {
     throw std::invalid_argument("[fftfreq] `d` must be non-zero.");
   }
-  auto pos = arange(0, (n + 1) / 2, float32, s);
-  auto neg = arange(-(n / 2), 0, float32, s);
+  if (!issubdtype(dtype, floating)) {
+    throw std::invalid_argument(
+        "[fftfreq] `dtype` must be a floating-point type.");
+  }
+  Dtype compute_dtype = dtype == float64 ? float64 : float32;
+  auto pos = arange(0, (n + 1) / 2, compute_dtype, s);
+  auto neg = arange(-(n / 2), 0, compute_dtype, s);
   auto freqs = concatenate({pos, neg}, s);
-  auto scale =
-      array(static_cast<float>(1.0 / (static_cast<double>(n) * d)), float32);
-  return multiply(freqs, scale, s);
+  auto scale = array(1.0 / (static_cast<double>(n) * d), compute_dtype);
+  return astype(multiply(freqs, scale, s), dtype, s);
 }
 
-array rfftfreq(int n, double d /* = 1.0 */, StreamOrDevice s /* = {} */) {
+array rfftfreq(
+    int n,
+    double d /* = 1.0 */,
+    Dtype dtype /* = float32 */,
+    StreamOrDevice s /* = {} */) {
   if (n <= 0) {
     throw std::invalid_argument("[rfftfreq] `n` must be greater than 0.");
   }
   if (d == 0.0) {
     throw std::invalid_argument("[rfftfreq] `d` must be non-zero.");
   }
-  auto freqs = arange(0, n / 2 + 1, float32, s);
-  auto scale =
-      array(static_cast<float>(1.0 / (static_cast<double>(n) * d)), float32);
-  return multiply(freqs, scale, s);
+  if (!issubdtype(dtype, floating)) {
+    throw std::invalid_argument(
+        "[rfftfreq] `dtype` must be a floating-point type.");
+  }
+  Dtype compute_dtype = dtype == float64 ? float64 : float32;
+  auto freqs = arange(0, n / 2 + 1, compute_dtype, s);
+  auto scale = array(1.0 / (static_cast<double>(n) * d), compute_dtype);
+  return astype(multiply(freqs, scale, s), dtype, s);
 }
 
 namespace {

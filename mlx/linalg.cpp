@@ -4,8 +4,9 @@
 #include <ostream>
 #include <vector>
 
-#include "mlx/backend/cuda/cuda.h"
+#include "mlx/backend/metal/metal.h"
 #include "mlx/linalg.h"
+#include "mlx/ops_impl.h"
 #include "mlx/primitives.h"
 #include "mlx/utils.h"
 
@@ -20,17 +21,6 @@ void check_cpu_stream(const StreamOrDevice& s, const std::string& prefix) {
   }
 }
 
-// For ops that have a CUDA implementation but no Metal one yet.
-void check_cpu_or_cuda_stream(
-    const StreamOrDevice& s,
-    const std::string& prefix) {
-  if (to_stream(s).device == Device::gpu && !cu::is_available()) {
-    throw std::invalid_argument(
-        prefix +
-        " This op is not yet supported on the GPU. "
-        "Explicitly pass a CPU stream to run it.");
-  }
-}
 void check_float(Dtype dtype, const std::string& prefix) {
   if (dtype != float32 && dtype != float64) {
     std::ostringstream msg;
@@ -61,30 +51,46 @@ inline array l2_norm(
   if (issubdtype(a.dtype(), complexfloating)) {
     return sqrt(sum(multiply(abs(a, s), abs(a, s), s), axis, keepdims, s), s);
   } else {
-    return sqrt(sum(square(a, s), axis, keepdims, s), s);
+    auto x = issubdtype(a.dtype(), inexact)
+        ? a
+        : astype(a, at_least_float(a.dtype()), s);
+    return sqrt(sum(square(x, s), axis, keepdims, s), s);
   }
 }
 
-inline array vector_norm(
+array vector_norm(
     const array& a,
-    const double ord,
-    const std::vector<int>& axis,
-    bool keepdims,
-    StreamOrDevice s) {
-  auto dtype = at_least_float(a.dtype());
+    const double ord /* = 2.0 */,
+    const std::optional<std::vector<int>>& axis /* = std::nullopt */,
+    bool keepdims /* = false */,
+    StreamOrDevice s /* = {} */) {
+  std::vector<int> ax;
+  if (!axis) {
+    ax.resize(a.ndim());
+    std::iota(ax.begin(), ax.end(), 0);
+  } else {
+    ax = axis.value();
+  }
+  auto dtype = a.dtype() == complex64 ? float32 : at_least_float(a.dtype());
+  auto x = issubdtype(a.dtype(), inexact) ? a : astype(a, dtype, s);
+
   if (ord == 0.0) {
-    return astype(sum(not_equal(a, array(0), s), axis, keepdims, s), dtype, s);
+    return astype(
+        sum(not_equal(x, array(0, x.dtype()), s), ax, keepdims, s), dtype, s);
   } else if (ord == 1.0) {
-    return astype(sum(abs(a, s), axis, keepdims, s), dtype, s);
+    return sum(abs(x, s), ax, keepdims, s);
   } else if (ord == 2.0) {
-    return l2_norm(a, axis, keepdims, s);
+    return l2_norm(x, ax, keepdims, s);
   } else if (ord == std::numeric_limits<double>::infinity()) {
-    return astype(max(abs(a, s), axis, keepdims, s), dtype, s);
+    if (a.size() == 0) {
+      return sum(abs(x, s), ax, keepdims, s);
+    }
+    return max(abs(x, s), ax, keepdims, s);
   } else if (ord == -std::numeric_limits<double>::infinity()) {
-    return astype(min(abs(a, s), axis, keepdims, s), dtype, s);
+    return min(abs(x, s), ax, keepdims, s);
   } else {
     return power(
-        sum(power(abs(a, s), array(ord, dtype), s), axis, keepdims, s),
+        sum(power(abs(x, s), array(ord, dtype), s), ax, keepdims, s),
         array(1.0 / ord, dtype),
         s);
   }
@@ -96,7 +102,7 @@ inline array matrix_norm(
     const std::vector<int>& axis,
     bool keepdims,
     StreamOrDevice s) {
-  auto dtype = at_least_float(a.dtype());
+  auto dtype = a.dtype() == complex64 ? float32 : at_least_float(a.dtype());
   int row_axis = (axis[0] < 0) ? axis[0] + a.ndim() : axis[0];
   int col_axis = (axis[1] < 0) ? axis[1] + a.ndim() : axis[1];
   if (ord == -1.0) {
@@ -242,7 +248,9 @@ array norm(
 }
 
 std::pair<array, array> qr(const array& a, StreamOrDevice s /* = {} */) {
-  check_cpu_stream(s, "[linalg::qr]");
+  if (!metal::is_available()) {
+    check_cpu_stream(s, "[linalg::qr]");
+  }
   check_float(a.dtype(), "[linalg::qr]");
 
   if (a.ndim() < 2) {
@@ -267,7 +275,9 @@ std::pair<array, array> qr(const array& a, StreamOrDevice s /* = {} */) {
 
 std::vector<array>
 svd(const array& a, bool compute_uv, StreamOrDevice s /* = {} */) {
-  check_cpu_stream(s, "[linalg::svd]");
+  if (!metal::is_available()) {
+    check_cpu_stream(s, "[linalg::svd]");
+  }
   check_float_or_complex(a.dtype(), "[linalg::svd]");
 
   if (a.ndim() < 2) {
@@ -303,6 +313,13 @@ svd(const array& a, bool compute_uv, StreamOrDevice s /* = {} */) {
   auto vt_shape = a.shape();
   vt_shape[rank - 2] = n;
   vt_shape[rank - 1] = n;
+
+  if ((m == 0 || n == 0) && to_stream(s).device == Device::gpu) {
+    return {
+        broadcast_to(astype(eye(m, s), a.dtype(), s), u_shape, s),
+        zeros(s_shape, s_dtype, s),
+        broadcast_to(astype(eye(n, s), a.dtype(), s), vt_shape, s)};
+  }
 
   return array::make_arrays(
       {u_shape, s_shape, vt_shape},
@@ -345,11 +362,67 @@ array tri_inv(
   return inv_impl(a, /*tri=*/true, upper, s);
 }
 
+array matrix_power(const array& a, int n, StreamOrDevice s /* = {} */) {
+  if (a.ndim() < 2) {
+    std::ostringstream msg;
+    msg << "[linalg::matrix_power] Arrays must have >= 2 dimensions. "
+        << "Received array with " << a.ndim() << " dimensions.";
+    throw std::invalid_argument(msg.str());
+  }
+  if (a.shape(-1) != a.shape(-2)) {
+    throw std::invalid_argument(
+        "[linalg::matrix_power] Only defined for square matrices.");
+  }
+  if (!issubdtype(a.dtype(), inexact)) {
+    std::ostringstream msg;
+    msg << "[linalg::matrix_power] Only inexact types are supported but "
+        << a.dtype() << " was provided.";
+    throw std::invalid_argument(msg.str());
+  }
+
+  if (n == 0) {
+    // GPU scatter does not support complex64, so make eye in float32.
+    return broadcast_to(
+        astype(eye(a.shape(-1), s), a.dtype(), s), a.shape(), s);
+  }
+
+  // Use int64_t so that negating INT_MIN does not overflow.
+  int64_t e = n;
+  array base = a;
+  if (e < 0) {
+    if (to_stream(s).device == Device::gpu) {
+      throw std::invalid_argument(
+          "[linalg::matrix_power] Negative powers are not yet supported on "
+          "the GPU. Explicitly pass a CPU stream to run it.");
+    }
+    if (a.dtype() != float32 && a.dtype() != float64) {
+      std::ostringstream msg;
+      msg << "[linalg::matrix_power] Negative powers require float32 or "
+          << "float64 arrays. Received array with type " << a.dtype() << ".";
+      throw std::invalid_argument(msg.str());
+    }
+    base = inv(a, s);
+    e = -e;
+  }
+
+  std::optional<array> result;
+  while (true) {
+    if (e & 1) {
+      result = result ? matmul(*result, base, s) : base;
+    }
+    e >>= 1;
+    if (e == 0) {
+      break;
+    }
+    base = matmul(base, base, s);
+  }
+  return *result;
+}
+
 array cholesky(
     const array& a,
     bool upper /* = false */,
     StreamOrDevice s /* = {} */) {
-  check_cpu_or_cuda_stream(s, "[linalg::cholesky]");
   check_float(a.dtype(), "[linalg::cholesky]");
   if (a.ndim() < 2) {
     std::ostringstream msg;
@@ -372,7 +445,9 @@ array cholesky(
 }
 
 array pinv(const array& a, StreamOrDevice s /* = {} */) {
-  check_cpu_stream(s, "[linalg::pinv]");
+  if (!metal::is_available()) {
+    check_cpu_stream(s, "[linalg::pinv]");
+  }
   check_float(a.dtype(), "[linalg::pinv]");
 
   if (a.ndim() < 2) {
@@ -422,7 +497,48 @@ array pinv(const array& a, StreamOrDevice s /* = {} */) {
   auto rS =
       where(greater(S, cutoff, s), reciprocal(S, s), array(0.0f, a.dtype()), s);
 
-  return matmul(multiply(V, rS, s), U, s);
+  return matmul(multiply(V, rS, s), U, /* allow_tf32 = */ false, s);
+}
+
+array matrix_rank(
+    const array& a,
+    const std::optional<array>& rtol /* = std::nullopt */,
+    StreamOrDevice s /* = {} */) {
+  check_float_or_complex(a.dtype(), "[linalg::matrix_rank]");
+
+  if (a.ndim() < 2) {
+    std::ostringstream msg;
+    msg << "[linalg::matrix_rank] Arrays must have >= 2 dimensions. Received "
+           "array with "
+        << a.ndim() << " dimensions.";
+    throw std::invalid_argument(msg.str());
+  }
+
+  // The cutoff below reduces over the singular values, which cannot run on an
+  // empty array. An empty matrix has no non-zero singular values, so its rank
+  // is zero, matching numpy.
+  if (a.shape(-2) == 0 || a.shape(-1) == 0) {
+    Shape out_shape(a.shape().begin(), a.shape().end() - 2);
+    return zeros(std::move(out_shape), int32, s);
+  }
+
+  auto sv = linalg::svd(a, /* compute_uv = */ false, s).at(0);
+  auto largest = max(sv, -1, /* keepdims = */ true, s);
+
+  array cutoff = [&]() {
+    if (rtol) {
+      // Broadcasts against the batch shape, so add the axis that the singular
+      // values were reduced over.
+      return multiply(
+          expand_dims(astype(*rtol, sv.dtype(), s), -1, s), largest, s);
+    }
+    auto eps = static_cast<double>(std::max(a.shape(-2), a.shape(-1))) *
+        finfo(sv.dtype()).eps;
+    return multiply(array(eps, sv.dtype()), largest, s);
+  }();
+
+  return sum(
+      astype(greater(sv, cutoff, s), int32, s), -1, /* keepdims = */ false, s);
 }
 
 array cholesky_inv(

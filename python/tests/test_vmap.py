@@ -80,6 +80,7 @@ class TestVmap(mlx_tests.MLXTestCase):
             "equal",
             "greater",
             "greater_equal",
+            "hypot",
             "less",
             "less_equal",
             "logaddexp",
@@ -410,6 +411,25 @@ class TestVmap(mlx_tests.MLXTestCase):
         out = mx.vmap(mx.addmm, in_axes=(2, 0, 1))(c, a, b)
         expected = mx.addmm(mx.moveaxis(c, 2, 0), a, mx.moveaxis(b, 1, 0))
         self.assertTrue(mx.allclose(out, expected))
+
+        # addmm with only c batched
+        a = mx.random.uniform(shape=(3, 4))
+        b = mx.random.uniform(shape=(4, 2))
+        c = mx.random.uniform(shape=(5, 3, 2))
+
+        def fn(c, a, b):
+            return mx.addmm(c, a, b, alpha=2.0, beta=3.0)
+
+        expected = 3.0 * c + 2.0 * (a @ b)
+        out = mx.vmap(fn, in_axes=(0, None, None))(c, a, b)
+        self.assertEqual(out.shape, (5, 3, 2))
+        self.assertTrue(mx.allclose(out, expected))
+
+        out = mx.vmap(fn, in_axes=(1, None, None))(mx.moveaxis(c, 0, 1), a, b)
+        self.assertTrue(mx.allclose(out, expected))
+
+        out = mx.vmap(fn, in_axes=(0, None, None), out_axes=1)(c, a, b)
+        self.assertTrue(mx.allclose(out, mx.moveaxis(expected, 0, 1)))
 
     def test_vmap_slice_update(self):
         src = mx.arange(24, dtype=mx.float32).reshape(3, 4, 2)
@@ -949,6 +969,13 @@ class TestVmap(mlx_tests.MLXTestCase):
         out = mx.vmap(gconv, in_axes=(0, 0))(x, w)
         self.assertTrue(mx.allclose(expected, out))
 
+        # vmap with groups but it only maps over weights
+        x = mx.random.uniform(shape=(2, 5, 8))
+
+        expected = mx.stack([gconv(x, wi) for wi in w])
+        out = mx.vmap(gconv, in_axes=(None, 0))(x, w)
+        self.assertTrue(mx.allclose(expected, out))
+
     def test_vmap_pad(self):
         def pad2d(x, value=0.0):
             return mx.pad(x, ((1, 2), (0, 1)), constant_values=value)
@@ -1188,6 +1215,26 @@ class TestVmap(mlx_tests.MLXTestCase):
                 )
                 out = mx.vmap(lambda y: y.view(dtype), in_axes=in_axes)(x)
                 self.assertTrue(mx.array_equal(out, expected))
+
+    def test_vmap_as_strided(self):
+        def strided(shape, strides, offset=0):
+            return lambda x: mx.as_strided(x, shape, strides, offset)
+
+        a = mx.arange(60).reshape(3, 4, 5)
+        fn = strided((3, 2), (3, 2), 1)
+        for in_axes in [0, 1, 2]:
+            expected = mx.stack(
+                [fn(mx.take(a, i, axis=in_axes)) for i in range(a.shape[in_axes])]
+            )
+            out = mx.vmap(fn, in_axes=in_axes)(a)
+            self.assertTrue(mx.array_equal(out, expected))
+
+        fn = strided((2, 2), (1, 1))
+        out = mx.vmap(mx.vmap(fn, in_axes=1), in_axes=0)(a)
+        expected = mx.stack(
+            [mx.stack([fn(a[i, :, j]) for j in range(5)]) for i in range(3)]
+        )
+        self.assertTrue(mx.array_equal(out, expected))
 
 
 if __name__ == "__main__":

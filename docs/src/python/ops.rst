@@ -98,12 +98,14 @@ Operations
    hadamard_transform
    hamming
    hanning
+   hypot
    identity
    imag
    inner
    isdtype
    isfinite
    isclose
+   isin
    isinf
    isnan
    isneginf

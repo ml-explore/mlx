@@ -698,7 +698,7 @@ build utilities defined in :mod:`mlx.extension`:
             packages=[],
             extras_require={"dev":[]},
             zip_safe=False,
-            python_requires=">=3.10",
+            python_requires=">=3.11",
         )
 
 On macOS and Linux, ``CMakeBuild`` configures a relocatable runtime search path

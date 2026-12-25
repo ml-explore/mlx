@@ -93,20 +93,26 @@ SharedBuffer::~SharedBuffer() {
 }
 
 void SharedBuffer::register_to_protection_domain(ibv_pd* protection_domain) {
-  auto [it, inserted] = memory_regions_.insert({protection_domain, nullptr});
-  if (!inserted) {
+  if (memory_regions_.find(protection_domain) != memory_regions_.end()) {
     throw std::runtime_error(
         "[jaccl] Buffer can be registered once per protection domain");
   }
 
-  it->second = ibv().reg_mr(
+  ibv_mr* mr = ibv().reg_mr(
       protection_domain,
       data_,
       num_bytes_,
       IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_READ |
           IBV_ACCESS_REMOTE_WRITE);
-  if (!it->second) {
+  if (!mr) {
     throw std::runtime_error("[jaccl] Register memory region failed");
+  }
+
+  try {
+    memory_regions_.emplace(protection_domain, mr);
+  } catch (...) {
+    ibv().dereg_mr(mr);
+    throw;
   }
 }
 
@@ -124,19 +130,26 @@ Connection::Connection(Connection&& c) : Connection(nullptr) {
   std::swap(completion_queue, c.completion_queue);
   std::swap(queue_pair, c.queue_pair);
   std::swap(src, c.src);
+  std::swap(sgid_index, c.sgid_index);
   std::swap(failure_, c.failure_);
   std::swap(empty_polls_, c.empty_polls_);
   std::swap(stall_start_, c.stall_start_);
   std::swap(last_query_, c.last_query_);
 }
 
-Connection::~Connection() {
+void Connection::destroy_queues() {
   if (queue_pair != nullptr) {
     ibv().destroy_qp(queue_pair);
+    queue_pair = nullptr;
   }
   if (completion_queue != nullptr) {
     ibv().destroy_cq(completion_queue);
+    completion_queue = nullptr;
   }
+}
+
+Connection::~Connection() {
+  destroy_queues();
   if (protection_domain != nullptr) {
     ibv().dealloc_pd(protection_domain);
   }
@@ -190,7 +203,6 @@ void Connection::create_completion_queue(int num_entries) {
 void Connection::create_queue_pair() {
   ibv_qp_init_attr init_attr;
   init_attr.qp_context = ctx;
-  init_attr.qp_context = ctx;
   init_attr.send_cq = completion_queue;
   init_attr.recv_cq = completion_queue;
   init_attr.srq = nullptr;
@@ -219,7 +231,7 @@ const Destination& Connection::info() {
     return src;
   }
 
-  ibv_port_attr port_attr;
+  ibv_port_attr port_attr = {};
   ibv().query_port(ctx, 1, &port_attr);
   ibv_gid gid = {};
   bool found_gid = false;
@@ -229,6 +241,7 @@ const Destination& Connection::info() {
       if (*(uint64_t*)&tmp.raw[0] == 0 && *(uint16_t*)&tmp.raw[8] == 0 &&
           *(uint16_t*)&tmp.raw[10] == 0xffff) {
         gid = tmp;
+        sgid_index = i;
         found_gid = true;
         break;
       }
@@ -288,7 +301,7 @@ void Connection::queue_pair_rtr(const Destination& dst) {
     attr.ah_attr.is_global = 1;
     attr.ah_attr.grh.hop_limit = 1;
     attr.ah_attr.grh.dgid = dst.global_identifier;
-    attr.ah_attr.grh.sgid_index = 1;
+    attr.ah_attr.grh.sgid_index = sgid_index;
   }
 
   int mask = IBV_QP_STATE | IBV_QP_AV | IBV_QP_PATH_MTU | IBV_QP_DEST_QPN |

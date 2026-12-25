@@ -4,16 +4,18 @@
 
 #include <Metal/Metal.hpp>
 #include <functional>
+#include <memory>
 #include <mutex>
 #include <shared_mutex>
 #include <unordered_map>
-#include <unordered_set>
+#include <vector>
 
 #include "mlx/array.h"
 #include "mlx/backend/common/custom_kernel.h"
 #include "mlx/backend/metal/metal.h"
 #include "mlx/backend/metal/resident.h"
 #include "mlx/device.h"
+#include "mlx/small_unordered_set.h"
 
 namespace mlx::core::metal {
 
@@ -49,9 +51,21 @@ class MLX_API CommandEncoder {
   void set_input_array(const array& a, int idx, int64_t offset = 0);
   void set_output_array(array& a, int idx, int64_t offset = 0);
   void register_output_array(const array& a);
+  allocator::Data malloc(size_t size);
 
   void add_temporary(array arr);
   void add_temporaries(std::vector<array> arrays);
+
+  // Reserve capacity for retaining `arr`'s inputs/siblings (and optional
+  // cross-stream output buffer) before eval_gpu queues work, so retention
+  // after eval_gpu cannot fail with bad_alloc.
+  void reserve_retained(const array& arr, bool needs_fence = false);
+  // Retain `arr`'s input and sibling storage until the current command buffer
+  // completes, skipping storage donated to `arr` itself.
+  void retain_inputs(const array& arr);
+  // Retain `arr`'s raw output MTL::Buffer until the current command buffer
+  // completes (for cross-stream reads).
+  void retain_output(const array& arr);
 
   void dispatch_threadgroups(MTL::Size grid_dims, MTL::Size group_dims);
   void dispatch_threads(MTL::Size grid_dims, MTL::Size group_dims);
@@ -142,17 +156,22 @@ class MLX_API CommandEncoder {
   NS::SharedPtr<MTL::Fence> fence_;
   bool needs_barrier_{false};
   bool concurrent_{false};
+  bool wait_in_flight_{false};
   std::vector<array> temporaries_;
-  std::unordered_set<MTL::Resource*> prev_inputs_;
-  std::unordered_set<MTL::Resource*> prev_outputs_;
-  std::unordered_set<MTL::Resource*> next_inputs_;
-  std::unordered_set<MTL::Resource*> next_outputs_;
-  std::unordered_set<MTL::Resource*> concurrent_outputs_;
-  std::unordered_set<const void*> all_inputs_;
-  std::unordered_set<const void*> all_outputs_;
+  SmallUnorderedSet<MTL::Resource*> prev_inputs_;
+  SmallUnorderedSet<MTL::Resource*> prev_outputs_;
+  SmallUnorderedSet<MTL::Resource*> next_inputs_;
+  SmallUnorderedSet<MTL::Resource*> next_outputs_;
+  SmallUnorderedSet<MTL::Resource*> concurrent_outputs_;
+  SmallUnorderedSet<const void*> all_inputs_;
+  SmallUnorderedSet<const void*> all_outputs_;
 #ifndef NDEBUG
   std::vector<void*> registered_data_ptrs_;
 #endif
+
+  // Array storage and raw buffers retained until the next commit().
+  std::vector<std::shared_ptr<array::Data>> pending_retained_;
+  std::vector<NS::SharedPtr<MTL::Buffer>> pending_retained_buffers_;
 
   // A map of prior command encoder outputs to their corresponding fence.
   std::unordered_map<const void*, NS::SharedPtr<MTL::Fence>> prev_ce_outputs_;

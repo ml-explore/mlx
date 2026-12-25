@@ -5,7 +5,6 @@
 #include <shared_mutex>
 #include <sstream>
 #include <unordered_map>
-#include <unordered_set>
 
 #include "mlx/backend/common/compiled.h"
 #include "mlx/compile.h"
@@ -26,7 +25,7 @@ Compiled::Compiled(
     std::vector<array> inputs,
     std::vector<array> outputs,
     std::vector<array> tape,
-    std::unordered_set<uintptr_t> constant_ids)
+    SmallUnorderedSet<uintptr_t> constant_ids)
     : Primitive(stream),
       inputs_(std::move(inputs)),
       outputs_(std::move(outputs)),
@@ -40,7 +39,7 @@ Compiled::Compiled(
   std::ostringstream os;
   std::ostringstream constant_hasher;
 
-  std::unordered_set<uintptr_t> output_ids;
+  SmallUnorderedSet<uintptr_t> output_ids;
   for (auto& o : outputs_) {
     output_ids.insert(o.id());
   }
@@ -74,7 +73,9 @@ Compiled::Compiled(
   for (const auto& x : inputs_) {
     if (constant_ids_.find(x.id()) != constant_ids_.end()) {
       os << "C";
+      constant_hasher << kindof(x.dtype()) << x.itemsize() << ':';
       print_constant(constant_hasher, x);
+      constant_hasher << ';';
     } else {
       os << (is_scalar(x) ? "S" : "V");
     }
@@ -343,6 +344,12 @@ ArrayFnWithExtra compile(
       if (mode != CompileMode::no_simplify) {
         compile_simplify(
             entry.tape, parents_map, entry.outputs, /* passes */ 3);
+      }
+
+      // Experimental: recompute cheap forward values in the backward
+      // instead of keeping them. Enable with MLX_COMPILE_RECOMPUTE=1.
+      if (config::get("MLX_COMPILE_RECOMPUTE", 0)) {
+        compile_recompute(entry.tape, parents_map, entry.outputs);
       }
 
       // Kernel fusion to generate Compiled primitives. The tape and

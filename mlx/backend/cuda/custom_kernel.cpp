@@ -1,4 +1,4 @@
-// Copyright © 2025 Apple Inc.
+// Copyright © 2025-2026 Apple Inc.
 
 #include <iostream>
 
@@ -150,7 +150,12 @@ CustomKernelFunction cuda_kernel(
                  template_args = {},
              std::optional<float> init_value = std::nullopt,
              bool verbose = false,
+             const std::vector<std::string>& struct_arguments = {},
              StreamOrDevice s_ = {}) {
+    if (!struct_arguments.empty()) {
+      throw std::invalid_argument(
+          "[cuda_kernel] struct arguments are not yet supported on CUDA.");
+    }
     if (inputs.size() != input_names.size()) {
       std::ostringstream msg;
       msg << "[custom_kernel] Expected `inputs` to have size "
@@ -295,6 +300,11 @@ void CustomKernel::eval_gpu(
   std::string kernel_name =
       (is_precompiled_) ? name_ : "mlx::core::cu::" + name_;
   std::string module_name = fmt::format("{}_{:x}", name_, source_hash_);
+  bool use_disk_cache =
+      !is_precompiled_ && config::get("MLX_CUDA_CACHE_CUSTOM_KERNELS", false);
+  if (use_disk_cache) {
+    module_name += "_" + cu::jit_cache_signature(encoder.device());
+  }
   cu::JitModule& mod = cu::get_jit_module(
       encoder.device(),
       module_name,
@@ -302,7 +312,7 @@ void CustomKernel::eval_gpu(
         return std::make_tuple(
             is_precompiled_, source_, std::vector{kernel_name});
       },
-      false);
+      use_disk_cache);
 
   // Make the arguments
   cu::KernelArgs args;

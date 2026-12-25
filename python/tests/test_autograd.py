@@ -393,6 +393,18 @@ class TestAutograd(mlx_tests.MLXTestCase):
         with self.assertRaises(ValueError):
             mx.grad(fun)(mx.ones((2, 2)))
 
+    def test_full_grad(self):
+        grad = mx.grad(lambda x: mx.full((2, 3), x).sum())(mx.array(5.0))
+        self.assertEqual(grad.item(), 6.0)
+
+        x = mx.array([1.0, 2.0, 4.0])
+        cotan = mx.array([3.0, 5.0, 7.0])
+        for fun in (lambda x: mx.full((3,), x), lambda x: mx.full_like(cotan, x)):
+            _, (dout,) = mx.vjp(fun, [x], [cotan])
+            self.assertEqual(dout.tolist(), cotan.tolist())
+            _, (dout,) = mx.jvp(fun, [x], [cotan])
+            self.assertEqual(dout.tolist(), cotan.tolist())
+
     def test_grad_trees(self):
         def fun(x, y):
             return x * y
@@ -946,6 +958,29 @@ class TestAutograd(mlx_tests.MLXTestCase):
         grad = mx.grad(fun)(mx.array(1.0), mx.array(1.0))
         self.assertEqual(grad.item(), 1.0)
 
+    def test_power_grad_zero_exponent(self):
+        # x ** 0 is constant, also at x = 0
+        x = mx.array([0.0, 2.0, float("inf")])
+        y = mx.zeros(3)
+        grad = mx.grad(lambda x: (x**y).sum())(x)
+        self.assertEqual(grad.tolist(), [0.0, 0.0, 0.0])
+        _, (dout,) = mx.jvp(lambda x: x**y, [x], [mx.ones(3)])
+        self.assertEqual(dout.tolist(), [0.0, 0.0, 0.0])
+
+        # 1 / x overflows
+        grad = mx.grad(lambda x: x**0.0)(mx.array(1e-5, mx.float16))
+        self.assertEqual(grad.item(), 0.0)
+
+        # 1 + x + x^2 + x^3
+        x = mx.array([0.0, 2.0])
+        grad = mx.grad(lambda x: (x[:, None] ** mx.arange(4)).sum())(x)
+        self.assertTrue(mx.allclose(grad, mx.array([1.0, 17.0])))
+
+        # Second derivatives at x = 0
+        for y, expected in [(0.0, 0.0), (1.0, 0.0), (2.0, 2.0)]:
+            fun = mx.grad(lambda x: x**y)
+            self.assertEqual(mx.grad(fun)(mx.array(0.0)).item(), expected)
+
     def test_cumprod_grad(self):
         def fun(y):
             return mx.cumprod(y).sum()
@@ -1399,6 +1434,30 @@ class TestAutograd(mlx_tests.MLXTestCase):
         _, (tangent,) = mx.jvp(lambda c: a @ b + c, (c,), (z,))
         _, (expected,) = mx.jvp(lambda c: mx.addmm(c, a, b), (c,), (z,))
         self.assertTrue(mx.allclose(tangent, expected))
+
+        # Non-default alpha and beta
+        alpha, beta = 0.7, 1.3
+        tangents = {"a": x, "b": y, "c": z}
+        for names in ["abc", "ab", "ac", "bc", "a", "b", "c"]:
+            idx = [i for i, n in enumerate("abc") if n in names]
+            primals = [(a, b, c)[i] for i in idx]
+            tans = [tangents["abc"[i]] for i in idx]
+
+            def addmm_fn(*args):
+                full = [a, b, c]
+                for i, arg in zip(idx, args):
+                    full[i] = arg
+                return mx.addmm(full[2], full[0], full[1], alpha=alpha, beta=beta)
+
+            def expected_fn(*args):
+                full = [a, b, c]
+                for i, arg in zip(idx, args):
+                    full[i] = arg
+                return beta * full[2] + alpha * (full[0] @ full[1])
+
+            _, (tangent,) = mx.jvp(addmm_fn, primals, tans)
+            _, (expected,) = mx.jvp(expected_fn, primals, tans)
+            self.assertTrue(mx.allclose(tangent, expected, atol=1e-5))
 
     def test_put_along_axis_grads(self):
         a = mx.zeros((5, 1))
@@ -1937,6 +1996,58 @@ class TestAutograd(mlx_tests.MLXTestCase):
                     del result, fn, fun, captured
                     gc.collect()
                     self.assertIsNone(ref())
+
+    def test_vjp_repeated_outputs(self):
+        def square(x, mixed=False):
+            y = x * x
+            return (y, mx.stop_gradient(y), 2 * x, y) if mixed else (y, y)
+
+        for dtype in (mx.float32, mx.float16, mx.bfloat16):
+            x = mx.array(3.0, dtype)
+            a, b = mx.array(2.0), mx.array(5.0, dtype)
+            cases = (
+                (square, [a, b], 42.0),
+                (lambda x: (x, x), [a, b], 7.0),
+                (lambda x: square(x, mixed=True), [a, mx.array(3.0), b], 48.0),
+            )
+            for f, seeds, expected in cases:
+                with self.subTest(dtype=dtype, expected=expected):
+                    _, (dx,) = mx.vjp(f, [x], seeds)
+                    self.assertEqual(dx.dtype, dtype)
+                    self.assertEqual(dx.item(), expected)
+
+    def test_tanh_second_derivative(self):
+        x = mx.array([-100.0, -0.5, 0.0, 0.5, 100.0])
+        t = np.tanh(np.array(x, dtype=np.float64))
+        expected = -2 * t * (1 - t**2)
+
+        grad_fn = mx.grad(lambda x: mx.tanh(x).sum())
+        d2 = mx.grad(lambda x: grad_fn(x).sum())(x)
+        self.assertTrue(np.allclose(d2, expected, atol=1e-6))
+
+        def jvp_fn(x):
+            return mx.jvp(mx.tanh, [x], [mx.ones_like(x)])[1][0].sum()
+
+        d2 = mx.grad(jvp_fn)(x)
+        self.assertTrue(np.allclose(d2, expected, atol=1e-6))
+
+    def test_where_grad_nan_cotangent(self):
+        x = mx.array([4.0, -1.0])
+        grad = mx.grad(lambda x: mx.sqrt(mx.where(x > 0, x, 0.0)).sum())(x)
+        self.assertTrue(mx.array_equal(grad, mx.array([0.25, 0.0])))
+
+        cond = mx.array([True, False])
+        x = mx.array([1.0, 2.0])
+        y = mx.array([3.0, 4.0])
+        nan = mx.array([mx.nan, mx.nan])
+
+        _, (dx, dy) = mx.vjp(lambda x, y: mx.where(cond, x, y), [x, y], [nan])
+        expected = mx.array([mx.nan, 0.0])
+        self.assertTrue(mx.array_equal(dx, expected, equal_nan=True))
+        self.assertTrue(mx.array_equal(dy, expected[::-1], equal_nan=True))
+
+        _, (jvp,) = mx.jvp(lambda y: mx.where(cond, x, y), [y], [nan])
+        self.assertTrue(mx.array_equal(jvp, expected[::-1], equal_nan=True))
 
 
 if __name__ == "__main__":

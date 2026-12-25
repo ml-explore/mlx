@@ -163,6 +163,8 @@ std::tuple<allocator::Data, Dtype> extract_tensor_data(
   return {std::move(out), float16};
 }
 
+inline size_t gguf_value_type_size(uint32_t type);
+
 void set_mx_value_from_gguf(
     gguf_ctx* ctx,
     uint32_t type,
@@ -210,8 +212,12 @@ void set_mx_value_from_gguf(
       ctx->off += gguf_array_header_size; // Skip header
       const auto* data = p + gguf_array_header_size;
       auto array_type = load_unaligned<uint32_t>(p);
-      auto size =
-          static_cast<int>(load_unaligned<uint64_t>(p + sizeof(uint32_t)));
+      auto len = load_unaligned<uint64_t>(p + sizeof(uint32_t));
+      if (len > static_cast<uint64_t>(std::numeric_limits<int>::max())) {
+        throw std::runtime_error(
+            "[load_gguf] Array metadata value is too large.");
+      }
+      auto size = static_cast<int>(len);
       if (array_type == GGUF_VALUE_TYPE_ARRAY) {
         throw std::invalid_argument(
             "[load_gguf] Only supports loading 1-layer of nested arrays.");
@@ -274,7 +280,9 @@ void set_mx_value_from_gguf(
   if (type == GGUF_VALUE_TYPE_STRING) {
     ctx->off += (sizeof(gguf_string) + std::get<std::string>(value).size());
   } else if (auto pv = std::get_if<array>(&value); pv) {
-    ctx->off += pv->nbytes();
+    auto elem_type =
+        type == GGUF_VALUE_TYPE_ARRAY ? load_unaligned<uint32_t>(p) : type;
+    ctx->off += pv->size() * gguf_value_type_size(elem_type);
   }
 }
 

@@ -1,6 +1,7 @@
 // Copyright © 2023 Apple Inc.
 
 #include <json.hpp>
+#include <algorithm>
 #include <memory>
 #include <sstream>
 #include <stack>
@@ -221,10 +222,22 @@ void save_safetensors(
     std::shared_ptr<io::Writer> out_stream,
     std::unordered_map<std::string, array> a,
     std::unordered_map<std::string, std::string> metadata /* = {} */) {
+  // Order the arrays as the reference writer does: by descending element size,
+  // then by name. Packed in this order, each array starts at a multiple of its
+  // element size, and the same arrays always give the same file.
+  std::vector<std::pair<std::string, array>> arrays(
+      std::make_move_iterator(a.begin()), std::make_move_iterator(a.end()));
+  std::sort(arrays.begin(), arrays.end(), [](const auto& l, const auto& r) {
+    if (l.second.itemsize() != r.second.itemsize()) {
+      return l.second.itemsize() > r.second.itemsize();
+    }
+    return l.first < r.first;
+  });
+
   {
     std::vector<array> to_eval;
-    to_eval.reserve(a.size());
-    for (auto& p : a) {
+    to_eval.reserve(arrays.size());
+    for (auto& p : arrays) {
       p.second = contiguous(p.second);
       to_eval.push_back(p.second);
     }
@@ -253,7 +266,7 @@ void save_safetensors(
   parent["__metadata__"] = _metadata;
 
   size_t offset = 0;
-  for (auto& [key, arr] : a) {
+  for (auto& [key, arr] : arrays) {
     json child;
     child["dtype"] = dtype_to_safetensor_str(arr.dtype());
     child["shape"] = arr.shape();
@@ -262,11 +275,15 @@ void save_safetensors(
     offset += arr.nbytes();
   }
 
+  // Pad the header with spaces, as the format allows, so the data starts at a
+  // multiple of 8 bytes, the largest element size, and each array stays
+  // aligned in the file itself.
   auto header = parent.dump();
+  header.resize((header.size() + 7) / 8 * 8, ' ');
   uint64_t header_len = header.length();
   out_stream->write(reinterpret_cast<char*>(&header_len), 8);
   out_stream->write(header.c_str(), header_len);
-  for (auto& [key, arr] : a) {
+  for (auto& [key, arr] : arrays) {
     // An empty tensor contributes a zero length span and has no data pointer
     // worth asking for.
     if (arr.nbytes() > 0) {

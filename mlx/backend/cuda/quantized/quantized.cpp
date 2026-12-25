@@ -31,12 +31,19 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     return;
   }
 
+  if (mode_ == QuantizationMode::Fp8) {
+    throw std::runtime_error("[quantized_matmul] fp8 is not supported");
+  }
+
   array x = ensure_row_contiguous(inputs[0], encoder, s);
   const array& w = inputs[1];
   const array& scales = inputs[2];
   std::optional<array> biases;
-  if (inputs.size() > 3) {
+  std::optional<array> global_scale;
+  if (mode_ == QuantizationMode::Affine) {
     biases = inputs[3];
+  } else if (inputs.size() == 4) {
+    global_scale = ensure_row_contiguous(inputs[3], encoder, s);
   }
 
   auto supports = [&](auto&& f) {
@@ -52,10 +59,12 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         mode_,
         encoder.device());
   };
-  bool can_use_qmm_sm90 = supports(supports_qmm_sm90);
-  bool can_use_qmm_sm80 = supports(supports_qmm_sm80);
+  bool can_use_qmm_sm90 =
+      !global_scale.has_value() && supports(supports_qmm_sm90);
+  bool can_use_qmm_sm80 =
+      !global_scale.has_value() && supports(supports_qmm_sm80);
   bool can_use_qmm_naive = supports(supports_qmm_naive);
-  bool can_use_fp_qmv = supports(supports_fp_qmv);
+  bool can_use_fp_qmv = !global_scale.has_value() && supports(supports_fp_qmv);
   bool can_use_qmv = supports(supports_qmv) || can_use_fp_qmv;
 
   auto call_qmm_sm90 = [&]() {
@@ -84,7 +93,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         w,
         scales,
         biases,
-        std::nullopt,
+        global_scale,
         std::nullopt,
         std::nullopt,
         out,
@@ -103,7 +112,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           w,
           scales,
           biases,
-          std::nullopt,
+          global_scale,
           out,
           bits_,
           group_size_,
@@ -181,6 +190,10 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
     encoder.add_temporary(zero);
     fill_gpu(zero, out, s);
     return;
+  }
+
+  if (mode_ == QuantizationMode::Fp8) {
+    throw std::runtime_error("[quantized_matmul] fp8 is not supported");
   }
 
   array x = ensure_row_contiguous(inputs[0], encoder, s);
@@ -359,6 +372,11 @@ void fast::Quantize::eval_gpu(
     }
     return;
   }
+
+  if (mode_ == QuantizationMode::Fp8) {
+    throw std::runtime_error("[quantized_matmul] fp8 is not supported");
+  }
+
   if (dequantize_) {
     auto wq = ensure_row_contiguous(inputs[0], enc, s);
     auto scales = ensure_row_contiguous(inputs[1], enc, s);

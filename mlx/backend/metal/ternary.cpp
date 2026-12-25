@@ -53,7 +53,7 @@ void ternary_op_gpu_inplace(
     if (shape.size() <= 3) {
       kernel_name += std::to_string(shape.size());
     } else if (work_per_thread > 1) {
-      concatenate(kernel_name, "n", std::to_string(work_per_thread));
+      concatenate(kernel_name, "n", work_per_thread);
     }
     if (large) {
       kernel_name += "large";
@@ -141,7 +141,9 @@ void ternary_op_gpu(
   auto& b = inputs[1];
   auto& c = inputs[2];
   TernaryOpType topt = get_ternary_op_type(a, b, c);
-  set_ternary_op_output_data(a, b, c, out, topt);
+  set_ternary_op_output_data(a, b, c, out, topt, [&](size_t size) {
+    return metal::get_command_encoder(s).malloc(size);
+  });
   ternary_op_gpu_inplace(inputs, out, op, s);
 }
 

@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -36,6 +37,9 @@ ThreadPool& thread_pool();
 // Calls `write` with a temporary path next to `file`, then renames that file
 // over `file`. If `write` throws, an existing `file` is left unchanged. A
 // symlink at `file` is followed, and the replaced file keeps its permissions.
+void write_and_replace(
+    const std::filesystem::path& file,
+    const std::function<void(const std::filesystem::path&)>& write);
 void write_and_replace(
     const std::string& file,
     const std::function<void(const std::string&)>& write);
@@ -73,12 +77,10 @@ class ParallelFileReader : public Reader {
  public:
   explicit ParallelFileReader(std::string file_path);
 
-  ~ParallelFileReader() override {
-    close(fd_);
-  }
+  ~ParallelFileReader() override;
 
   bool is_open() const override {
-    return fd_ > 0;
+    return fd_ >= 0;
   }
 
   bool good() const override {
@@ -130,6 +132,11 @@ class ParallelFileReader : public Reader {
   // the reader is destroyed. It cannot be io::thread_pool(), the tasks that
   // run there wait for these batches and would deadlock in the same pool.
   ThreadPool& thread_pool();
+
+#ifdef __APPLE__
+  uint64_t file_size_{0};
+  bool nocache_{false};
+#endif
 
   int fd_;
   std::string label_;

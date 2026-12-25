@@ -1,6 +1,8 @@
 // Copyright © 2024 Apple Inc.
 
+#include <algorithm>
 #include <cassert>
+#include <type_traits>
 
 #include "mlx/backend/common/hadamard.h"
 #include "mlx/backend/cpu/copy.h"
@@ -10,11 +12,9 @@
 namespace mlx::core {
 
 // n = 2^k component
-template <typename T>
-void hadamard_n(T* out, int n, int m, float scale, size_t size) {
-  for (int b = 0; b < size / n; b++) {
-    size_t loc = b * n;
-    T* data_ptr = out + loc;
+void hadamard_n(float* acc, int n, int m, float scale) {
+  for (int b = 0; b < m; b++) {
+    auto data_ptr = acc + size_t(b) * n;
     int h = 1;
     int n_over_2 = n / 2;
     while (h < n) {
@@ -35,9 +35,10 @@ void hadamard_n(T* out, int n, int m, float scale, size_t size) {
   }
 }
 
-// m component
-template <typename T>
-void hadamard_m(T* out, int n, int m, float scale, size_t size) {
+std::vector<bool> hadamard_signs(int m) {
+  if (m == 1) {
+    return {};
+  }
   auto h_matrices = hadamard_matrices();
   auto& matrix = h_matrices[m];
   auto start = 1;
@@ -52,25 +53,57 @@ void hadamard_m(T* out, int n, int m, float scale, size_t size) {
     end = matrix.find('\n', start);
   }
 
-  for (int b = 0; b < size / m / n; b++) {
-    size_t loc = b * n * m;
-    T* data_ptr = out + loc;
-    for (int i = 0; i < n; i++) {
-      std::vector<float> out(m);
-      for (int j = 0; j < m; j++) {
-        for (int k = 0; k < m; k++) {
-          float x = *(data_ptr + i + k * n);
-          if (hmat_vec[k + j * m]) {
-            out[j] += x;
-          } else {
-            out[j] -= x;
-          }
+  return hmat_vec;
+}
+
+// m component
+template <typename T>
+void hadamard_m(
+    const float* acc,
+    T* out,
+    int n,
+    int m,
+    float scale,
+    const std::vector<bool>& hmat_vec) {
+  for (int i = 0; i < n; i++) {
+    std::vector<float> sums(m);
+    for (int j = 0; j < m; j++) {
+      for (int k = 0; k < m; k++) {
+        float x = acc[i + k * n];
+        if (hmat_vec[k + j * m]) {
+          sums[j] += x;
+        } else {
+          sums[j] -= x;
         }
       }
-      for (int j = 0; j < m; j++) {
-        *(data_ptr + i + j * n) = out[j] * scale;
-      }
     }
+    for (int j = 0; j < m; j++) {
+      out[i + j * n] = sums[j] * scale;
+    }
+  }
+}
+
+float* hadamard_accumulator(int length, cpu::CommandEncoder& encoder) {
+  array acc({length}, float32, nullptr, {});
+  acc.set_data(allocator::malloc(acc.nbytes()));
+  encoder.add_temporary(acc);
+  encoder.set_input_array(acc);
+  return acc.data<float>();
+}
+
+template <typename T>
+void hadamard_row(
+    float* work,
+    T* row,
+    int n,
+    int m,
+    float scale,
+    const std::vector<bool>& signs) {
+  hadamard_n(work, n, m, m > 1 ? 1.0f : scale);
+  if (m > 1) {
+    hadamard_m(work, row, n, m, scale, signs);
+  } else if constexpr (!std::is_same_v<T, float>) {
+    std::copy_n(work, n, row);
   }
 }
 
@@ -79,13 +112,27 @@ void hadamard(array& out, int n, int m, float scale, Stream stream) {
   auto& encoder = cpu::get_command_encoder(stream);
   encoder.set_output_array(out);
   auto out_ptr = out.data<T>();
-  encoder.dispatch([out_ptr, size = out.size(), n, m, scale]() {
-    float n_scale = m > 1 ? 1.0 : scale;
-    hadamard_n<T>(out_ptr, n, m, n_scale, size);
-    if (m > 1) {
-      hadamard_m<T>(out_ptr, n, m, scale, size);
-    }
-  });
+  auto width = out.shape(-1);
+  auto size = out.size();
+  if constexpr (std::is_same_v<T, float>) {
+    encoder.dispatch([out_ptr, size, width, n, m, scale]() {
+      auto signs = hadamard_signs(m);
+      for (size_t offset = 0; offset < size; offset += width) {
+        auto row = out_ptr + offset;
+        hadamard_row(row, row, n, m, scale, signs);
+      }
+    });
+  } else {
+    auto scratch = hadamard_accumulator(width, encoder);
+    encoder.dispatch([out_ptr, scratch, size, width, n, m, scale]() {
+      auto signs = hadamard_signs(m);
+      for (size_t offset = 0; offset < size; offset += width) {
+        auto row = out_ptr + offset;
+        std::copy_n(row, width, scratch);
+        hadamard_row(scratch, row, n, m, scale, signs);
+      }
+    });
+  }
 }
 
 void Hadamard::eval_cpu(const std::vector<array>& inputs, array& out) {

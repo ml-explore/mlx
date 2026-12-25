@@ -153,7 +153,7 @@ def benchmark_variants_shape(B, T, Hk, Hv, Dk, Dv, do_backward, variants):
         if variant == "fallback":
             config["MLX_GATED_DELTA_FALLBACK"] = 1
             config["MLX_GATED_DELTA_VJP_FALLBACK"] = 1
-        C = 16 if variant == "nax" else 0
+        C = 16 if variant == "chunk" else 0
         if do_backward:
             config["MLX_GATED_DELTA_CHUNK"] = 16
             config["MLX_GATED_DELTA_CHUNK_VJP"] = C
@@ -182,8 +182,8 @@ def run_variants_benchmark(run_full, do_backward=False, do_fallback=False):
     Hks, Hvs, Dks, Dvs = [16], [32], [128], [128]
 
     variants = ["seq"]
-    if mx.metal.is_available():
-        variants.append("nax")
+    if mx.metal.is_available() or mx.cuda.is_available():
+        variants.append("chunk")
     if do_fallback:
         variants.insert(0, "fallback")
 

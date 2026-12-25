@@ -49,6 +49,10 @@ void init_config(nb::module_& parent_module) {
       R"pbdoc(
         Set the value of a process-wide configuration.
 
+        The configurations already accessed in threads other than the calling
+        thread will not be updated by this API, but new threads created after
+        the call will get the updated values.
+
         See :ref:`environment_variables` for available configurations.
 
         Args:
@@ -78,7 +82,12 @@ void init_config(nb::module_& parent_module) {
   m.def(
       "scoped_update",
       [](nb::kwargs kwargs) {
-        return PyScopedUpdate(nb::cast<mx::config::ConfigDict>(kwargs));
+        mx::config::ConfigDict configs;
+        for (auto [key, value] : kwargs) {
+          configs.emplace_back(
+              nb::cast<std::string>(key), nb::cast<int>(value));
+        }
+        return PyScopedUpdate(std::move(configs));
       },
       nb::sig("def scoped_update(**configs: int) -> ScopedUpdate"),
       R"pbdoc(
