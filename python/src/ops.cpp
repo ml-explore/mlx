@@ -2935,8 +2935,8 @@ void init_ops(nb::module_& m) {
       [](const mx::array& a,
          const IntOrVec& axis,
          bool keepdims,
-         int ddof,
-         std::optional<int> correction,
+         double ddof,
+         std::optional<double> correction,
          mx::StreamOrDevice s) {
         ddof = correction.value_or(ddof);
         return mx::var(a, get_reduce_axes(axis, a.ndim()), keepdims, ddof, s);
@@ -2949,7 +2949,7 @@ void init_ops(nb::module_& m) {
       "correction"_a = nb::none(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def var(a: array, /, axis: None | int | Sequence[int] = None, keepdims: bool = False, ddof: int = 0, *, correction: int | None = None, stream: StreamOrDevice = None) -> array"),
+          "def var(a: array, /, axis: None | int | Sequence[int] = None, keepdims: bool = False, ddof: float = 0, *, correction: float | None = None, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Compute the variance(s) over the given axes.
 
@@ -2960,9 +2960,9 @@ void init_ops(nb::module_& m) {
               to reducing over the entire array.
             keepdims (bool, optional): Keep reduced axes as
               singleton dimensions, defaults to `False`.
-            ddof (int, optional): The divisor to compute the variance
+            ddof (float, optional): The divisor to compute the variance
               is ``N - ddof``, defaults to 0.
-            correction (int, optional): If set, overrides ``ddof``.
+            correction (float, optional): If set, overrides ``ddof``.
               Default: ``None``.
 
         Returns:
@@ -2973,8 +2973,8 @@ void init_ops(nb::module_& m) {
       [](const mx::array& a,
          const IntOrVec& axis,
          bool keepdims,
-         int ddof,
-         std::optional<int> correction,
+         double ddof,
+         std::optional<double> correction,
          mx::StreamOrDevice s) {
         ddof = correction.value_or(ddof);
         return mx::std(a, get_reduce_axes(axis, a.ndim()), keepdims, ddof, s);
@@ -2987,7 +2987,7 @@ void init_ops(nb::module_& m) {
       "correction"_a = nb::none(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def std(a: array, /, axis: None | int | Sequence[int] = None, keepdims: bool = False, ddof: int = 0, *, correction: int | None = None, stream: StreamOrDevice = None) -> array"),
+          "def std(a: array, /, axis: None | int | Sequence[int] = None, keepdims: bool = False, ddof: float = 0, *, correction: float | None = None, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Compute the standard deviation(s) over the given axes.
 
@@ -2998,9 +2998,9 @@ void init_ops(nb::module_& m) {
               to reducing over the entire array.
             keepdims (bool, optional): Keep reduced axes as
               singleton dimensions, defaults to `False`.
-            ddof (int, optional): The divisor to compute the variance
+            ddof (float, optional): The divisor to compute the variance
               is ``N - ddof``, defaults to 0.
-            correction (int, optional): If set, overrides ``ddof``.
+            correction (float, optional): If set, overrides ``ddof``.
               Default: ``None``.
 
         Returns:

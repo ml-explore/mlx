@@ -685,7 +685,7 @@ median(const array& a, int axis, bool keepdims = false, StreamOrDevice s = {});
 
 /** Computes the variance of the elements of an array. */
 MLX_API array
-var(const array& a, bool keepdims, int ddof = 0, StreamOrDevice s = {});
+var(const array& a, bool keepdims, double ddof = 0, StreamOrDevice s = {});
 inline array var(const array& a, StreamOrDevice s = {}) {
   return var(a, false, 0, to_stream(s));
 }
@@ -695,7 +695,7 @@ MLX_API array
 var(const array& a,
     const std::vector<int>& axes,
     bool keepdims = false,
-    int ddof = 0,
+    double ddof = 0,
     StreamOrDevice s = {});
 
 /** Computes the variance of the elements of an array along the given axis. */
@@ -703,12 +703,12 @@ MLX_API array
 var(const array& a,
     int axis,
     bool keepdims = false,
-    int ddof = 0,
+    double ddof = 0,
     StreamOrDevice s = {});
 
 /** Computes the standard deviation of the elements of an array. */
 MLX_API array
-std(const array& a, bool keepdims, int ddof = 0, StreamOrDevice s = {});
+std(const array& a, bool keepdims, double ddof = 0, StreamOrDevice s = {});
 inline array std(const array& a, StreamOrDevice s = {}) {
   return std(a, false, 0, to_stream(s));
 }
@@ -721,7 +721,7 @@ MLX_API array
 std(const array& a,
     const std::vector<int>& axes,
     bool keepdims = false,
-    int ddof = 0,
+    double ddof = 0,
     StreamOrDevice s = {});
 
 /**
@@ -732,7 +732,7 @@ MLX_API array
 std(const array& a,
     int axis,
     bool keepdims = false,
-    int ddof = 0,
+    double ddof = 0,
     StreamOrDevice s = {});
 
 /** The product of all elements of the array. */

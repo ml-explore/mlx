@@ -2436,7 +2436,7 @@ array median(
 array var(
     const array& a,
     bool keepdims,
-    int ddof /* = 0*/,
+    double ddof /* = 0*/,
     StreamOrDevice s /* = {}*/) {
   std::vector<int> axes(a.ndim());
   std::iota(axes.begin(), axes.end(), 0);
@@ -2447,7 +2447,7 @@ array var(
     const array& a,
     const std::vector<int>& axes,
     bool keepdims /* = false */,
-    int ddof /* = 0*/,
+    double ddof /* = 0*/,
     StreamOrDevice s /* = {}*/) {
   auto dtype = at_least_float(a.dtype());
   auto mu = mean(a, axes, /* keepdims= */ true, s);
@@ -2484,7 +2484,7 @@ array var(
     const array& a,
     int axis,
     bool keepdims /* = false */,
-    int ddof /* = 0*/,
+    double ddof /* = 0*/,
     StreamOrDevice s /* = {} */) {
   return var(a, std::vector<int>{axis}, keepdims, ddof, to_stream(s));
 }
@@ -2492,7 +2492,7 @@ array var(
 array std(
     const array& a,
     bool keepdims,
-    int ddof /* = 0*/,
+    double ddof /* = 0*/,
     StreamOrDevice s /* = {}*/) {
   std::vector<int> axes(a.ndim());
   std::iota(axes.begin(), axes.end(), 0);
@@ -2503,7 +2503,7 @@ array std(
     const array& a,
     const std::vector<int>& axes,
     bool keepdims /* = false */,
-    int ddof /* = 0*/,
+    double ddof /* = 0*/,
     StreamOrDevice s /* = {}*/) {
   return sqrt(var(a, axes, keepdims, ddof, s), s);
 }
@@ -2512,7 +2512,7 @@ array std(
     const array& a,
     int axis,
     bool keepdims /* = false */,
-    int ddof /* = 0*/,
+    double ddof /* = 0*/,
     StreamOrDevice s /* = {} */) {
   return std(a, std::vector<int>{axis}, keepdims, ddof, to_stream(s));
 }

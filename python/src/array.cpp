@@ -1400,8 +1400,8 @@ void init_array(nb::module_& m) {
           [](const mx::array& a,
              const IntOrVec& axis,
              bool keepdims,
-             int ddof,
-             std::optional<int> correction,
+             double ddof,
+             std::optional<double> correction,
              mx::StreamOrDevice s) {
             ddof = correction.value_or(ddof);
             return mx::std(
@@ -1419,8 +1419,8 @@ void init_array(nb::module_& m) {
           [](const mx::array& a,
              const IntOrVec& axis,
              bool keepdims,
-             int ddof,
-             std::optional<int> correction,
+             double ddof,
+             std::optional<double> correction,
              mx::StreamOrDevice s) {
             ddof = correction.value_or(ddof);
             return mx::var(

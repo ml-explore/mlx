@@ -118,12 +118,8 @@ array_api_tests/test_signatures.py::test_func_signature[cumulative_sum]
 array_api_tests/test_signatures.py::test_func_signature[cumulative_prod]
 ### Missing argument `dtype`
 array_api_tests/test_signatures.py::test_func_signature[prod]
-### Missing argument `correction`
-array_api_tests/test_signatures.py::test_func_signature[std]
 ### Missing argument `dtype`
 array_api_tests/test_signatures.py::test_func_signature[sum]
-### Missing argument `correction`
-array_api_tests/test_signatures.py::test_func_signature[var]
 ### Missing argument `sorter`
 array_api_tests/test_signatures.py::test_func_signature[searchsorted]
 ### Missing argument `device`
@@ -203,10 +199,6 @@ array_api_tests/test_inspection_functions.py::test_array_namespace_info_dtypes
 
 # test_statistical_functions.py
 ## Missing arguments
-### Missing argument `correction`
-array_api_tests/test_statistical_functions.py::test_std
-### Missing argument `correction`
-array_api_tests/test_statistical_functions.py::test_var
 ### Missing argument `include_initial` and does not promote uint8 results to uint32
 array_api_tests/test_statistical_functions.py::test_cumulative_sum
 ### Missing argument `include_initial` and does not promote uint8 results to uint32

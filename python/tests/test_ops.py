@@ -1158,6 +1158,11 @@ class TestOps(mlx_tests.MLXTestCase):
         out = mx.var(x, ddof=3)
         self.assertEqual(out.item(), float("inf"))
 
+        x = mx.array([1.0, 2.0])
+        expected = np.array(x).var(ddof=1.5).item()
+        self.assertAlmostEqual(mx.var(x, ddof=1.5).item(), expected)
+        self.assertAlmostEqual(mx.var(x, correction=1.5).item(), expected)
+
         x = mx.array([1 + 2j, -3 - 4j, 0.5 - 0.25j])
         x_np = np.array(x)
         self.assertEqual(mx.var(x).dtype, mx.float32)
@@ -1167,6 +1172,11 @@ class TestOps(mlx_tests.MLXTestCase):
         x = mx.random.uniform(shape=(5, 5))
         x_np = np.array(x)
         self.assertAlmostEqual(mx.std(x).item(), x_np.std().item(), places=6)
+
+        x = mx.array([1.0, 2.0])
+        expected = np.array(x).std(ddof=1.5).item()
+        self.assertAlmostEqual(mx.std(x, ddof=1.5).item(), expected)
+        self.assertAlmostEqual(mx.std(x, correction=1.5).item(), expected)
 
         x = mx.array([1 + 2j, -3 - 4j, 0.5 - 0.25j])
         x_np = np.array(x)
