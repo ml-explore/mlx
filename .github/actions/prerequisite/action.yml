@@ -1,0 +1,71 @@
+name: 'Check Prerequisites'
+description: 'Check prerequisites before building and running tests'
+
+outputs:
+  docs-only:
+    description: 'Only documentations are changed'
+    value: ${{ steps.changes.outputs.docs-only }}
+  cuda-only:
+    description: 'Only CUDA backend is affected by changes'
+    value: ${{ steps.changes.outputs.cuda-only }}
+  metal-only:
+    description: 'Only Metal backend is affected by changes'
+    value: ${{ steps.changes.outputs.metal-only }}
+
+runs:
+  using: 'composite'
+  steps:
+    - uses: actions/checkout@v7.0.1
+
+    - uses: pre-commit/action@v3.0.1
+
+    - name: Check missing stream args
+      shell: bash
+      run: python .github/scripts/check_stream_args.py --self-test
+
+    - name: Check for changed files
+      id: changes
+      if: |
+        github.event_name == 'pull_request' ||
+        (github.event_name == 'push' && !startsWith(github.ref, 'refs/tags/'))
+      shell: bash
+      run: |
+        if [[ "${{ github.event_name }}" == "pull_request" ]]; then
+          BASE_SHA="${{ github.event.pull_request.base.sha }}"
+        else
+          BASE_SHA="${{ github.event.before }}"
+        fi
+        git fetch --depth=1 origin "$BASE_SHA"
+        DOCS_ONLY=true
+        CUDA_ONLY=true
+        METAL_ONLY=true
+        PYTHON_TESTS_CHANGED=false
+        while IFS= read -r -d '' FILE; do
+          # Changes in benchmarks/ are ignored.
+          [[ "$FILE" == benchmarks/* ]] && continue
+          [[ "$FILE" == python/tests/* ]] && PYTHON_TESTS_CHANGED=true
+          case "$FILE" in
+            docs/*) ;;
+            *) DOCS_ONLY=false ;;
+          esac
+          case "$FILE" in
+            mlx/backend/cuda/*|docs/*|python/tests/*) ;;
+            *) CUDA_ONLY=false ;;
+          esac
+          case "$FILE" in
+            mlx/backend/metal/*|docs/*|python/tests/*) ;;
+            *) METAL_ONLY=false ;;
+          esac
+        done < <(git diff --name-only -z --no-renames "$BASE_SHA" "${{ github.sha }}")
+        if [[ "$PYTHON_TESTS_CHANGED" == true ]]; then
+          while IFS='=' read -r KEY VALUE; do
+            case "$KEY" in
+              cuda-only) [[ "$VALUE" == true ]] || CUDA_ONLY=false ;;
+              metal-only) [[ "$VALUE" == true ]] || METAL_ONLY=false ;;
+            esac
+          done < <(python .github/scripts/check_tested_backends.py "$BASE_SHA" "${{ github.sha }}")
+        fi
+        echo "DOCS_ONLY=$DOCS_ONLY,CUDA_ONLY=$CUDA_ONLY,METAL_ONLY=$METAL_ONLY"
+        echo "docs-only=$DOCS_ONLY" >> "$GITHUB_OUTPUT"
+        echo "cuda-only=$CUDA_ONLY" >> "$GITHUB_OUTPUT"
+        echo "metal-only=$METAL_ONLY" >> "$GITHUB_OUTPUT"
