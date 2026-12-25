@@ -876,6 +876,14 @@ MLX_API array sort(const array& a, StreamOrDevice s = {});
 MLX_API array sort(const array& a, int axis, StreamOrDevice s = {});
 
 /**
+ * Returns a sorted copy of the array along a given axis, in descending order if
+ * `descending` is true. The sort is stable in both orders. NaN values are
+ * placed at the end in ascending order and at the start in descending order.
+ */
+MLX_API array
+sort(const array& a, int axis, bool descending, StreamOrDevice s = {});
+
+/**
  * Returns indices that sort the flattened array.
  * The sort is stable and NaN values are placed at the end.
  */
@@ -886,6 +894,14 @@ MLX_API array argsort(const array& a, StreamOrDevice s = {});
  * The sort is stable and NaN values are placed at the end.
  */
 MLX_API array argsort(const array& a, int axis, StreamOrDevice s = {});
+
+/**
+ * Returns indices that sort the array along a given axis, in descending order
+ * if `descending` is true. The sort is stable in both orders. NaN values are
+ * placed at the end in ascending order and at the start in descending order.
+ */
+MLX_API array
+argsort(const array& a, int axis, bool descending, StreamOrDevice s = {});
 
 /**
  * Returns a partitioned copy of the flattened array

@@ -2941,6 +2941,20 @@ array sort(const array& a, int axis, StreamOrDevice s /* = {} */) {
       a.shape(), a.dtype(), std::make_shared<Sort>(to_stream(s), ax), {a});
 }
 
+array sort(
+    const array& a,
+    int axis,
+    bool descending,
+    StreamOrDevice s /* = {} */) {
+  if (!descending) {
+    return sort(a, axis, s);
+  }
+  auto ax = normalize_axis_index(axis, a.ndim(), "[sort] ");
+  // Reversing an ascending sort also reverses the order of equal elements.
+  // Reverse the input as well to keep the sort stable.
+  return flip(sort(flip(a, ax, s), ax, s), ax, s);
+}
+
 /** Returns indices that sort the flattened array. */
 array argsort(const array& a, StreamOrDevice s /* = {} */) {
   int size = a.size();
@@ -2952,6 +2966,20 @@ array argsort(const array& a, int axis, StreamOrDevice s /* = {} */) {
   auto ax = normalize_axis_index(axis, a.ndim(), "[argsort] ");
   return array(
       a.shape(), uint32, std::make_shared<ArgSort>(to_stream(s), ax), {a});
+}
+
+array argsort(
+    const array& a,
+    int axis,
+    bool descending,
+    StreamOrDevice s /* = {} */) {
+  if (!descending) {
+    return argsort(a, axis, s);
+  }
+  auto ax = normalize_axis_index(axis, a.ndim(), "[argsort] ");
+  // See sort. The indices are into the reversed input so map them back.
+  auto indices = flip(argsort(flip(a, ax, s), ax, s), ax, s);
+  return subtract(array(a.shape(ax) - 1, uint32), indices, s);
 }
 
 /**

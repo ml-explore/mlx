@@ -92,10 +92,6 @@ array_api_tests/test_signatures.py::test_func_signature[zeros_like]
 array_api_tests/test_signatures.py::test_func_signature[permute_dims]
 ### Missing argument `copy`
 array_api_tests/test_signatures.py::test_func_signature[reshape]
-### Missing arguments  `descending` `stable` 
-array_api_tests/test_signatures.py::test_func_signature[argsort]
-### Missing arguments `descending` `stable`
-array_api_tests/test_signatures.py::test_func_signature[sort]
 ### Missing `min` argument
 array_api_tests/test_signatures.py::test_func_signature[clip]
 
@@ -180,11 +176,9 @@ array_api_tests/test_creation_functions.py::test_asarray_arrays
 array_api_tests/test_dlpack.py::test_from_dlpack
 
 # test_sorting_functions.py
-## Missing attributes
-### Missing attribute `stable`
+## Other failures
+### returns uint32 indices instead of the required default signed integer dtype
 array_api_tests/test_sorting_functions.py::test_argsort
-### Missing attribute `stable`
-array_api_tests/test_sorting_functions.py::test_sort
 
 # test_special_cases.py
 ## Special cases

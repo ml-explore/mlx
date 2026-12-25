@@ -3240,6 +3240,26 @@ TEST_CASE("test scan op") {
   CHECK_EQ(y.shape(), Shape{0, 2});
 }
 
+TEST_CASE("test descending sort") {
+  auto x = array({3, 1, 3, 2, 1, 3}, {2, 3});
+  auto out = sort(x, 1, /* descending = */ true);
+  CHECK_EQ(out.dtype(), int32);
+  CHECK(array_equal(out, array({3, 3, 1, 3, 2, 1}, {2, 3})).item<bool>());
+
+  // Equal elements keep their order
+  out = argsort(x, 1, /* descending = */ true);
+  CHECK_EQ(out.dtype(), uint32);
+  CHECK(array_equal(out, array({0u, 2u, 1u, 2u, 0u, 1u}, {2, 3})).item<bool>());
+  out = argsort(x, -2, /* descending = */ true);
+  CHECK(array_equal(out, array({0u, 0u, 0u, 1u, 1u, 1u}, {2, 3})).item<bool>());
+
+  CHECK(array_equal(sort(x, 1, false), sort(x, 1)).item<bool>());
+  CHECK(array_equal(argsort(x, 1, false), argsort(x, 1)).item<bool>());
+
+  CHECK_THROWS_AS(sort(x, 2, true), std::out_of_range);
+  CHECK_THROWS_AS(argsort(x, 2, true), std::out_of_range);
+}
+
 TEST_CASE("test sort op") {
   // Sorting an empty axis is a no-op
   auto x = zeros({2, 0});

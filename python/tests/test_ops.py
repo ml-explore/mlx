@@ -5292,6 +5292,91 @@ class TestOps(mlx_tests.MLXTestCase):
                             )
                         )
 
+    def test_sort_descending(self):
+        def expected_argsort(a, axis):
+            # Python's sort is stable, including with reverse=True.
+            def order(row):
+                return sorted(
+                    range(len(row)), key=row.tolist().__getitem__, reverse=True
+                )
+
+            return np.apply_along_axis(order, axis, a)
+
+        rng = np.random.RandomState(0)
+        dtypes = ("bool", "uint8", "int8", "uint32", "int32", "int64", "float32")
+        for dtype, strided in product(dtypes, (False, True)):
+            # Use few distinct values so there are many ties.
+            a_np = rng.randint(0, 5, size=(6, 4, 10))
+            if dtype.startswith(("int", "float")):
+                a_np = a_np - 2
+            a_np = a_np.astype(dtype)
+            a_mx = mx.array(a_np)
+            if strided:
+                a_np = a_np[::2, :, ::-3].transpose(2, 0, 1)
+                a_mx = a_mx[::2, :, ::-3].transpose(2, 0, 1)
+            for axis in (None, 0, 1, 2, -1):
+                with self.subTest(dtype=dtype, strided=strided, axis=axis):
+                    flat = a_np.reshape(-1) if axis is None else a_np
+                    ax = 0 if axis is None else axis
+                    idx = expected_argsort(flat, ax)
+                    vals = np.take_along_axis(flat, idx, axis=ax)
+                    for stable in (True, False):
+                        kwargs = dict(axis=axis, descending=True, stable=stable)
+                        out = mx.argsort(a_mx, **kwargs)
+                        self.assertEqual(out.dtype, mx.uint32)
+                        self.assertTrue(np.array_equal(out, idx))
+                        out = mx.sort(a_mx, **kwargs)
+                        self.assertEqual(out.dtype, a_mx.dtype)
+                        self.assertTrue(np.array_equal(out, vals))
+
+        # The smallest integers can not be negated
+        x = mx.array([0, -(2**31), 2**31 - 1], mx.int32)
+        self.assertEqual(mx.argsort(x, descending=True).tolist(), [2, 0, 1])
+        x = mx.array([0, 2**32 - 1, 1], mx.uint32)
+        self.assertEqual(mx.argsort(x, descending=True).tolist(), [1, 2, 0])
+
+        # Large enough for the multi-block sort
+        a_np = rng.randint(0, 100, size=(32769,)).astype(np.int32)
+        out = mx.argsort(mx.array(a_np), descending=True)
+        self.assertTrue(np.array_equal(out, expected_argsort(a_np, 0)))
+
+        # Signed zeros are equal so they keep their order
+        out = mx.sort(mx.array([0.0, -0.0, 1.0, -0.0, 0.0]), descending=True)
+        self.assertEqual(out.tolist(), [1.0, 0.0, 0.0, 0.0, 0.0])
+        self.assertEqual(mx.signbit(out).tolist(), [False, False, True, True, False])
+
+        # NaNs come first
+        for dtype in (mx.float32, mx.float16, mx.bfloat16):
+            x = mx.array([3.0, mx.nan, 2.0, mx.inf, mx.nan], dtype=dtype)
+            idx = mx.argsort(x, descending=True)
+            self.assertEqual(idx.tolist(), [1, 4, 3, 0, 2])
+            out = mx.sort(x, descending=True)
+            self.assertTrue(mx.array_equal(out, x[idx], equal_nan=True))
+
+        # Scalars and empty arrays
+        self.assertEqual(mx.sort(mx.array(3), axis=None, descending=True).tolist(), [3])
+        for shape, axis in (((0,), 0), ((2, 0), 1), ((0, 2), 1), ((0, 2), None)):
+            x = mx.zeros(shape)
+            expected = (0,) if axis is None else shape
+            self.assertEqual(mx.sort(x, axis=axis, descending=True).shape, expected)
+            out = mx.argsort(x, axis=axis, descending=True)
+            mx.eval(out)
+            self.assertEqual(out.shape, expected)
+
+        with self.assertRaises(IndexError):
+            mx.sort(mx.zeros((2, 2)), axis=2, descending=True)
+        with self.assertRaises(IndexError):
+            mx.argsort(mx.zeros((2, 2)), axis=-3, descending=True)
+
+        # Transformations
+        x = mx.array([[1.0, 3.0, 2.0], [6.0, 4.0, 5.0]])
+        w = mx.array([1.0, 10.0, 100.0])
+        grad = mx.grad(lambda x: (mx.sort(x, descending=True) * w).sum())(x)
+        self.assertEqual(grad.tolist(), [[100.0, 1.0, 10.0], [1.0, 100.0, 10.0]])
+        for fn in (mx.sort, mx.argsort):
+            out = mx.vmap(lambda x: fn(x, descending=True))(x)
+            self.assertTrue(mx.array_equal(out, fn(x, descending=True)))
+
     def test_sort_nan(self):
         for dtype in [mx.float32, mx.float16, mx.bfloat16]:
             with self.subTest(dtype=dtype):

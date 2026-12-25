@@ -3198,60 +3198,86 @@ void init_ops(nb::module_& m) {
       )pbdoc");
   m.def(
       "sort",
-      [](const mx::array& a, std::optional<int> axis, mx::StreamOrDevice s) {
+      [](const mx::array& a,
+         std::optional<int> axis,
+         bool descending,
+         bool /* stable */,
+         mx::StreamOrDevice s) {
+        // The sort is always stable so there is nothing to do for `stable`.
         if (axis) {
-          return mx::sort(a, *axis, s);
+          return mx::sort(a, *axis, descending, s);
         } else {
-          return mx::sort(a, s);
+          return mx::sort(mx::flatten(a, s), 0, descending, s);
         }
       },
       nb::arg(),
       "axis"_a.none() = -1,
       nb::kw_only(),
+      "descending"_a = false,
+      "stable"_a = true,
       "stream"_a = nb::none(),
       nb::sig(
-          "def sort(a: array, /, axis: None | int = -1, *, stream: StreamOrDevice = None) -> array"),
+          "def sort(a: array, /, axis: None | int = -1, *, descending: bool = False, stable: bool = True, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Returns a sorted copy of the array.
 
         The sort is stable, meaning equal elements preserve their relative
-        order. ``NaN`` values are placed at the end.
+        order. ``NaN`` values are placed at the end, or at the start if
+        ``descending`` is ``True``.
 
         Args:
             a (array): Input array.
             axis (int or None, optional): Optional axis to sort over.
               If ``None``, this sorts over the flattened array.
               If unspecified, it defaults to -1 (sorting over the last axis).
+            descending (bool, optional): If ``True``, sort from largest to
+              smallest. Default: ``False``.
+            stable (bool, optional): Accepted for compatibility with the Array
+              API standard. The sort is stable for either value.
+              Default: ``True``.
 
         Returns:
             array: The sorted array.
       )pbdoc");
   m.def(
       "argsort",
-      [](const mx::array& a, std::optional<int> axis, mx::StreamOrDevice s) {
+      [](const mx::array& a,
+         std::optional<int> axis,
+         bool descending,
+         bool /* stable */,
+         mx::StreamOrDevice s) {
+        // The sort is always stable so there is nothing to do for `stable`.
         if (axis) {
-          return mx::argsort(a, *axis, s);
+          return mx::argsort(a, *axis, descending, s);
         } else {
-          return mx::argsort(a, s);
+          return mx::argsort(mx::flatten(a, s), 0, descending, s);
         }
       },
       nb::arg(),
       "axis"_a.none() = -1,
       nb::kw_only(),
+      "descending"_a = false,
+      "stable"_a = true,
       "stream"_a = nb::none(),
       nb::sig(
-          "def argsort(a: array, /, axis: None | int = -1, *, stream: StreamOrDevice = None) -> array"),
+          "def argsort(a: array, /, axis: None | int = -1, *, descending: bool = False, stable: bool = True, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Returns the indices that sort the array.
 
         The sort is stable, meaning equal elements preserve their relative
-        order. ``NaN`` values are placed at the end.
+        order. ``NaN`` values are placed at the end, or at the start if
+        ``descending`` is ``True``.
 
         Args:
             a (array): Input array.
             axis (int or None, optional): Optional axis to sort over.
               If ``None``, this sorts over the flattened array.
               If unspecified, it defaults to -1 (sorting over the last axis).
+            descending (bool, optional): If ``True``, sort from largest to
+              smallest. Default: ``False``.
+            stable (bool, optional): Accepted for compatibility with the Array
+              API standard. The sort is stable for either value.
+              Default: ``True``.
 
         Returns:
             array: The ``uint32`` array containing indices that sort the input.
