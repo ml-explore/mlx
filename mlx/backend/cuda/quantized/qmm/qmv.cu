@@ -14,17 +14,17 @@ namespace cu {
 
 namespace cg = cooperative_groups;
 
-// Fused vectorized dequantize and multiply-add:
+// Fused vectorized dequantize and multiply-add with float32 accumulation:
 // w_dq = w * scale + bias
-// out = fma(x, w_dq, out)
+// out = fma(float(x), float(w_dq), out)
 template <int N, bool has_bias, typename T, typename Q, typename S>
 __device__ __forceinline__ void
-dequant_fma(const T* x, const Q* w, S scale, T bias, T* out) {
+dequant_fma(const T* x, const Q* w, S scale, T bias, float* out) {
   // Read x/w into registers.
   auto x_vec = *(reinterpret_cast<const cutlass::Array<T, N>*>(x));
   auto w_vec = *(reinterpret_cast<const cutlass::Array<Q, N>*>(w));
   // Output is assumed to be registers.
-  auto* out_vec = reinterpret_cast<cutlass::Array<T, N>*>(out);
+  auto* out_vec = reinterpret_cast<cutlass::Array<float, N>*>(out);
 
   // Dequantize w.
   cutlass::NumericArrayConverter<T, Q, N> converter_tq;
@@ -42,43 +42,15 @@ dequant_fma(const T* x, const Q* w, S scale, T bias, T* out) {
     w_dq = w_dq * T(scale);
   }
 
-  // Multiply and add.
-  *out_vec = cutlass::fma(x_vec, w_dq, *out_vec);
-}
-
-// Specialization for doing float32 accumulations on narrow types.
-template <
-    int N,
-    bool has_bias,
-    typename T,
-    typename Q,
-    typename S,
-    typename = cuda::std::enable_if_t<!cuda::std::is_same_v<T, float>>>
-__device__ __forceinline__ void
-dequant_fma(const T* x, const Q* w, S scale, T bias, float* out) {
-  // Read x/w into registers.
-  auto x_vec = *(reinterpret_cast<const cutlass::Array<T, N>*>(x));
-  auto w_vec = *(reinterpret_cast<const cutlass::Array<Q, N>*>(w));
-  // Output is assumed to be registers.
-  auto* out_vec = reinterpret_cast<cutlass::Array<float, N>*>(out);
-
-  // Dequantize w.
-  cutlass::NumericArrayConverter<T, Q, N> converter_tq;
-  cutlass::Array<T, N> w_dq = converter_tq(w_vec);
-  if constexpr (has_bias) {
-    w_dq = w_dq * T(scale) + bias;
+  // Multiply and add in float32 to avoid precision loss and overflow on narrow types.
+  if constexpr (cuda::std::is_same_v<T, float>) {
+    *out_vec = cutlass::fma(x_vec, w_dq, *out_vec);
   } else {
-    w_dq = w_dq * T(scale);
+    cutlass::NumericArrayConverter<float, T, N> converter_ft;
+    cutlass::Array<float, N> x_f = converter_ft(x_vec);
+    cutlass::Array<float, N> w_f = converter_ft(w_dq);
+    *out_vec = cutlass::fma(x_f, w_f, *out_vec);
   }
-
-  // Promote x/w to float.
-  static_assert(!cuda::std::is_same_v<T, float>);
-  cutlass::NumericArrayConverter<float, T, N> converter_ft;
-  cutlass::Array<float, N> x_f = converter_ft(x_vec);
-  cutlass::Array<float, N> w_f = converter_ft(w_dq);
-
-  // Multiply and add.
-  *out_vec = cutlass::fma(x_f, w_f, *out_vec);
 }
 
 template <
@@ -118,7 +90,7 @@ __device__ __forceinline__ void qmv_kernel_impl(
   }
 
   // Accumulations of current row.
-  cuda::std::conditional_t<(bits >= 8), float, T> sums[elems_per_thread] = {};
+  float sums[elems_per_thread] = {};
 
   auto dequant_fma_tile = [&](int idx) {
     S scale = scales[idx / group_size];

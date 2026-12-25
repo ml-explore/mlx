@@ -3955,6 +3955,86 @@ class TestQuantized(mlx_tests.MLXTestCase):
             check("fp8", 640, 131, mx.bfloat16)
             check("fp8", 384, 129, mx.bfloat16, gather=True)
 
+    def test_qmv_fp32_accumulation(self):
+        N, K, gs = 64, 2048, 64
+        for dtype, values, expected in [
+            (mx.bfloat16, [1, 2**-8, -1, 0], 2.0),
+            (mx.float16, [1, 2**-11, -1, 0], 0.25),
+            (mx.float16, [40000, 40000, -40000, -40000], 0.0),
+        ]:
+            x = mx.concatenate([mx.full((512,), v, dtype=dtype) for v in values])[
+                None, :
+            ]
+            scales = mx.zeros((N, K // gs), dtype=dtype)
+            biases = mx.ones((N, K // gs), dtype=dtype)
+            for bits in (2, 3, 4, 5, 6, 8):
+                w = mx.zeros((N, K * bits // 32), dtype=mx.uint32)
+                for m in (1, 8):
+                    y = mx.quantized_matmul(
+                        mx.repeat(x, m, axis=0),
+                        w,
+                        scales,
+                        biases,
+                        transpose=True,
+                        group_size=gs,
+                        bits=bits,
+                    )
+                    self.assertEqual(y[0, 0].item(), expected)
+
+        # nvfp4 with global_scale (M=1 QMV) and gather_qmm (mxfp4/nvfp4)
+        for mode, use_gs in [("mxfp4", False), ("nvfp4", False), ("nvfp4", True)]:
+            w_f = mx.ones((2, N, K), dtype=mx.float16)
+            gs_arr = mx.ones((2,), dtype=mx.float32) if use_gs else None
+            wqs, scs = [], []
+            for e in range(2):
+                wq, sc = mx.quantize(
+                    w_f[e], mode=mode, global_scale=(gs_arr[e] if use_gs else None)
+                )
+                wqs.append(wq)
+                scs.append(sc)
+            w_bat = mx.stack(wqs)
+            s_bat = mx.stack(scs)
+            x_ovf = mx.concatenate(
+                [mx.full((512,), v, dtype=mx.float16) for v in [40000, 40000, -40000, -40000]]
+            )[None, None, :]
+            rhs_idx = mx.array([0], dtype=mx.uint32)
+            yg = mx.gather_qmm(
+                x_ovf,
+                w_bat,
+                s_bat,
+                rhs_indices=rhs_idx,
+                transpose=True,
+                mode=mode,
+                global_scale=gs_arr,
+            )
+            self.assertEqual(yg[0, 0, 0].item(), 0.0)
+            if use_gs:
+                yq = mx.quantized_matmul(
+                    x_ovf[0],
+                    wqs[0],
+                    scs[0],
+                    transpose=True,
+                    mode=mode,
+                    global_scale=gs_arr[0],
+                )
+                self.assertEqual(yq[0, 0].item(), 0.0)
+                x_sm = mx.concatenate(
+                    [mx.full((512,), v, dtype=mx.bfloat16) for v in [1, 2**-8, -1, 0]]
+                )[None, :]
+                y_gpu = mx.quantized_matmul(
+                    x_sm, wqs[0], scs[0], transpose=True, mode=mode, global_scale=gs_arr[0]
+                )
+                y_cpu = mx.quantized_matmul(
+                    x_sm,
+                    wqs[0],
+                    scs[0],
+                    transpose=True,
+                    mode=mode,
+                    global_scale=gs_arr[0],
+                    stream=mx.cpu,
+                )
+                self.assertEqual(y_gpu[0, 0].item(), y_cpu[0, 0].item())
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()
