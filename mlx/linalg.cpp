@@ -711,7 +711,9 @@ void validate_lu(
     const array& a,
     const StreamOrDevice& stream,
     const std::string& fname) {
-  check_cpu_stream(stream, fname);
+  if (!metal::is_available()) {
+    check_cpu_stream(stream, fname);
+  }
   check_float(a.dtype(), fname);
 
   if (a.ndim() < 2) {
@@ -773,12 +775,7 @@ std::pair<array, array> lu_factor(const array& a, StreamOrDevice s /* = {} */) {
   return std::make_pair(out[0], out[1]);
 }
 
-void validate_solve(
-    const array& a,
-    const array& b,
-    const StreamOrDevice& stream,
-    const std::string& fname) {
-  check_cpu_stream(stream, fname);
+void validate_solve(const array& a, const array& b, const std::string& fname) {
   if (a.ndim() < 2) {
     std::ostringstream msg;
     msg << fname << " First input must have >= 2 dimensions. "
@@ -821,7 +818,10 @@ void validate_solve(
 }
 
 array solve(const array& a, const array& b, StreamOrDevice s /* = {} */) {
-  validate_solve(a, b, s, "[linalg::solve]");
+  if (!metal::is_available()) {
+    check_cpu_stream(s, "[linalg::solve]");
+  }
+  validate_solve(a, b, "[linalg::solve]");
 
   // P, L, U matrices
   const auto luf = lu(a, s);
@@ -841,9 +841,12 @@ array solve_triangular(
     const array& b,
     bool upper /* = false */,
     StreamOrDevice s /* = {} */) {
-  validate_solve(a, b, s, "[linalg::solve_triangular]");
+  if (!metal::is_available()) {
+    check_cpu_stream(s, "[linalg::solve_triangular]");
+  }
+  validate_solve(a, b, "[linalg::solve_triangular]");
   auto a_inv = tri_inv(a, upper, s);
-  return matmul(a_inv, b, s);
+  return matmul(a_inv, b, /* allow_tf32 = */ false, s);
 }
 
 void validate_det(

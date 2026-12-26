@@ -532,4 +532,111 @@ void Cholesky::eval_gpu(const std::vector<array>& inputs, array& out) {
   }
 }
 
+void LUF::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  auto& s = stream();
+  auto& d = metal::device(s.device);
+  auto& enc = metal::get_command_encoder(s);
+  const auto& a = inputs[0];
+  auto& lu = outputs[0];
+  auto& pivots = outputs[1];
+  auto& indices = outputs[2];
+  lu.set_data(enc.malloc(lu.nbytes()));
+  pivots.set_data(enc.malloc(pivots.nbytes()));
+  indices.set_data(enc.malloc(indices.nbytes()));
+  if (indices.size() == 0) {
+    return;
+  }
+
+  const int m = a.shape(-2);
+  const int n = a.shape(-1);
+  auto input = a;
+  if (n > 0 && !a.flags().row_contiguous) {
+    input = contiguous_copy_gpu(a, s);
+    enc.add_temporary(input);
+  }
+  constexpr int block = 16;
+  const int k = std::min(m, n);
+  const int longest = std::max(m, n);
+  const size_t count = indices.size() / m;
+  const size_t capacity = std::min<size_t>(count, INT_MAX);
+  const size_t threads = ceildiv(longest, 32) * 32;
+  // A lower thread limit leaves more registers per thread on smaller panels.
+  auto small = d.get_kernel(threads <= 512 ? "lu_small" : "lu_small_1024");
+  const bool single = threads <= small->maxTotalThreadsPerThreadgroup();
+
+  for (size_t base = 0; base < count; base += capacity) {
+    const size_t batch = std::min(count - base, capacity);
+    const size_t a_offset = base * m * n * sizeof(float);
+    const size_t p_offset = base * k * sizeof(uint32_t);
+    const size_t i_offset = base * m * sizeof(uint32_t);
+    // An m x 0 matrix still has an identity permutation.
+    if (n == 0) {
+      enc.set_compute_pipeline_state(d.get_kernel("lu_identity"));
+      enc.set_output_array(indices, 0, i_offset);
+      enc.dispatch_threads({static_cast<size_t>(m), 1, batch}, {256, 1, 1});
+      continue;
+    }
+    if (single) {
+      enc.set_compute_pipeline_state(small);
+      enc.set_output_array(lu, 0, a_offset);
+      enc.set_output_array(pivots, 1, p_offset);
+      enc.set_output_array(indices, 2, i_offset);
+      enc.set_input_array(input, 3, a_offset);
+      enc.set_bytes(std::array{m, n}, 4);
+      enc.dispatch_threadgroups({1, 1, batch}, {threads, 1, 1});
+      continue;
+    }
+    // Larger matrices share a panel across separate solve and update grids.
+    array scales = scratch_alloc({static_cast<int>(batch), n}, float32, enc);
+    enc.set_compute_pipeline_state(d.get_kernel("lu_prepare"));
+    enc.set_input_array(input, 0, a_offset);
+    enc.set_output_array(lu, 1, a_offset);
+    enc.set_output_array(scales, 2);
+    enc.set_bytes(std::array{m, n}, 3);
+    enc.dispatch_threadgroups({ceildiv(n, 128), 1, batch}, {128, 1, 1});
+
+    auto panel = d.get_kernel("lu_panel");
+    const size_t groups = panel->maxTotalThreadsPerThreadgroup() / 32;
+    auto solve = d.get_kernel("lu_solve");
+    auto update = d.get_kernel("lu_update");
+    for (int start = 0; start < k;) {
+      int width = std::min(block, k - start), next = start + width;
+      size_t nt = std::min(groups, ceildiv(m - start, 32)) * 32;
+      enc.set_compute_pipeline_state(panel);
+      enc.set_output_array(lu, 0, a_offset);
+      enc.set_output_array(pivots, 1, p_offset);
+      enc.set_bytes(std::array{m, n, start, width}, 2);
+      enc.dispatch_threadgroups({1, 1, batch}, {nt, 1, 1});
+
+      if (n > width) {
+        enc.set_compute_pipeline_state(solve);
+        enc.set_output_array(lu, 0, a_offset);
+        enc.set_input_array(pivots, 1, p_offset);
+        enc.set_output_array(scales, 3);
+        enc.dispatch_threadgroups(
+            {ceildiv(n - width, block * block), 1, batch},
+            {block * block, 1, 1});
+      }
+      if (next < k) {
+        enc.set_compute_pipeline_state(update);
+        enc.set_output_array(lu, 0, a_offset);
+        enc.dispatch_threadgroups(
+            {ceildiv(n - next, block), ceildiv(m - next, block), batch},
+            {32, 1, 1});
+      }
+      start = next;
+    }
+
+    enc.set_compute_pipeline_state(d.get_kernel("lu_finish"));
+    enc.set_output_array(lu, 0, a_offset);
+    enc.set_input_array(pivots, 1, p_offset);
+    enc.set_output_array(indices, 2, i_offset);
+    enc.set_input_array(scales, 3);
+    enc.set_bytes(std::array{m, n}, 4);
+    enc.dispatch_threadgroups({ceildiv(longest, 256), 1, batch}, {256, 1, 1});
+  }
+}
+
 } // namespace mlx::core
