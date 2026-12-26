@@ -230,8 +230,18 @@ size_t MetalAllocator::size(Buffer buffer) const {
   return 0;
 }
 
-Buffer MetalAllocator::make_buffer(void* ptr, size_t size) {
-  auto buf = device_->newBuffer(ptr, size, resource_options, nullptr);
+Buffer MetalAllocator::make_buffer(
+    void* ptr,
+    size_t size,
+    std::function<void(void*)> deleter) {
+  // Metal calls the block when it frees the buffer, after all command buffers
+  // that retain it complete.
+  auto buf =
+      device_->newBuffer(ptr, size, resource_options, ^(void* p, NS::UInteger) {
+        if (deleter) {
+          deleter(p);
+        }
+      });
   if (!buf) {
     return Buffer{nullptr};
   }
@@ -251,11 +261,18 @@ void MetalAllocator::release(Buffer buffer) {
   if (buf == nullptr) {
     return;
   }
+#ifndef NDEBUG
+  untrack_allocation(buffer.raw_ptr());
+#endif
+
   std::unique_lock lk(mutex_);
   assert(buf->length() <= active_memory_);
   active_memory_ -= buf->length();
   update_over_memory_limit();
   num_resources_--;
+  if (!buf->heap()) {
+    residency_sets_.erase(buf);
+  }
   lk.unlock();
   auto pool = metal::new_scoped_memory_pool();
   buf->release();

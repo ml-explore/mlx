@@ -2015,6 +2015,12 @@ void init_ops(nb::module_& m) {
       R"pbdoc(
         Create an array from an object that supports DLPack.
 
+        .. note::
+
+           PyTorch does not wait for queued MPS work when it exports an
+           ``mps`` tensor. Call ``torch.mps.synchronize()`` before you import
+           the tensor, or the array can contain old data.
+
         Args:
             x: Input object implementing ``__dlpack__`` and
               ``__dlpack_device__``.

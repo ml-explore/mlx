@@ -4,7 +4,9 @@
 #include <nanobind/stl/string.h>
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
+#include <mutex>
 #include <sstream>
 #include <tuple>
 
@@ -26,6 +28,43 @@ enum PyScalarT {
   pyfloat = 2,
   pycomplex = 3,
 };
+
+namespace {
+
+// Heap allocated, so Metal threads can use it during static destruction.
+std::mutex& release_mutex = *new std::mutex;
+std::atomic<bool> python_exiting{false};
+
+// Keeps the source of an imported array alive. A Metal thread can drop it.
+struct ImportOwner {
+  nb::ndarray<nb::ro> ref;
+
+  ~ImportOwner() {
+    if (!ref.is_valid() || (PyGILState_Check() && !python_exiting)) {
+      return;
+    }
+    // Python kills threads that wait for the GIL during shutdown, so leak the
+    // source then.
+    std::lock_guard lk(release_mutex);
+    if (python_exiting) {
+      new nb::ndarray<nb::ro>(std::move(ref));
+    } else {
+      auto released = std::move(ref);
+    }
+  }
+};
+
+} // namespace
+
+void init_convert(nb::module_&) {
+  auto atexit = nb::module_::import_("atexit");
+  atexit.attr("register")(nb::cpp_function([]() {
+    // Wait for the Metal thread that releases a source now.
+    nb::gil_scoped_release nogil;
+    std::lock_guard lk(release_mutex);
+    python_exiting = true;
+  }));
+}
 
 int check_shape_dim(int64_t dim) {
   if (dim > std::numeric_limits<int>::max() ||
@@ -178,7 +217,8 @@ mx::array cpu_nd_array_to_mlx(
 // memory the host pointer is GPU-addressable, so we wrap it directly via the
 // allocator instead of copying. The bytes are reinterpreted rather than
 // converted, so the source dtype must already match the destination dtype.
-// The source ndarray is kept alive for the lifetime of the returned array.
+// The source ndarray is kept alive until Metal frees the wrapping buffer, which
+// can be after the array is freed if other command buffers still use it.
 //
 // Returns std::nullopt when the buffer cannot be adopted (no Metal backend,
 // dtype mismatch, a pointer not aligned to the item size, or a pointer
@@ -199,7 +239,8 @@ std::optional<mx::array> cpu_nd_array_to_mlx_no_copy(
   auto [storage_size, strides, flags] = get_strided_layout(nd_array, shape);
   auto buf = mx::allocator::make_buffer(
       const_cast<void*>(nd_array.data()),
-      storage_size * mx::size_of(dst_dtype));
+      storage_size * mx::size_of(dst_dtype),
+      [owner = ImportOwner{nd_array}](void*) {});
   // make_buffer returns a null buffer when the pointer cannot be wrapped, e.g.
   // when its alignment is not accepted by the platform.
   if (buf.ptr() == nullptr) {
@@ -213,10 +254,7 @@ std::optional<mx::array> cpu_nd_array_to_mlx_no_copy(
       // than returning it to the allocator's reuse pool, which must only
       // recycle buffers it allocated itself.
       mx::allocator::Data(
-          buf,
-          [owner = std::move(nd_array)](mx::allocator::Buffer b) {
-            mx::allocator::release(b);
-          }),
+          buf, [](mx::allocator::Buffer b) { mx::allocator::release(b); }),
       storage_size,
       std::move(strides),
       flags,
@@ -245,7 +283,7 @@ mx::array metal_nd_array_to_mlx(
   out.set_data(
       mx::allocator::Data(
           mx::allocator::Buffer(data_handle),
-          [owner = std::move(nd_array)](mx::allocator::Buffer) {}),
+          [owner = ImportOwner{std::move(nd_array)}](mx::allocator::Buffer) {}),
       storage_size,
       std::move(strides),
       flags,
@@ -361,6 +399,11 @@ nb::ndarray<NDParams...> mlx_to_nd_array(
   data = device_type == nb::device::cpu::value ? arr.buffer().raw_ptr()
                                                : arr.buffer().ptr();
   byte_offset = arr.offset();
+  if (device_type == nb::device::metal::value && arr.data_shared_ptr()) {
+    // The consumer can free its tensor while its GPU work still uses the
+    // buffer, so MLX must not reuse it.
+    arr.data_shared_ptr()->disown();
+  }
 
   std::vector<size_t> shape(arr.shape().begin(), arr.shape().end());
   auto owner = nb::cast(arr);
