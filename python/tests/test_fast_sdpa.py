@@ -1780,10 +1780,10 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
             (9, 16),
             (31, 512),
             (None, "causal"),
-            (mx.bfloat16, mx.float32),
+            (mx.float16, mx.bfloat16, mx.float32),
         ):
-            with self.subTest(head_dim=D, qL=qL, kL=kL, mask=mask):
-                q, k, v = make_qkv(qL, kL, D, 8, 4)
+            with self.subTest(head_dim=D, qL=qL, kL=kL, mask=mask, dtype=dtype):
+                q, k, v = make_qkv(qL, kL, D, 8, 4, dtype)
                 scale = D**-0.5
                 ref = mlx_ref_attn(q, k, v, scale=scale, mask=mask)
                 out = mx.fast.scaled_dot_product_attention(
