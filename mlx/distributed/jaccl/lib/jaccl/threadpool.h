@@ -7,14 +7,20 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <memory>
 #include <thread>
 #include <vector>
+
+#if defined(__APPLE__)
+#include <pthread/qos.h>
+#endif
 
 namespace jaccl {
 
 class ThreadPool {
  public:
-  explicit ThreadPool(size_t threads) {
+  explicit ThreadPool(size_t threads)
+      : slots_(std::make_unique<WorkerSlot[]>(threads)) {
     workers_.reserve(threads);
     for (size_t i = 0; i < threads; i++) {
       workers_.emplace_back([this, i] { worker_loop(static_cast<int>(i)); });
@@ -23,8 +29,10 @@ class ThreadPool {
 
   ~ThreadPool() {
     stop_.store(true, std::memory_order_release);
-    gen_.fetch_add(1, std::memory_order_release);
-    gen_.notify_all();
+    for (size_t i = 0; i < workers_.size(); i++) {
+      slots_[i].gen.fetch_add(1, std::memory_order_release);
+      slots_[i].gen.notify_one();
+    }
     for (auto& w : workers_) {
       w.join();
     }
@@ -39,13 +47,14 @@ class ThreadPool {
       return;
     }
     auto thunk = [](void* ctx, int wid) { (*static_cast<Fn*>(ctx))(wid); };
-    active_workers_ = n_workers;
     task_fn_ = thunk;
     task_ctx_ = &fn;
     done_.store(0, std::memory_order_relaxed);
-    gen_.fetch_add(1, std::memory_order_seq_cst);
-    if (parked_.load(std::memory_order_seq_cst) > 0) {
-      gen_.notify_all();
+    for (int i = 0; i < n_workers; i++) {
+      slots_[i].gen.fetch_add(1, std::memory_order_seq_cst);
+      if (slots_[i].parked.load(std::memory_order_seq_cst)) {
+        slots_[i].gen.notify_one();
+      }
     }
   }
 
@@ -60,6 +69,11 @@ class ThreadPool {
   }
 
  private:
+  struct alignas(64) WorkerSlot {
+    std::atomic<uint64_t> gen{0};
+    std::atomic<bool> parked{false};
+  };
+
   static inline void cpu_pause() {
 #if defined(__aarch64__)
     asm volatile("yield" ::: "memory");
@@ -69,42 +83,42 @@ class ThreadPool {
   }
 
   void worker_loop(int wid) {
+#if defined(__APPLE__)
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
     constexpr int SPIN_ITERS = 4096;
+    auto& slot = slots_[wid];
     uint64_t my_gen = 0;
     for (;;) {
-      uint64_t g = gen_.load(std::memory_order_acquire);
+      uint64_t g = slot.gen.load(std::memory_order_acquire);
       if (g == my_gen) {
         int spins = 0;
-        while ((g = gen_.load(std::memory_order_acquire)) == my_gen &&
+        while ((g = slot.gen.load(std::memory_order_acquire)) == my_gen &&
                spins < SPIN_ITERS) {
           cpu_pause();
           spins++;
         }
         if (g == my_gen) {
-          parked_.fetch_add(1, std::memory_order_seq_cst);
-          while ((g = gen_.load(std::memory_order_seq_cst)) == my_gen) {
-            gen_.wait(my_gen, std::memory_order_acquire);
+          slot.parked.store(true, std::memory_order_seq_cst);
+          while ((g = slot.gen.load(std::memory_order_seq_cst)) == my_gen) {
+            slot.gen.wait(my_gen, std::memory_order_acquire);
           }
-          parked_.fetch_sub(1, std::memory_order_relaxed);
+          slot.parked.store(false, std::memory_order_relaxed);
         }
       }
       my_gen = g;
       if (stop_.load(std::memory_order_acquire)) {
         return;
       }
-      if (wid < active_workers_) {
-        task_fn_(task_ctx_, wid);
-        done_.fetch_add(1, std::memory_order_release);
-      }
+      task_fn_(task_ctx_, wid);
+      done_.fetch_add(1, std::memory_order_release);
     }
   }
 
+  std::unique_ptr<WorkerSlot[]> slots_;
   std::vector<std::thread> workers_;
-  alignas(64) std::atomic<uint64_t> gen_{0};
   alignas(64) std::atomic<int> done_{0};
-  alignas(64) std::atomic<int> parked_{0};
   std::atomic<bool> stop_{false};
-  int active_workers_{0};
   void (*task_fn_)(void*, int){nullptr};
   void* task_ctx_{nullptr};
 };
