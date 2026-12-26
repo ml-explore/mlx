@@ -62,6 +62,10 @@ void DivMod::eval_cpu(
       if (r != 0 && (r < 0) != (y < 0)) {
         r += y;
       }
+      // A zero result takes the sign of the divisor, as in Python
+      if (r == 0) {
+        r = static_cast<decltype(r)>(y < 0 ? -0.0f : 0.0f);
+      }
       return std::make_pair(std::floor(x / y), r);
     };
 
