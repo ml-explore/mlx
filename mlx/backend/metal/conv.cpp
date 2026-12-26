@@ -21,6 +21,9 @@ namespace mlx::core {
 
 namespace {
 
+// Each phase table is passed inline with Metal's 4 KiB setBytes limit.
+constexpr int max_conv_phases = 4096 / sizeof(Conv2DGeneralBaseInfo);
+
 inline array
 ensure_row_contiguous(const array& x, metal::Device& d, const Stream& s) {
   if (x.flags().row_contiguous) {
@@ -480,6 +483,11 @@ void implicit_gemm_conv_2D_general_gpu(
       std::lcm(conv_params.idil[0], conv_params.str[0]) / conv_params.str[0];
   int f_out_jump_w =
       std::lcm(conv_params.idil[1], conv_params.str[1]) / conv_params.str[1];
+
+  if (f_out_jump_h > max_conv_phases || f_out_jump_w > max_conv_phases ||
+      wt.size() > INT32_MAX) {
+    return explicit_gemm_conv_ND_gpu(s, d, in, wt, out, conv_params);
+  }
 
   int adj_out_h = (conv_params.oS[0] + f_out_jump_h - 1) / f_out_jump_h;
   int adj_out_w = (conv_params.oS[1] + f_out_jump_w - 1) / f_out_jump_w;
@@ -1563,13 +1571,25 @@ void conv_1D_gpu(
     return;
   }
 
-  const int C_per_group = C / groups;
-  const int O_per_group = O / groups;
+  bool use_implicit;
+  if (is_idil_one) {
+    const int C_per_group = C / groups;
+    const int O_per_group = O / groups;
+    use_implicit =
+        (C_per_group <= 4 || C_per_group == 8 || C_per_group % 16 == 0) &&
+        (O_per_group <= 16 || O_per_group % 16 == 0);
+  } else {
+    // The general kernel skips inserted zeros. Give each phase at least
+    // one tile of rows and leave long weight gradients on explicit GEMM.
+    int64_t rows_per_phase =
+        static_cast<int64_t>(out.shape(0)) * (out.shape(1) / in_dilation[0]);
+    use_implicit = groups == 1 && C % 16 == 0 && O % 16 == 0 &&
+        wt_strides[0] == 1 && wt_dilation[0] == 1 &&
+        in_dilation[0] <= max_conv_phases && rows_per_phase >= 32 &&
+        K <= out.shape(1);
+  }
 
-  // Direct to implicit gemm conv
-  if (is_idil_one &&
-      (C_per_group <= 4 || C_per_group == 8 || C_per_group % 16 == 0) &&
-      (O_per_group <= 16 || O_per_group % 16 == 0)) {
+  if (use_implicit) {
     MLXConvParams<2> conv_params{
         /* const int  N = */ static_cast<int>(in.shape(0)),
         /* const int  C = */ C,
