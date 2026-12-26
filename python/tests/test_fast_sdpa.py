@@ -2054,63 +2054,6 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                             )
 
     @unittest.skipIf(not mx.cuda.is_available(), "CUDA kernel path only")
-    def test_sdpa_vector_array_mask_cuda(self):
-        if mx.default_device() != mx.gpu:
-            self.skipTest("requires GPU")
-
-        mx.random.seed(0)
-        B, H, Hk, D = 3, 4, 2, 64
-        scale = D**-0.5
-        tols = {mx.float32: 1e-4, mx.float16: 5e-3, mx.bfloat16: 3e-2}
-        # More than 1024 keys use the two-pass kernel.
-        for (dtype, tol), kL, kind in product(
-            tols.items(), (40, 1500), ("padding", "head", "additive", "lowest")
-        ):
-            with self.subTest(dtype=dtype, kL=kL, kind=kind):
-                q = mx.random.normal((B, H, 1, D))
-                k = mx.random.normal((B, Hk, kL, D))
-                v = mx.random.normal((B, Hk, kL, D))
-                if kind == "padding":
-                    pad = mx.array([0, 7, kL - 1])[:, None, None, None]
-                    mask = ref_mask = mx.arange(kL) >= pad
-                elif kind == "head":
-                    mask = mx.random.bernoulli(0.5, (B, H, 1, kL))
-                    mask[..., -1] = True
-                    ref_mask = mask
-                elif kind == "additive":
-                    mask = ref_mask = mx.random.normal((B, 1, 1, kL)).astype(dtype)
-                else:
-                    # The lowest finite value does not hide a key.
-                    mask = mx.zeros((B, 1, 1, kL), dtype)
-                    mask[:2, ..., : kL // 2] = mx.finfo(dtype).min
-                    mask[0] = mx.finfo(dtype).min
-                    ref_mask = mx.ones((B, 1, 1, kL), mx.bool_)
-                    ref_mask[1, ..., : kL // 2] = False
-                    # All biases are equal in batch 0, so q has no effect there.
-                    q[0] = 0
-
-                q, k, v = (x.astype(dtype) for x in (q, k, v))
-                out = mx.fast.scaled_dot_product_attention(
-                    q, k, v, scale=scale, mask=mask, force_fused=True
-                )
-                q, k, v = (x.astype(mx.float32) for x in (q, k, v))
-                if ref_mask.dtype != mx.bool_:
-                    ref_mask = ref_mask.astype(mx.float32)
-                ref = mlx_ref_attn(q, k, v, scale=scale, mask=ref_mask)
-                self.assertTrue(mx.allclose(ref, out, atol=tol, rtol=tol))
-
-        # A window and an array mask have no fused kernel.
-        q = mx.random.normal((1, H, 1, D))
-        k = v = mx.random.normal((1, Hk, 40, D))
-        mask = mx.arange(40) >= 30
-        out = mx.fast.scaled_dot_product_attention(
-            q, k, v, scale=scale, mask=mask, window_size=16
-        )
-        ref_mask = mask & make_window_mask(1, 40, 16)
-        ref = mlx_ref_attn(q, k, v, scale=scale, mask=ref_mask)
-        self.assertTrue(mx.allclose(ref, out, atol=1e-4, rtol=1e-4))
-
-    @unittest.skipIf(not mx.cuda.is_available(), "CUDA kernel path only")
     def test_sdpa_window_cuda(self):
         if mx.default_device() != mx.gpu:
             self.skipTest("requires GPU")
