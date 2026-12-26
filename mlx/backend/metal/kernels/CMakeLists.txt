@@ -90,6 +90,7 @@ set(STEEL_HEADERS
     steel/utils/integral_constant.h)
 
 build_kernel(svd_bidiagonal svd.h ${STEEL_HEADERS})
+build_kernel(tri_inv tri_inv.h ${STEEL_HEADERS})
 build_kernel(cholesky ${STEEL_HEADERS})
 if(MLX_METAL_HAS_MPP)
   build_kernel(cholesky_mpp)

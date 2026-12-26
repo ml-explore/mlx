@@ -198,10 +198,6 @@ void RandomBits::eval_gpu(const std::vector<array>& inputs, array& out) {
   compute_encoder.dispatch_threads(grid_dims, group_dims);
 }
 
-void Inverse::eval_gpu(const std::vector<array>& inputs, array& output) {
-  throw std::runtime_error("[Inverse::eval_gpu] Metal inversion NYI.");
-}
-
 void Eig::eval_gpu(
     const std::vector<array>& inputs,
     std::vector<array>& outputs) {
