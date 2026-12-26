@@ -253,8 +253,12 @@ struct Power {
 
   template <>
   complex64_t operator()(complex64_t x, complex64_t y) thread {
+    if (y.real == 0 && y.imag == 0) {
+      return {1.0, 0.0};
+    }
     if (x.real == 0 && x.imag == 0) {
-      if (metal::isnan(y.real) || metal::isnan(y.imag)) {
+      // Undefined unless the real part of the exponent is positive
+      if (!(y.real > 0) || metal::isnan(y.imag)) {
         auto nan = metal::numeric_limits<float>::quiet_NaN();
         return {nan, nan};
       }

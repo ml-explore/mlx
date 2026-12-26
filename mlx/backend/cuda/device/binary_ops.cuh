@@ -229,6 +229,10 @@ struct Power {
       }
       return res;
     } else if constexpr (is_complex_v<T>) {
+      // cuda::std::pow uses exp(exp * log(base)), which is nan for a zero base
+      if (exp == T(0)) {
+        return T(1);
+      }
       return cuda::std::pow(base, exp);
     } else {
       return cuda::std::pow(base, exp);

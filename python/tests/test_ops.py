@@ -5123,6 +5123,21 @@ class TestOps(mlx_tests.MLXTestCase):
         out = mx.power(mx.array(0j), float("nan"))
         self.assertTrue(mx.isnan(out))
 
+        # Anything to the power of zero is one
+        base = mx.array([0j, 2 + 1j, complex("inf"), complex("nan")])
+        out = mx.power(base, mx.zeros_like(base))
+        self.assertEqual(out.tolist(), [1 + 0j] * 4)
+        out = mx.compile(lambda x, y: mx.abs(x) ** 0 * x**y)(base[:2], 0 * base[:2])
+        self.assertEqual(out.tolist(), [1 + 0j] * 2)
+
+        # Zero to a power with a non-positive real part is undefined
+        exp = mx.array([-1 + 0j, -0.5 + 0j, -1 + 1j, 1j])
+        self.assertTrue(mx.all(mx.isnan(mx.power(mx.zeros_like(exp), exp))))
+
+        # Zero to a power with a positive real part is zero
+        exp = mx.array([1 + 0j, 0.5 + 0j, 1 + 1j])
+        self.assertEqual(mx.power(mx.zeros_like(exp), exp).tolist(), [0j] * 3)
+
     def test_irregular_alignments(self):
         # Unaligned unary op
         a = mx.ones((64, 1))

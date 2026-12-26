@@ -315,7 +315,13 @@ template <typename T>
 Simd<T, 1> pow(Simd<T, 1> a, Simd<T, 1> b) {
   T base = a.value;
   T exp = b.value;
-  if constexpr (!std::is_integral_v<T>) {
+  if constexpr (std::is_same_v<T, complex64_t>) {
+    // std::pow uses exp(exp * log(base)), which is nan for a zero base
+    if (exp == T(0)) {
+      return T(1);
+    }
+    return std::pow(base, exp);
+  } else if constexpr (!std::is_integral_v<T>) {
     return std::pow(base, exp);
   } else {
     T res = 1;
