@@ -429,16 +429,65 @@ struct Tanh {
   };
 };
 
+// Shared part of complex arcsin and arccos. The textbook formula
+// -i * log(i * z + sqrt(1 - z * z)) overflows for large z and cancels when
+// i * z and the square root are close to opposite. This follows Hull,
+// Fairgrieve and Tang, "Implementing the complex arcsine and arccosine
+// functions using exception handling" (1997), where every sum below has
+// only non-negative terms.
+//
+// Given x = |real(z)| and y = |imag(z)|, computes d and im such that
+//   arcsin(z) = atan2(real(z), d) + i * copysign(im, imag(z))
+//   arccos(z) = atan2(d, real(z)) - i * copysign(im, imag(z))
+inline void
+complex_arcsin_arccos(float x, float y, thread float& d, thread float& im) {
+  if (metal::isnan(x) || metal::isnan(y)) {
+    d = x == 0 ? 1.0f : metal::numeric_limits<float>::quiet_NaN();
+    im = (metal::isinf(x) || metal::isinf(y))
+        ? inf
+        : metal::numeric_limits<float>::quiet_NaN();
+    return;
+  }
+
+  float hi = metal::max(x, y);
+  if (hi > 1e4f) {
+    // 1 is negligible next to z * z, so im = log(2 * |z|).
+    bool both_inf = metal::isinf(x) && metal::isinf(y);
+    float ratio = both_inf ? 1.0f : metal::min(x, y) / hi;
+    d = y;
+    im = 0.693147181f + metal::precise::log(hi) + 0.5f * log1p(ratio * ratio);
+    return;
+  }
+
+  float r = hypot(x + 1, y);
+  float s = hypot(x - 1, y);
+  float a = 0.5f * (r + s);
+  float rx = r + (x + 1);
+  if (x < 1) {
+    float sx = s + (1 - x);
+    float t = 0.5f * (1 / rx + 1 / sx);
+    d = metal::precise::sqrt(0.5f * (a + x) * (y * y / rx + sx));
+    // y is kept out of the square root so that y * y can not underflow.
+    im = log1p(y * y * t + y * metal::precise::sqrt(t * (a + 1)));
+  } else {
+    float sx = s + (x - 1);
+    float am1 = 0.5f * (y * y / rx + sx);
+    d = x == 1 ? metal::precise::sqrt(0.5f * (a + x) * (y * y / rx + s))
+               : y * metal::precise::sqrt(0.5f * (a + x) * (1 / rx + 1 / sx));
+    im = log1p(am1 + metal::precise::sqrt(am1 * (a + 1)));
+  }
+}
+
 complex64_t ArcCos::operator()(complex64_t x) thread {
-  auto i = complex64_t{0.0, 1.0};
-  auto y = Log{}(x + i * Sqrt{}(1.0 - x * x));
-  return {y.imag, -y.real};
+  float d, im;
+  complex_arcsin_arccos(metal::abs(x.real), metal::abs(x.imag), d, im);
+  return {metal::precise::atan2(d, x.real), -metal::copysign(im, x.imag)};
 };
 
 complex64_t ArcSin::operator()(complex64_t x) thread {
-  auto i = complex64_t{0.0, 1.0};
-  auto y = Log{}(i * x + Sqrt{}(1.0 - x * x));
-  return {y.imag, -y.real};
+  float d, im;
+  complex_arcsin_arccos(metal::abs(x.real), metal::abs(x.imag), d, im);
+  return {metal::precise::atan2(x.real, d), metal::copysign(im, x.imag)};
 };
 
 complex64_t ArcTan::operator()(complex64_t x) thread {

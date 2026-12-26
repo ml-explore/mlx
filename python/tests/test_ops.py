@@ -1,5 +1,6 @@
 # Copyright © 2023-2024 Apple Inc.
 
+import cmath
 import math
 import os
 import unittest
@@ -5107,6 +5108,34 @@ class TestOps(mlx_tests.MLXTestCase):
             ]
         )
         self.assertTrue(np.allclose(mx.rsqrt(x), 1.0 / np.sqrt(x)))
+
+    def test_complex_arcsin_arccos(self):
+        def check(op, x):
+            # Python computes these in double precision
+            py_op = getattr(cmath, op.replace("arc", "a"))
+            expected = np.array([py_op(z) for z in x.tolist()]).view(np.float64)
+            out = np.array(getattr(mx, op)(x)).view(np.float32)
+            self.assertTrue(
+                np.allclose(out, expected, rtol=2e-6, atol=1e-37, equal_nan=True)
+            )
+            # Results too small for a normal float32 may be flushed to zero
+            mask = (expected == 0) | (np.abs(expected) > 1e-37)
+            self.assertTrue(
+                np.array_equal(np.signbit(out[mask]), np.signbit(expected[mask]))
+            )
+
+        parts = [0.0, 1e-30, 1e-6, 1e-4, 0.5, 1 - 2**-20, 1.0, 1 + 2**-20]
+        parts += [2.0, 100.0, 9999.0, 1e4, 1e6, 1e10, 1e25, 3e38, float("inf")]
+        parts += [-p for p in parts]
+        x = mx.array([complex(a, b) for a in parts for b in parts], mx.complex64)
+        nan = float("nan")
+        y = mx.array(
+            [complex(nan, nan), complex(nan, 1), complex(1, nan)], mx.complex64
+        )
+        for op in ["arcsin", "arccos"]:
+            with self.subTest(op=op):
+                check(op, x)
+                self.assertTrue(np.all(np.isnan(np.array(getattr(mx, op)(y)))))
 
     def test_complex_power(self):
         out = mx.power(mx.array(0j), 2)
