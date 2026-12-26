@@ -711,7 +711,9 @@ void validate_lu(
     const array& a,
     const StreamOrDevice& stream,
     const std::string& fname) {
-  check_cpu_stream(stream, fname);
+  if (!metal::is_available()) {
+    check_cpu_stream(stream, fname);
+  }
   check_float(a.dtype(), fname);
 
   if (a.ndim() < 2) {
