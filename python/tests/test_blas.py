@@ -1001,6 +1001,23 @@ class TestBlas(mlx_tests.MLXTestCase):
         shapes += [(20, 300, 1), (33, 1000, 999), (64, 2560, 128)]
         self._check_matmul_layouts(shapes)
 
+    def test_split_k_matmul(self):
+        if mx.default_device() == mx.cpu:
+            self.skipTest("requires GPU")
+
+        # Cover uneven K tiles, partial tiles, and an even split.
+        shapes = [
+            (16, 16, 272),
+            (16, 16, 273),
+            (16, 16, 1008),
+            (16, 16, 1009),
+            (32, 32, 272),
+            (32, 32, 1024),
+            (33, 31, 1023),
+            (64, 64, 1008),
+        ]
+        self._check_matmul_layouts(shapes, a_layouts=("n", "t"))
+
     def test_long_k_matmul(self):
         if mx.default_device() == mx.cpu:
             self.skipTest("requires GPU")

@@ -1244,6 +1244,14 @@ class TestOps(mlx_tests.MLXTestCase):
         expected = c / np.abs(c)
         self.assertTrue(np.allclose(result, expected))
 
+        # NaN propagates for every floating point type
+        for dtype in [mx.float16, mx.bfloat16, mx.float32]:
+            x = mx.array([float("nan"), -2.0, -0.0, 0.0, 3.0], dtype=dtype)
+            result = mx.sign(x)
+            self.assertEqual(result.dtype, dtype)
+            self.assertTrue(mx.isnan(result[0]).item())
+            self.assertEqual(result[1:].tolist(), [-1.0, 0.0, 0.0, 1.0])
+
     def test_signbit(self):
         a = mx.array([0.0, -0.0, 1.0, -1.0, np.inf, -np.inf, np.nan, -np.nan])
         result = mx.signbit(a)
@@ -2698,6 +2706,19 @@ class TestOps(mlx_tests.MLXTestCase):
 
         with self.assertRaises(ValueError):
             mx.softmax(mx.array(1.0), axis=-1)
+
+    def test_softmax_integer(self):
+        a = [[1, 2], [3, 4]]
+        for dtype in (mx.uint8, mx.int32):
+            for axis in (None, 0, 1):
+                out = mx.softmax(mx.array(a, dtype), axis=axis)
+                expected = mx.softmax(mx.array(a, mx.float32), axis=axis)
+                self.assertEqual(out.dtype, mx.float32)
+                self.assertTrue(mx.allclose(out, expected))
+
+                empty = mx.softmax(mx.zeros((2, 0), dtype), axis=axis)
+                self.assertEqual(empty.dtype, mx.float32)
+                self.assertEqual(empty.shape, (2, 0))
 
     def test_concatenate(self):
         a_npy = np.random.randn(32, 32, 32)

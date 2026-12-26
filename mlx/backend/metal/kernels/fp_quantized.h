@@ -120,17 +120,6 @@ inline void load_vector(const device T* x, thread U* x_thread) {
   }
 }
 
-template <typename T, typename U, int values_per_thread>
-inline void load_vector_safe(const device T* x, thread U* x_thread, int N) {
-  for (int i = 0; i < N; i++) {
-    x_thread[i] = x[i];
-  }
-
-  for (int i = N; i < values_per_thread; i++) {
-    x_thread[i] = 0;
-  }
-}
-
 template <typename U, int values_per_thread, int bits>
 inline U qdot(const device uint8_t* w, const thread U* x_thread, U scale) {
   U accum = 0;
@@ -149,28 +138,6 @@ inline U qdot(const device uint8_t* w, const thread U* x_thread, U scale) {
     }
   }
 
-  return scale * accum;
-}
-
-template <typename U, int values_per_thread, int bits>
-inline U
-qdot_safe(const device uint8_t* w, const thread U* x_thread, U scale, int N) {
-  U accum = 0;
-
-  if constexpr (bits == 4) {
-    const device uint16_t* ws = (const device uint16_t*)w;
-    for (int i = 0; i < (N / 4); i++) {
-      accum +=
-          (x_thread[4 * i] * Dequantize<4>{}(ws[i]) +
-           x_thread[4 * i + 1] * Dequantize<4>{}(ws[i] >> 4) +
-           x_thread[4 * i + 2] * Dequantize<4>{}(ws[i] >> 8) +
-           x_thread[4 * i + 3] * Dequantize<4>{}(ws[i] >> 12));
-    }
-  } else {
-    for (int i = 0; i < N; i++) {
-      accum += x_thread[i] * Dequantize<8>{}(w[i]);
-    }
-  }
   return scale * accum;
 }
 
@@ -568,6 +535,92 @@ METAL_FUNC void fp_qmv_fast_impl(
   }
 }
 
+template <
+    typename T,
+    int group_size,
+    int bits,
+    bool has_global_scale,
+    bool partial_rows>
+METAL_FUNC void fp_qmv_loop(
+    const device uint8_t* ws,
+    const device fp_scale_t<group_size>* scales,
+    const device float* global_scale,
+    const device T* x,
+    device T* y,
+    const int in_vec_size,
+    const int in_vec_size_w,
+    const int in_vec_size_g,
+    const int out_row,
+    const int valid_rows,
+    uint simd_lid) {
+  constexpr int results_per_simdgroup = 4;
+  constexpr int packs_per_thread = 1;
+  constexpr int pack_factor = get_pack_factor<32, bits>();
+  constexpr int bytes_per_pack = get_bytes_per_pack<32>();
+  constexpr int values_per_thread = pack_factor * packs_per_thread;
+  constexpr int block_size = values_per_thread * SIMD_SIZE;
+  static_assert(
+      block_size % group_size == 0,
+      "The block size must be a multiple of the group size.");
+
+  typedef float U;
+  thread U x_thread[values_per_thread];
+  thread U result[results_per_simdgroup] = {0};
+  (void)global_scale;
+  (void)out_row;
+  const int rows = partial_rows ? valid_rows : results_per_simdgroup;
+
+  int k = 0;
+  for (; k <= in_vec_size - block_size; k += block_size) {
+    load_vector<T, U, values_per_thread>(x, x_thread);
+
+    for (int row = 0; row < rows; row++) {
+      auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
+      const device auto* sl =
+          scales + scale_row_offset<group_size>(out_row, row, in_vec_size_g);
+
+      U s = load_scale<U, group_size>(sl);
+      result[row] += qdot<U, values_per_thread, bits>(wl, x_thread, s);
+    }
+
+    ws += block_size * bytes_per_pack / pack_factor;
+    scales += block_size / group_size;
+    x += block_size;
+  }
+
+  // w is uint32-packed so in_vec_size is a multiple of values_per_thread;
+  // every in-bounds lane holds a full pack.
+  if (k < in_vec_size &&
+      static_cast<int>(simd_lid) * values_per_thread < in_vec_size - k) {
+    load_vector<T, U, values_per_thread>(x, x_thread);
+
+    for (int row = 0; row < rows; row++) {
+      auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
+      const device auto* sl =
+          scales + scale_row_offset<group_size>(out_row, row, in_vec_size_g);
+
+      U s = load_scale<U, group_size>(sl);
+      result[row] += qdot<U, values_per_thread, bits>(wl, x_thread, s);
+    }
+  }
+
+  float inv_scale_enc = 1.0f;
+  if constexpr (has_global_scale) {
+    inv_scale_enc = *global_scale / (F8E4M3_MAX * F4E2M1_MAX);
+  }
+
+  for (int row = 0; row < rows; row++) {
+    result[row] = simd_sum(result[row]);
+    if (simd_lid == 0) {
+      U val = result[row];
+      if constexpr (has_global_scale) {
+        val *= inv_scale_enc;
+      }
+      y[row] = static_cast<T>(val);
+    }
+  }
+}
+
 template <typename T, int group_size, int bits, bool has_global_scale = false>
 METAL_FUNC void fp_qmv_impl(
     const device uint32_t* w,
@@ -587,147 +640,56 @@ METAL_FUNC void fp_qmv_impl(
   constexpr int bytes_per_pack = get_bytes_per_pack<32>();
 
   constexpr int values_per_thread = pack_factor * packs_per_thread;
-  constexpr int block_size = values_per_thread * SIMD_SIZE;
   constexpr int scale_step_per_thread = group_size / values_per_thread;
 
+  static_assert(
+      group_size % values_per_thread == 0,
+      "The group size must be a multiple of the values per thread.");
+
   const device uint8_t* ws = (const device uint8_t*)w;
-
-  typedef float U;
-
-  thread U x_thread[values_per_thread];
-  thread U result[results_per_simdgroup] = {0};
 
   // Adjust positions
   const int in_vec_size_w = in_vec_size * bytes_per_pack / pack_factor;
   const int in_vec_size_g = num_scales_per_row<group_size>(in_vec_size);
   const int out_row = tid.y * (num_simdgroups * results_per_simdgroup) +
       simd_gid * results_per_simdgroup;
-  const int used_out_row = min(out_vec_size - results_per_simdgroup, out_row);
 
   if (out_row >= out_vec_size) {
     return;
   }
 
-  float inv_scale_enc = 1.0f;
-  if constexpr (has_global_scale) {
-    inv_scale_enc = *global_scale / (F8E4M3_MAX * F4E2M1_MAX);
-  }
+  ws += out_row * in_vec_size_w + simd_lid * packs_per_thread * bytes_per_pack;
+  scales += scale_row_start<group_size>(out_row, in_vec_size_g) +
+      simd_lid / scale_step_per_thread;
+  x += tid.x * in_vec_size + simd_lid * values_per_thread;
+  y += tid.x * out_vec_size + out_row;
 
-  // In this case we need to properly guard all our reads because there isn't
-  // even 1 tile in the matrix
-  if (out_vec_size < (num_simdgroups * results_per_simdgroup)) {
-    ws +=
-        out_row * in_vec_size_w + simd_lid * packs_per_thread * bytes_per_pack;
-    scales += scale_row_start<group_size>(out_row, in_vec_size_g) +
-        simd_lid / scale_step_per_thread;
-    x += tid.x * in_vec_size + simd_lid * values_per_thread;
-    y += tid.x * out_vec_size + out_row;
-
-    int k = 0;
-    for (; k < in_vec_size - block_size; k += block_size) {
-      load_vector<T, U, values_per_thread>(x, x_thread);
-
-      for (int row = 0;
-           row < results_per_simdgroup && out_row + row < out_vec_size;
-           row++) {
-        auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
-        const device auto* sl =
-            scales + scale_row_offset<group_size>(out_row, row, in_vec_size_g);
-
-        U s = load_scale<U, group_size>(sl);
-        result[row] += qdot<U, values_per_thread, bits>(wl, x_thread, s);
-      }
-
-      ws += block_size * bytes_per_pack / pack_factor;
-      scales += block_size / group_size;
-      x += block_size;
-    }
-    const int remaining = clamp(
-        static_cast<int>(in_vec_size - k - simd_lid * values_per_thread),
-        0,
-        values_per_thread);
-    if (remaining > 0) {
-      load_vector_safe<T, U, values_per_thread>(x, x_thread, remaining);
-
-      for (int row = 0;
-           row < results_per_simdgroup && out_row + row < out_vec_size;
-           row++) {
-        auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
-        const device auto* sl =
-            scales + scale_row_offset<group_size>(out_row, row, in_vec_size_g);
-
-        U s = load_scale<U, group_size>(sl);
-        result[row] += qdot<U, values_per_thread, bits>(wl, x_thread, s);
-      }
-    }
-
-    for (int row = 0;
-         row < results_per_simdgroup && out_row + row < out_vec_size;
-         row++) {
-      result[row] = simd_sum(result[row]);
-      if (simd_lid == 0) {
-        if constexpr (has_global_scale) {
-          y[row] = static_cast<T>(result[row] * inv_scale_enc);
-        } else {
-          y[row] = static_cast<T>(result[row]);
-        }
-      }
-    }
-  }
-
-  // In this case the last tile is moved back to redo some output values
-  else {
-    ws += used_out_row * in_vec_size_w +
-        simd_lid * packs_per_thread * bytes_per_pack;
-    scales += scale_row_start<group_size>(used_out_row, in_vec_size_g) +
-        simd_lid / scale_step_per_thread;
-    x += tid.x * in_vec_size + simd_lid * values_per_thread;
-    y += tid.x * out_vec_size + used_out_row;
-
-    int k = 0;
-    for (; k < in_vec_size - block_size; k += block_size) {
-      load_vector<T, U, values_per_thread>(x, x_thread);
-
-      for (int row = 0; row < results_per_simdgroup; row++) {
-        auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
-        const device auto* sl = scales +
-            scale_row_offset<group_size>(used_out_row, row, in_vec_size_g);
-
-        U s = load_scale<U, group_size>(sl);
-        result[row] += qdot<U, values_per_thread, bits>(wl, x_thread, s);
-      }
-
-      ws += block_size * bytes_per_pack / pack_factor;
-      scales += block_size / group_size;
-      x += block_size;
-    }
-    const int remaining = clamp(
-        static_cast<int>(in_vec_size - k - simd_lid * values_per_thread),
-        0,
-        values_per_thread);
-    if (remaining > 0) {
-      load_vector_safe<T, U, values_per_thread>(x, x_thread, remaining);
-
-      for (int row = 0; row < results_per_simdgroup; row++) {
-        auto wl = (const device uint8_t*)(ws + row * in_vec_size_w);
-        const device auto* sl = scales +
-            scale_row_offset<group_size>(used_out_row, row, in_vec_size_g);
-
-        U s = load_scale<U, group_size>(sl);
-        result[row] +=
-            qdot_safe<U, values_per_thread, bits>(wl, x_thread, s, remaining);
-      }
-    }
-    for (int row = 0; row < results_per_simdgroup; row++) {
-      result[row] = simd_sum(result[row]);
-      if (simd_lid == 0) {
-        if constexpr (has_global_scale) {
-          y[row] = static_cast<T>(result[row] * inv_scale_enc);
-        } else {
-          y[row] = static_cast<T>(result[row]);
-        }
-      }
-    }
+  if (out_row <= out_vec_size - results_per_simdgroup) {
+    fp_qmv_loop<T, group_size, bits, has_global_scale, false>(
+        ws,
+        scales,
+        global_scale,
+        x,
+        y,
+        in_vec_size,
+        in_vec_size_w,
+        in_vec_size_g,
+        out_row,
+        results_per_simdgroup,
+        simd_lid);
+  } else {
+    fp_qmv_loop<T, group_size, bits, has_global_scale, true>(
+        ws,
+        scales,
+        global_scale,
+        x,
+        y,
+        in_vec_size,
+        in_vec_size_w,
+        in_vec_size_g,
+        out_row,
+        out_vec_size - out_row,
+        simd_lid);
   }
 }
 

@@ -5197,16 +5197,15 @@ void init_ops(nb::module_& m) {
       "scales"_a = nb::none(),
       "lhs_indices"_a = nb::none(),
       "rhs_indices"_a = nb::none(),
-      "group_size"_a = nb::none(),
-      "bits"_a = nb::none(),
-      "mode"_a = "nvfp4",
+      "mode_x"_a = "nvfp4",
+      "mode_w"_a = nb::none(),
       "global_scale_x"_a = nb::none(),
       "global_scale_w"_a = nb::none(),
       nb::kw_only(),
       "sorted_indices"_a = false,
       "stream"_a = nb::none(),
       nb::sig(
-          "def gather_qqmm(x: array, w: array, /, scales: array | None = None, lhs_indices: array | None = None, rhs_indices: array | None = None, group_size: int | None = None, bits: int | None = None, mode: str = 'nvfp4', global_scale_x: array | None = None, global_scale_w: array | None = None, *, sorted_indices: bool = False, stream: StreamOrDevice = None) -> array"),
+          "def gather_qqmm(x: array, w: array, /, scales: array | None = None, lhs_indices: array | None = None, rhs_indices: array | None = None, mode_x: str = 'nvfp4', mode_w: str | None = None, global_scale_x: array | None = None, global_scale_w: array | None = None, *, sorted_indices: bool = False, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Fused :func:`qqmm` with matrix-level gather.
 
@@ -5217,23 +5216,19 @@ void init_ops(nb::module_& m) {
         Args:
             x (array): Input array.
             w (array): Weight matrix. If quantized, it is packed in unsigned integers.
-            scales (array, optional): The scales to use per ``group_size`` elements of
-              ``w`` if ``w`` is quantized. Default: ``None``.
+            scales (array, optional): The scales for ``w`` if ``w`` is quantized.
+              Default: ``None``.
             lhs_indices (array, optional): Integer indices for ``x``. Default: ``None``.
             rhs_indices (array, optional): Integer indices for ``w``. Default: ``None``.
-            group_size (int, optional): Number of elements in ``x`` and ``w`` that
-              share a scale. See supported values and defaults in the
-              :ref:`table of quantization modes <quantize-modes>`. Default: ``None``.
-            bits (int, optional): Number of bits used to represent each element of
-              ``x`` and ``w``. See supported values and defaults in the
-              :ref:`table of quantization modes <quantize-modes>`. Default: ``None``.
-            mode (str, optional): The quantization mode. Default: ``"nvfp4"``.
+            mode_x (str, optional): The quantization mode for ``x``. Default: ``"nvfp4"``.
               Supported modes are ``nvfp4``, ``mxfp4`` and ``mxfp8``. See the
               :ref:`table of quantization modes <quantize-modes>` for details.
+            mode_w (str, optional): The quantization mode for ``w``. If ``None``,
+              defaults to ``mode_x``. Default: ``None``.
             global_scale_x (array, optional): The per-input float32 scale used for x
                 with ``"nvfp4"`` quantization. Default: ``None``.
-            global_scale_w (array, optional): The per-input float32 scale used for w
-                with ``"nvfp4"`` quantization. Default: ``None``.
+            global_scale_w (array, optional): The per-input or per-expert float32
+                scale used for w with ``"nvfp4"`` quantization. Default: ``None``.
             sorted_indices (bool, optional): May allow a faster implementation
               if the passed indices are sorted. Default: ``False``.
 
@@ -6447,24 +6442,22 @@ void init_ops(nb::module_& m) {
       nb::arg(), // x
       nb::arg(), // w_q
       "scales"_a = nb::none(), // scales w
-      "group_size"_a = nb::none(),
-      "bits"_a = nb::none(),
-      "mode"_a = "nvfp4",
+      "mode_x"_a = "nvfp4",
+      "mode_w"_a = nb::none(),
       "global_scale_x"_a = nb::none(),
       "global_scale_w"_a = nb::none(),
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def qqmm(x: array, w: array, scales: array | None = None, group_size: int | None = None, bits: int | None = None, mode: str = 'nvfp4', global_scale_x: array | None = None, global_scale_w: array | None = None, *, stream: StreamOrDevice = None) -> array"),
+          "def qqmm(x: array, w: array, scales: array | None = None, mode_x: str = 'nvfp4', mode_w: str | None = None, global_scale_x: array | None = None, global_scale_w: array | None = None, *, stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
       Perform a matrix multiplication using a possibly quantized weight matrix
       ``w`` and a non-quantized input ``x``. The input ``x`` is quantized on the
-      fly. The weight matrix ``w`` is used as-is if it is already quantized;
-      otherwise, it is quantized on the fly.
+      fly with ``mode_x``. The weight matrix ``w`` is used as-is if it is
+      already quantized; otherwise, it is quantized on the fly with ``mode_w``.
 
-      If ``w`` is quantized, ``scales`` must be provided, and ``group_size``,
-      ``bits``, and ``mode`` must match the parameters that were used to quantize
-      ``w``.
+      If ``w`` is quantized, ``scales`` must be provided, and ``mode_w`` must
+      match the mode that was used to quantize ``w``.
 
       Notes:
         If ``w`` is expected to receive gradients, it must be provided in
@@ -6473,22 +6466,19 @@ void init_ops(nb::module_& m) {
         If ``x`` and ``w`` are not quantized, their data types must be ``float32``,
         ``float16``, or ``bfloat16``.
         If ``w`` is quantized, it must be packed in unsigned integers.
-        ``global_scale_x`` and ``global_scale_w`` are only used for ``nvfp4`` quantization.
+        ``global_scale_x`` is only used when ``mode_x == "nvfp4"``, and
+        ``global_scale_w`` is only used when ``mode_w == "nvfp4"``.
 
       Args:
         x (array): Input array.
         w (array): Weight matrix. If quantized, it is packed in unsigned integers.
-        scales (array, optional): The scales to use per ``group_size`` elements of
-          ``w`` if ``w`` is quantized. Default: ``None``.
-        group_size (int, optional): Number of elements in ``x`` and ``w`` that
-          share a scale. See supported values and defaults in the
-          :ref:`table of quantization modes <quantize-modes>`. Default: ``None``.
-        bits (int, optional): Number of bits used to represent each element of
-          ``x`` and ``w``. See supported values and defaults in the
-          :ref:`table of quantization modes <quantize-modes>`. Default: ``None``.
-        mode (str, optional): The quantization mode. Default: ``"nvfp4"``.
+        scales (array, optional): The scales for ``w`` if ``w`` is quantized.
+          Default: ``None``.
+        mode_x (str, optional): The quantization mode for ``x``. Default: ``"nvfp4"``.
           Supported modes are ``nvfp4``, ``mxfp4`` and ``mxfp8``. See the
           :ref:`table of quantization modes <quantize-modes>` for details.
+        mode_w (str, optional): The quantization mode for ``w``. If ``None``,
+          defaults to ``mode_x``. Default: ``None``.
         global_scale_x (array, optional): The per-input float32 scale used for x
             with ``"nvfp4"`` quantization. Default: ``None``.
         global_scale_w (array, optional): The per-input float32 scale used for w

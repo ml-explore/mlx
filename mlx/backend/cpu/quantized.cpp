@@ -1572,18 +1572,22 @@ void QQMatmul::eval_cpu(const std::vector<array>& inputs, array& out) {
   }
 
   auto& encoder = cpu::get_command_encoder(stream());
+  auto [group_size_x, bits_x] = quantization_params_from_mode(mode_x_);
+  auto [group_size_w, bits_w] = quantization_params_from_mode(mode_w_);
 
   bool donate_x = inputs[0].is_donatable();
   auto x = ensure_row_contiguous(inputs[0], encoder, stream());
   auto w = ensure_row_contiguous(inputs[1], encoder, stream());
   auto scales = ensure_row_contiguous(inputs[2], encoder, stream());
-  bool has_global_scales =
-      (mode_ == QuantizationMode::Nvfp4 && inputs.size() == 5);
+  assert(inputs.size() == 3 + has_global_scale_x_ + has_global_scale_w_);
   std::optional<array> global_scale_x;
   std::optional<array> global_scale_w;
-  if (has_global_scales) {
-    global_scale_x = ensure_row_contiguous(inputs[3], encoder, stream());
-    global_scale_w = ensure_row_contiguous(inputs[4], encoder, stream());
+  size_t idx = 3;
+  if (has_global_scale_x_) {
+    global_scale_x = ensure_row_contiguous(inputs[idx++], encoder, stream());
+  }
+  if (has_global_scale_w_) {
+    global_scale_w = ensure_row_contiguous(inputs[idx++], encoder, stream());
   }
 
   out.set_data(allocator::malloc(out.nbytes()));
@@ -1598,8 +1602,10 @@ void QQMatmul::eval_cpu(const std::vector<array>& inputs, array& out) {
   encoder.set_input_array(x);
   encoder.set_input_array(w);
   encoder.set_input_array(scales);
-  if (has_global_scales) {
+  if (has_global_scale_x_) {
     encoder.set_input_array(*global_scale_x);
+  }
+  if (has_global_scale_w_) {
     encoder.set_input_array(*global_scale_w);
   }
   encoder.set_output_array(out);
@@ -1616,26 +1622,31 @@ void QQMatmul::eval_cpu(const std::vector<array>& inputs, array& out) {
                     global_scale_w = global_scale_w
                         ? array::unsafe_weak_copy(*global_scale_w)
                         : array({}, float32, nullptr, {}),
-                    has_global_scales,
-                    mode = mode_,
-                    group_size = group_size_,
-                    bits = bits_]() mutable {
+                    has_global_scale_x = has_global_scale_x_,
+                    has_global_scale_w = has_global_scale_w_,
+                    mode_w = mode_w_,
+                    group_size_x,
+                    bits_x,
+                    group_size_w,
+                    bits_w]() mutable {
     float scale_enc_x = 1.0f;
     float inv_scale_enc_w = 1.0f;
-    if (has_global_scales) {
+    if (has_global_scale_x) {
       scale_enc_x = (F8E4M3_MAX * F4E2M1_MAX) / *global_scale_x.data<float>();
+    }
+    if (has_global_scale_w) {
       inv_scale_enc_w =
           *global_scale_w.data<float>() / (F8E4M3_MAX * F4E2M1_MAX);
     }
-    dispatch_quantize_dequantize(x, xhat, bits, group_size, scale_enc_x);
+    dispatch_quantize_dequantize(x, xhat, bits_x, group_size_x, scale_enc_x);
     fp_qmm_dispatch(
         out,
         xhat,
         w,
         scales,
-        mode,
-        group_size,
-        bits,
+        mode_w,
+        group_size_w,
+        bits_w,
         true,
         acc,
         inv_scale_enc_w);

@@ -4432,8 +4432,9 @@ array softmax(
     const std::vector<int>& axes,
     bool precise /* = false */,
     StreamOrDevice s /* = {}*/) {
+  auto dtype = at_least_float(a.dtype());
   if (a.size() == 0) {
-    return a;
+    return astype(a, dtype, s);
   }
   if (a.ndim() == 0 && !axes.empty()) {
     throw std::invalid_argument(
@@ -4453,21 +4454,20 @@ array softmax(
   }
   bool is_complex = issubdtype(a.dtype(), complexfloating);
   if (!is_complex && reduce_last_dim) {
-    auto dtype = at_least_float(a.dtype());
     return array(
         a.shape(),
         dtype,
         std::make_shared<Softmax>(to_stream(s), precise),
         {astype(a, dtype, s)});
   } else {
-    auto in = a;
+    auto in = astype(a, dtype, s);
     if (precise && !is_complex) {
-      in = astype(a, float32, s);
+      in = astype(in, float32, s);
     }
     auto a_max = stop_gradient(max(in, axes, /*keepdims = */ true, s), s);
     auto ex = exp(subtract(in, a_max, s), s);
     return astype(
-        divide(ex, sum(ex, axes, /*keepdims = */ true, s), s), a.dtype(), s);
+        divide(ex, sum(ex, axes, /*keepdims = */ true, s), s), dtype, s);
   }
 }
 
@@ -5012,30 +5012,7 @@ std::pair<int, int> quantization_params_from_mode(
     QuantizationMode mode,
     std::optional<int> group_size_,
     std::optional<int> bits_) {
-  int default_group_size;
-  int default_bits;
-  switch (mode) {
-    case QuantizationMode::Affine:
-      default_group_size = 64;
-      default_bits = 4;
-      break;
-    case QuantizationMode::Nvfp4:
-      default_group_size = 16;
-      default_bits = 4;
-      break;
-    case QuantizationMode::Mxfp4:
-      default_group_size = 32;
-      default_bits = 4;
-      break;
-    case QuantizationMode::Mxfp8:
-      default_group_size = 32;
-      default_bits = 8;
-      break;
-    case QuantizationMode::Fp8:
-      default_group_size = 128;
-      default_bits = 8;
-      break;
-  }
+  auto [default_group_size, default_bits] = quantization_params_from_mode(mode);
   return {
       group_size_.has_value() ? *group_size_ : default_group_size,
       bits_.has_value() ? *bits_ : default_bits};
@@ -5205,7 +5182,8 @@ void validate_qqmm_mode(std::string_view tag, QuantizationMode qmode) {
       qmode != QuantizationMode::Mxfp8) {
     std::ostringstream msg;
     msg << "[" << tag << "] Only 'nvfp4', 'mxfp4' and 'mxfp8' quantization "
-        << "modes are supported but received 'affine'.";
+        << "modes are supported but received '"
+        << quantization_mode_to_string(qmode) << "'.";
     throw std::invalid_argument(msg.str());
   }
 }
@@ -5214,12 +5192,13 @@ void validate_qqmm_inputs(
     const array& x,
     const array& w,
     const std::optional<array>& scales_w,
-    int group_size,
-    int bits,
+    int group_size_x,
+    int group_size_w,
+    int bits_w,
     const std::optional<array>& global_scale_x,
     const std::optional<array>& global_scale_w,
-    QuantizationMode qmode) {
-  // check 2D (for now)
+    QuantizationMode qmode_x,
+    QuantizationMode qmode_w) {
   if (x.ndim() > 2 || w.ndim() > 2) {
     std::ostringstream msg;
     msg << "[qqmm] Only 2D inputs are supported but "
@@ -5228,57 +5207,54 @@ void validate_qqmm_inputs(
     throw std::invalid_argument(msg.str());
   }
   if (w.dtype() == uint32) {
-    // if w is quantized, scales are provided
     if (!scales_w.has_value()) {
-      std::ostringstream msg;
       throw std::invalid_argument(
           "[qqmm] Scales must be provided if second argument is quantized.");
     }
-    // if scales are provided, check compatibility with quantized w
-    else {
-      validate_quantized_input("qqmm", w, *scales_w, qmode, group_size, bits);
+    validate_quantized_input(
+        "qqmm", w, *scales_w, qmode_w, group_size_w, bits_w);
+  } else {
+    if (scales_w.has_value()) {
+      throw std::invalid_argument(
+          "[qqmm] Scales must not be provided if second argument is not quantized.");
     }
-  }
-  // if w is not quantized, dtype must be in {f16, bf16, fp32}
-  else {
     if (!issubdtype(w.dtype(), floating) || w.dtype() == float64) {
       std::ostringstream msg;
       msg << "[qqmm] Only real floating types except float64 are supported but "
           << "second argument dtype == " << w.dtype() << ".";
       throw std::invalid_argument(msg.str());
     }
+    if (w.shape(-1) % group_size_w != 0) {
+      std::ostringstream msg;
+      msg << "[qqmm] The last dimension of w with shape " << w.shape()
+          << " must be divisible by group_size " << group_size_w << ".";
+      throw std::invalid_argument(msg.str());
+    }
   }
-  // x dtype must be in {f16, bf16, fp32}
   if (!issubdtype(x.dtype(), floating) || x.dtype() == float64) {
     std::ostringstream msg;
     msg << "[qqmm] Only real floating types except float64 are supported but "
         << "first argument dtype == " << x.dtype() << ".";
     throw std::invalid_argument(msg.str());
   }
-  // validate global scales
-  validate_global_scale("qqmm", qmode, global_scale_x);
-  validate_global_scale("qqmm", qmode, global_scale_w);
-  // For nvfp4 mode, both global scales must be provided together or neither
-  if (qmode == QuantizationMode::Nvfp4) {
-    bool has_x = global_scale_x.has_value();
-    bool has_w = global_scale_w.has_value();
-    if (has_x != has_w) {
-      throw std::invalid_argument(
-          "[qqmm] For nvfp4 mode, either both global_scale_x and "
-          "global_scale_w must be provided, or neither.");
-    }
+  if (x.shape(-1) % group_size_x != 0) {
+    std::ostringstream msg;
+    msg << "[qqmm] The last dimension of x with shape " << x.shape()
+        << " must be divisible by group_size " << group_size_x << ".";
+    throw std::invalid_argument(msg.str());
   }
+  validate_global_scale("qqmm", qmode_x, global_scale_x);
+  validate_global_scale("qqmm", qmode_w, global_scale_w);
 }
 
 std::pair<int, int> extract_qqmm_dims(
     const array& x,
     const array& w,
     const std::optional<array>& scales_w,
-    QuantizationMode qmode,
-    int group_size,
-    int bits) {
+    QuantizationMode qmode_w,
+    int group_size_w,
+    int bits_w) {
   if (w.dtype() != uint32) {
-    // if w is not quantized, check that last dims match
     if (x.shape(-1) != w.shape(-1)) {
       std::ostringstream msg;
       msg << "[qqmm] Last dimension of first input with shape " << x.shape()
@@ -5288,7 +5264,6 @@ std::pair<int, int> extract_qqmm_dims(
     }
     return std::make_pair(w.shape(-1), w.shape(-2));
   } else {
-    // if w is quantized, extract dims from quantized w
     return extract_quantized_matmul_dims(
         "qqmm",
         x,
@@ -5296,9 +5271,9 @@ std::pair<int, int> extract_qqmm_dims(
         *scales_w,
         std::nullopt,
         /* transpose = */ true,
-        qmode,
-        group_size,
-        bits);
+        qmode_w,
+        group_size_w,
+        bits_w);
   }
 }
 
@@ -5306,36 +5281,41 @@ array qqmm(
     const array& in_x,
     const array& w,
     const std::optional<array>& scales_w,
-    std::optional<int> group_size_ /* = std::nullopt */,
-    std::optional<int> bits_ /* = std::nullopt */,
-    const std::string& mode /* = "nvfp4" */,
+    const std::string& mode_x /* = "nvfp4" */,
+    const std::optional<std::string>& mode_w /* = std::nullopt */,
     const std::optional<array>& global_scale_x /* = std::nullopt */,
     const std::optional<array>& global_scale_w /* = std::nullopt */,
     StreamOrDevice s /* = {} */) {
   auto stream = to_stream(s);
-  auto qmode = string_to_quantization_mode(mode, "qqmm");
-  validate_qqmm_mode("qqmm", qmode);
-  // we need to check 2 cases:
-  // 1. w is quantized, scales is provided
-  // 2. w is not quantized, scales is not provided
-  auto [group_size, bits] =
-      quantization_params_from_mode(qmode, group_size_, bits_);
+  auto qmode_x = string_to_quantization_mode(mode_x, "qqmm");
+  auto qmode_w =
+      mode_w ? string_to_quantization_mode(*mode_w, "qqmm") : qmode_x;
+  validate_qqmm_mode("qqmm", qmode_x);
+  validate_qqmm_mode("qqmm", qmode_w);
+  auto [group_size_x, bits_x] = quantization_params_from_mode(qmode_x);
+  auto [group_size_w, bits_w] = quantization_params_from_mode(qmode_w);
 
   // Allow gemv
   auto x = in_x;
   if (x.ndim() == 1) {
-    // Insert a singleton dim in the beginning
     x = expand_dims(x, 0, s);
   } else if (w.ndim() == 2 && x.ndim() > 2) {
     x = flatten(x, 0, -2, s);
   }
 
-  // validate inputs
   validate_qqmm_inputs(
-      x, w, scales_w, group_size, bits, global_scale_x, global_scale_w, qmode);
-  // validate and extract shapes
+      x,
+      w,
+      scales_w,
+      group_size_x,
+      group_size_w,
+      bits_w,
+      global_scale_x,
+      global_scale_w,
+      qmode_x,
+      qmode_w);
   auto [w_inner_dims, w_outer_dims] =
-      extract_qqmm_dims(x, w, scales_w, qmode, group_size, bits);
+      extract_qqmm_dims(x, w, scales_w, qmode_w, group_size_w, bits_w);
   std::vector<array> inputs = {
       x,
       w,
@@ -5343,8 +5323,10 @@ array qqmm(
   if (scales_w.has_value()) {
     inputs.push_back(*scales_w);
   }
-  if (global_scale_x.has_value() && global_scale_w.has_value()) {
+  if (global_scale_x.has_value()) {
     inputs.push_back(*global_scale_x);
+  }
+  if (global_scale_w.has_value()) {
     inputs.push_back(*global_scale_w);
   }
 
@@ -5352,8 +5334,13 @@ array qqmm(
   out_shape.back() = w_outer_dims;
   auto out = array(
       std::move(out_shape),
-      x.dtype(), // output dtype is the same as x dtype
-      std::make_shared<QQMatmul>(stream, group_size, bits, qmode),
+      x.dtype(),
+      std::make_shared<QQMatmul>(
+          stream,
+          qmode_x,
+          qmode_w,
+          global_scale_x.has_value(),
+          global_scale_w.has_value()),
       std::move(inputs));
   if (in_x.ndim() > 2) {
     auto orig_shape = in_x.shape();
@@ -6076,18 +6063,62 @@ array gather_qqmm(
     const std::optional<array>& scales_w,
     const std::optional<array>& lhs_indices_,
     const std::optional<array>& rhs_indices_,
-    std::optional<int> group_size_,
-    std::optional<int> bits_,
-    const std::string& mode,
+    const std::string& mode_x,
+    const std::optional<std::string>& mode_w,
     const std::optional<array>& global_scale_x,
     const std::optional<array>& global_scale_w,
     bool sorted_indices,
     StreamOrDevice s) {
   auto stream = to_stream(s);
-  auto qmode = string_to_quantization_mode(mode, "gather_qqmm");
-  validate_qqmm_mode("gather_qqmm", qmode);
-  auto [group_size, bits] =
-      quantization_params_from_mode(qmode, group_size_, bits_);
+  auto qmode_x = string_to_quantization_mode(mode_x, "gather_qqmm");
+  auto qmode_w =
+      mode_w ? string_to_quantization_mode(*mode_w, "gather_qqmm") : qmode_x;
+  validate_qqmm_mode("gather_qqmm", qmode_x);
+  validate_qqmm_mode("gather_qqmm", qmode_w);
+  auto [group_size_x, bits_x] = quantization_params_from_mode(qmode_x);
+  auto [group_size_w, bits_w] = quantization_params_from_mode(qmode_w);
+
+  if (w.dtype() == uint32 && !scales_w.has_value()) {
+    throw std::invalid_argument(
+        "[gather_qqmm] Scales must be provided if second argument is quantized.");
+  }
+  if (w.dtype() != uint32 && scales_w.has_value()) {
+    throw std::invalid_argument(
+        "[gather_qqmm] Scales must not be provided if second argument is not quantized.");
+  }
+  if (x.shape(-1) % group_size_x != 0) {
+    std::ostringstream msg;
+    msg << "[gather_qqmm] The last dimension of x with shape " << x.shape()
+        << " must be divisible by group_size " << group_size_x << ".";
+    throw std::invalid_argument(msg.str());
+  }
+  if (w.dtype() != uint32 && w.shape(-1) % group_size_w != 0) {
+    std::ostringstream msg;
+    msg << "[gather_qqmm] The last dimension of w with shape " << w.shape()
+        << " must be divisible by group_size " << group_size_w << ".";
+    throw std::invalid_argument(msg.str());
+  }
+  validate_global_scale("gather_qqmm", qmode_x, global_scale_x);
+  if (global_scale_w.has_value()) {
+    if (qmode_w != QuantizationMode::Nvfp4) {
+      throw std::invalid_argument(
+          "[gather_qqmm] Global scale is only supported for 'nvfp4' "
+          "quantization mode.");
+    }
+    if (global_scale_w->dtype() != float32) {
+      std::ostringstream msg;
+      msg << "[gather_qqmm] Global scale must have dtype float32 but got "
+          << global_scale_w->dtype() << ".";
+      throw std::invalid_argument(msg.str());
+    }
+    Shape expected(w.shape().begin(), w.shape().end() - 2);
+    if (global_scale_w->size() != 1 && global_scale_w->shape() != expected) {
+      std::ostringstream msg;
+      msg << "[gather_qqmm] Global scale must be a scalar or have shape "
+          << expected << " but got " << global_scale_w->shape() << ".";
+      throw std::invalid_argument(msg.str());
+    }
+  }
 
   // Extract indices and broadcast them
   array lhs_indices = indices_or_default("[gather_qqmm]", lhs_indices_, x, s);
@@ -6104,13 +6135,15 @@ array gather_qqmm(
   if (scales_w.has_value()) {
     inputs.push_back(*scales_w);
   }
-  if (global_scale_x.has_value() && global_scale_w.has_value()) {
+  if (global_scale_x.has_value()) {
     inputs.push_back(*global_scale_x);
+  }
+  if (global_scale_w.has_value()) {
     inputs.push_back(*global_scale_w);
   }
 
   auto [w_inner_dims, w_outer_dims] =
-      extract_qqmm_dims(x, w, scales_w, qmode, group_size, bits);
+      extract_qqmm_dims(x, w, scales_w, qmode_w, group_size_w, bits_w);
   auto out_shape = lhs_indices.shape();
   out_shape.push_back(x.shape(-2));
   out_shape.push_back(w_outer_dims);
@@ -6119,9 +6152,10 @@ array gather_qqmm(
       x.dtype(),
       std::make_shared<GatherQQMM>(
           stream,
-          group_size,
-          bits,
-          qmode,
+          qmode_x,
+          qmode_w,
+          global_scale_x.has_value(),
+          global_scale_w.has_value(),
           sorted_indices && !rhs_indices_,
           sorted_indices && !lhs_indices_),
       std::move(inputs));
