@@ -1460,12 +1460,11 @@ void qmm(
   if (mode == "affine" && aligned_n && !batched) {
     // Reuse weights across twice as many rows if the grid stays large enough.
     int tgs_64 = (N / bn) * ceildiv(M, 64);
-    if (!ultra && x.dtype() == bfloat16) {
-      min_tgs_64 = 128;
-    }
     if (pad_free && tgs_64 >= min_tgs_64) {
       bm = 64;
     } else {
+      // The unbatched alN_1 AOT slot is repurposed for bm=64; use alN_0 on
+      // fallback.
       aligned_n = false;
     }
   }
