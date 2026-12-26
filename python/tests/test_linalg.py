@@ -1403,6 +1403,17 @@ class TestLinalg(mlx_tests.MLXTestCase):
         expected = np.linalg.solve(a, b)
         self.assertTrue(np.allclose(result, expected, rtol=1e-5, atol=1e-5))
 
+    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
+    def test_solve_metal(self):
+        with mx.stream(mx.gpu), mx.config.scoped_update(MLX_ENABLE_TF32=1):
+            # Shift the rows so the permutation differs from its inverse.
+            a = 4 * mx.eye(64) + mx.eye(64, k=-1) + mx.eye(64, k=1)
+            a = mx.roll(a, 1, axis=0)
+            b = mx.eye(64)
+            for lhs, rhs in [(a, b[0]), (a.T, b), (mx.stack([a, a.T]), b[None])]:
+                out = mx.linalg.solve(lhs, rhs)
+                assert_allclose(out, np.linalg.solve(lhs, rhs), atol=1e-6)
+
     def test_solve_triangular(self):
         # Test lower triangular matrix
         a = mx.array([[4.0, 0.0, 0.0], [2.0, 3.0, 0.0], [1.0, -2.0, 5.0]])

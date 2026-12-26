@@ -818,7 +818,9 @@ void validate_solve(const array& a, const array& b, const std::string& fname) {
 }
 
 array solve(const array& a, const array& b, StreamOrDevice s /* = {} */) {
-  check_cpu_stream(s, "[linalg::solve]");
+  if (!metal::is_available()) {
+    check_cpu_stream(s, "[linalg::solve]");
+  }
   validate_solve(a, b, "[linalg::solve]");
 
   // P, L, U matrices
