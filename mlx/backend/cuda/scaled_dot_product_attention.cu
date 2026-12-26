@@ -47,8 +47,8 @@ __global__ void kernel_sdpav_1pass(
     const T* K,
     const T* V,
     T* O,
-    const T* sinks,
     const T* mask,
+    const T* sinks,
     __grid_constant__ const AttnParams params) {
   constexpr int BN = 32;
   constexpr int BD = 32;
@@ -214,8 +214,8 @@ __global__ void kernel_sdpav_2pass_1(
     const T* Q,
     const T* K,
     const T* V,
-    const T* sinks,
     const T* mask,
+    const T* sinks,
     float* partials,
     float* sums,
     float* maxs,
@@ -509,16 +509,16 @@ void sdpa_vector_1pass_fallback(
     const float scale,
     array& o,
     bool do_causal,
-    const std::optional<array>& sinks,
-    const std::optional<array>& mask) {
+    const std::optional<array>& mask,
+    const std::optional<array>& sinks) {
   encoder.set_input_array(q);
   encoder.set_input_array(k);
   encoder.set_input_array(v);
-  if (sinks) {
-    encoder.set_input_array(*sinks);
-  }
   if (mask) {
     encoder.set_input_array(*mask);
+  }
+  if (sinks) {
+    encoder.set_input_array(*sinks);
   }
   encoder.set_output_array(o);
 
@@ -560,8 +560,8 @@ void sdpa_vector_1pass_fallback(
             gpu_ptr<DataType>(k),
             gpu_ptr<DataType>(v),
             gpu_ptr<DataType>(o),
-            sinks ? gpu_ptr<DataType>(*sinks) : nullptr,
             mask ? gpu_ptr<DataType>(*mask) : nullptr,
+            sinks ? gpu_ptr<DataType>(*sinks) : nullptr,
             params);
       });
     });
@@ -577,8 +577,8 @@ void sdpa_vector_2pass_fallback(
     const float scale,
     array& o,
     bool do_causal,
-    const std::optional<array>& sinks,
-    const std::optional<array>& mask) {
+    const std::optional<array>& mask,
+    const std::optional<array>& sinks) {
   cu::AttnParams params{
       /* int B = */ q.shape(0),
       /* int H = */ q.shape(1),
@@ -634,11 +634,11 @@ void sdpa_vector_2pass_fallback(
           encoder.set_input_array(q);
           encoder.set_input_array(k);
           encoder.set_input_array(v);
-          if (sinks) {
-            encoder.set_input_array(*sinks);
-          }
           if (mask) {
             encoder.set_input_array(*mask);
+          }
+          if (sinks) {
+            encoder.set_input_array(*sinks);
           }
 
           encoder.set_output_array(intermediate);
@@ -655,8 +655,8 @@ void sdpa_vector_2pass_fallback(
               gpu_ptr<DataType>(q),
               gpu_ptr<DataType>(k),
               gpu_ptr<DataType>(v),
-              sinks ? gpu_ptr<DataType>(*sinks) : nullptr,
               mask ? gpu_ptr<DataType>(*mask) : nullptr,
+              sinks ? gpu_ptr<DataType>(*sinks) : nullptr,
               gpu_ptr<float>(intermediate),
               gpu_ptr<float>(sums),
               gpu_ptr<float>(maxs),
@@ -699,16 +699,16 @@ void sdpa_vector_fallback(
     const float scale,
     array& o,
     bool do_causal,
-    const std::optional<array>& sinks,
-    const std::optional<array>& mask) {
+    const std::optional<array>& mask,
+    const std::optional<array>& sinks) {
   int kL = k.shape(2);
 
   if (kL > 1024) {
     return sdpa_vector_2pass_fallback(
-        s, encoder, q, k, v, scale, o, do_causal, sinks, mask);
+        s, encoder, q, k, v, scale, o, do_causal, mask, sinks);
   } else {
     return sdpa_vector_1pass_fallback(
-        s, encoder, q, k, v, scale, o, do_causal, sinks, mask);
+        s, encoder, q, k, v, scale, o, do_causal, mask, sinks);
   }
 }
 
@@ -742,8 +742,8 @@ void sdpa_vector(
     float scale,
     array& o,
     bool do_causal,
-    const std::optional<array>& sinks_pre,
     const std::optional<array>& mask,
+    const std::optional<array>& sinks_pre,
     Stream s) {
   auto& encoder = cu::get_command_encoder(s);
   std::vector<array> copies;
@@ -835,7 +835,7 @@ void sdpa_vector(
       encoder.add_temporary(cp);
     }
 
-    sdpa_vector_fallback(s, encoder, q, k, v, scale, o, do_causal, sinks, mask);
+    sdpa_vector_fallback(s, encoder, q, k, v, scale, o, do_causal, mask, sinks);
   }
 
   // Full attention mode should never reach here

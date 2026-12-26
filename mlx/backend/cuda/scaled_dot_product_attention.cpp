@@ -656,8 +656,8 @@ void sdpa_vector(
     float scale,
     array& o,
     bool do_causal,
-    const std::optional<array>& sinks,
     const std::optional<array>& mask,
+    const std::optional<array>& sinks,
     Stream s);
 
 namespace fast {
@@ -802,7 +802,7 @@ void ScaledDotProductAttention::eval_gpu(
       k = slice_last_kv(k, window_size, s);
       v = slice_last_kv(v, window_size, s);
     }
-    sdpa_vector(q, k, v, scale_, out, do_causal_, sinks, mask_arr, s);
+    sdpa_vector(q, k, v, scale_, out, do_causal_, mask_arr, sinks, s);
   }
 }
 
