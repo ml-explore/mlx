@@ -119,7 +119,6 @@ DEFAULT_UNARY(atanh, std::atanh)
 DEFAULT_UNARY(ceil, std::ceil)
 DEFAULT_UNARY(conj, std::conj)
 DEFAULT_UNARY(cosh, std::cosh)
-DEFAULT_UNARY(expm1, std::expm1)
 DEFAULT_UNARY(floor, std::floor)
 DEFAULT_UNARY(log, std::log)
 DEFAULT_UNARY(log10, std::log10)
@@ -134,6 +133,33 @@ Simd<T, 1> abs(Simd<T, 1> in) {
     return in;
   } else {
     return std::abs(in.value);
+  }
+}
+
+template <typename T>
+Simd<T, 1> expm1(Simd<T, 1> in) {
+  if constexpr (is_complex<T>) {
+    auto x = in.value.real();
+    auto y = in.value.imag();
+    using R = decltype(x);
+    if (y == 0) { // adding zero turns -0 into +0
+      return Simd<T, 1>{T{std::expm1(x) + R(0), y}};
+    }
+    if (std::isinf(x)) {
+      if (x < 0) {
+        auto zero =
+            std::isfinite(y) ? R(0) * std::sin(y) : std::copysign(R(0), y);
+        return Simd<T, 1>{T{R(-1), zero}};
+      }
+      if (!std::isfinite(y)) {
+        return Simd<T, 1>{T{x, std::numeric_limits<R>::quiet_NaN()}};
+      }
+    }
+    auto s = std::sin(y / 2);
+    return Simd<T, 1>{
+        T{std::expm1(x) * std::cos(y) - 2 * s * s, std::exp(x) * std::sin(y)}};
+  } else {
+    return Simd<T, 1>{std::expm1(in.value)};
   }
 }
 

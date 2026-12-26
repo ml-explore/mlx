@@ -140,8 +140,27 @@ struct Exp {
 
 struct Expm1 {
   template <typename T>
-  __device__ T operator()(T x) {
-    return cuda::std::expm1(x);
+  __device__ T operator()(T z) {
+    if constexpr (is_complex_v<T>) {
+      float x = z.real();
+      float y = z.imag();
+      if (y == 0) { // adding zero turns -0 into +0
+        return {expm1f(x) + 0.0f, y};
+      }
+      if (isinf(x)) {
+        if (x < 0) {
+          float zero = isfinite(y) ? 0.0f * sinf(y) : copysignf(0.0f, y);
+          return {-1.0f, zero};
+        }
+        if (!isfinite(y)) {
+          return {x, cuda::std::numeric_limits<float>::quiet_NaN()};
+        }
+      }
+      float s = sinf(0.5f * y);
+      return {expm1f(x) * cosf(y) - 2.0f * s * s, expf(x) * sinf(y)};
+    } else {
+      return cuda::std::expm1(x);
+    }
   }
 };
 
