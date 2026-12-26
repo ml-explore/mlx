@@ -922,10 +922,9 @@ array scaled_dot_product_attention(
       scores = concatenate({broadcast_to(sinks, bsx_shape, s), scores}, -1, s);
     }
     scores = softmax(scores, std::vector<int>{-1}, true, s);
-    scores = where(isnan(scores, s), array(0, scores.dtype()), scores, s);
-    if (has_visible_key) {
-      // Make sure scores are zero when all keys are masked out.
-      scores = where(*has_visible_key, scores, array(0, scores.dtype()), s);
+    if (has_arr_mask && inputs[3].dtype() != bool_) {
+      // Rows with all keys masked out by -inf are NaN after the softmax.
+      scores = where(isnan(scores, s), array(0, scores.dtype()), scores, s);
     }
     if (has_sinks) {
       // Slice off scores
@@ -935,6 +934,10 @@ array scaled_dot_product_attention(
       scores = slice(scores, std::move(start), std::move(stop), s);
     }
     auto out = matmul(scores, v, s);
+    if (has_visible_key) {
+      // Make sure the output is zero when all keys are masked out.
+      out = where(*has_visible_key, out, array(0, out.dtype()), s);
+    }
     if (n_repeats > 1) {
       out = flatten(out, 1, 2, s);
     }

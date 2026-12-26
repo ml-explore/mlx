@@ -2607,6 +2607,20 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                 self.assertTrue(mx.all(grads[0][..., 0, :] != 0))
                 self.assertTrue(mx.all(grads[0][..., 1, :] == 0))
 
+    def test_sdpa_gqa_masked_row(self):
+        # D=4 uses the unfused fallback. Only row 1 of head 2 should be zero.
+        mx.random.seed(0)
+        q = mx.random.normal((1, 4, 3, 4))
+        k = mx.random.normal((1, 2, 3, 4))
+        v = mx.random.normal((1, 2, 3, 4))
+        mask = mx.ones((1, 4, 3, 3), dtype=mx.bool_)
+        mask[:, 2, 1] = False
+
+        out = mx.fast.scaled_dot_product_attention(q, k, v, scale=0.5, mask=mask)
+        ref = mx.fast.scaled_dot_product_attention(q, k, v, scale=0.5)
+        ref[:, 2, 1] = 0
+        self.assertTrue(mx.allclose(out, ref, atol=1e-3, rtol=1e-3))
+
     @unittest.skipIf(not mx.metal.is_available(), "Metal kernel path only")
     def test_sdpa_two_pass_partial_range(self):
         if mx.default_device() != mx.gpu:
