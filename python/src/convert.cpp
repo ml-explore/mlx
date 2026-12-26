@@ -2,11 +2,14 @@
 
 #include <nanobind/stl/complex.h>
 #include <nanobind/stl/string.h>
+#include <nanobind/stl/tuple.h>
 
 #include <algorithm>
 #include <limits>
+#include <mutex>
 #include <sstream>
 #include <tuple>
+#include <vector>
 
 #include "python/src/convert.h"
 #include "python/src/utils.h"
@@ -14,6 +17,7 @@
 #include "mlx/allocator.h"
 #include "mlx/backend/common/utils.h"
 #include "mlx/backend/cuda/cuda.h"
+#include "mlx/backend/cuda/dlpack.h"
 #include "mlx/backend/metal/metal.h"
 #include "mlx/dtype_utils.h"
 #include "mlx/ops.h"
@@ -26,6 +30,59 @@ enum PyScalarT {
   pyfloat = 2,
   pycomplex = 3,
 };
+
+namespace {
+
+// Sources that CUDA workers dropped. Never freed, because workers can still run
+// during static destruction.
+auto& dropped_mutex = *new std::mutex;
+auto& dropped_sources = *new std::vector<nb::ndarray<nb::ro>>;
+
+int free_dropped_sources(void*) {
+  std::vector<nb::ndarray<nb::ro>> sources;
+  std::lock_guard lock(dropped_mutex);
+  sources.swap(dropped_sources);
+  return 0;
+}
+
+// Keeps the source of an import alive. A worker that takes the GIL can abort
+// when Python shuts down, so a thread that has the GIL frees the source later.
+struct ImportOwner {
+  nb::ndarray<nb::ro> source;
+
+  ~ImportOwner() {
+    if (source.is_valid() && !PyGILState_Check()) {
+      std::lock_guard lock(dropped_mutex);
+      dropped_sources.push_back(std::move(source));
+      Py_AddPendingCall(free_dropped_sources, nullptr);
+    }
+  }
+};
+
+// Holds the data of an exported CUDA array for its consumer.
+struct CudaExport {
+  std::shared_ptr<mx::array::Data> data;
+  int device;
+  bool default_stream;
+
+  static void release(void* ptr) noexcept {
+    std::unique_ptr<CudaExport> self(static_cast<CudaExport*>(ptr));
+    mx::cu::release_after_consumer(
+        std::move(self->data), self->device, self->default_stream);
+  }
+};
+
+bool is_cuda(int device_type) {
+  return device_type == nb::device::cuda::value ||
+      device_type == nb::device::cuda_managed::value;
+}
+
+// The stream that waits for the producer of a CUDA import.
+mx::Stream cuda_import_stream(int device_id) {
+  return mx::default_stream(mx::Device(mx::Device::gpu, device_id));
+}
+
+} // namespace
 
 int check_shape_dim(int64_t dim) {
   if (dim > std::numeric_limits<int>::max() ||
@@ -263,6 +320,79 @@ mx::array metal_nd_array_to_mlx(
   return out;
 }
 
+mx::array cuda_nd_array_to_mlx(
+    nb::ndarray<nb::ro> nd_array,
+    mx::Dtype src_dtype,
+    mx::Dtype dst_dtype,
+    bool copy) {
+  if (!mx::cu::is_available()) {
+    throw std::invalid_argument("CUDA DLPack import is not available.");
+  }
+  if (nd_array.itemsize() != mx::size_of(src_dtype)) {
+    throw std::invalid_argument(
+        "Cannot convert CUDA DLPack dtype to mlx dtype.");
+  }
+  auto shape = get_shape(nd_array);
+  auto [storage_size, strides, flags] = get_strided_layout(nd_array, shape);
+  // Pending calls do not run while the main thread is blocked.
+  free_dropped_sources(nullptr);
+  auto stream = cuda_import_stream(nd_array.device_id());
+  auto buffer = mx::cu::wrap_memory(
+      const_cast<void*>(nd_array.data()),
+      storage_size * mx::size_of(src_dtype),
+      nd_array.device_id(),
+      nd_array.device_type() == nb::device::cuda_managed::value);
+  mx::array out(shape, src_dtype, nullptr, {});
+  out.set_data(
+      mx::allocator::Data(
+          buffer,
+          [owner = ImportOwner{std::move(nd_array)}](mx::allocator::Buffer b) {
+            mx::allocator::release(b);
+          }),
+      storage_size,
+      std::move(strides),
+      flags);
+
+  mx::cu::set_ready_after(out, stream);
+
+  if (copy) {
+    auto result = mx::astype(out, dst_dtype, true, stream);
+    {
+      nb::gil_scoped_release nogil;
+      result.eval();
+    }
+    return result;
+  }
+  return out;
+}
+
+void wait_for_producer(const nb::ndarray<nb::ro>& nd_array) {
+  if (mx::cu::is_available() && is_cuda(nd_array.device_type())) {
+    nb::gil_scoped_release nogil;
+    mx::cu::wait_for_device(nd_array.device_id());
+  }
+}
+
+nb::ndarray<nb::ro> to_nd_array(nb::handle x) {
+  // nanobind does not pass a stream to __dlpack__, so a CUDA producer would not
+  // order its pending work before ours.
+  if (mx::cu::is_available() && nb::hasattr(x, "__dlpack_device__")) {
+    auto [device_type, device_id] =
+        nb::cast<std::tuple<int, int>>(x.attr("__dlpack_device__")());
+    if (is_cuda(device_type)) {
+      auto stream = mx::cu::native_stream(cuda_import_stream(device_id));
+      return nb::cast<nb::ndarray<nb::ro>>(
+          x.attr("__dlpack__")(nb::arg("stream") = stream));
+    }
+  }
+  nb::ndarray<nb::ro> nd_array;
+  if (!nb::try_cast(x, nd_array)) {
+    throw nb::type_error("Expected an object that supports DLPack.");
+  }
+  wait_for_producer(nd_array);
+  return nd_array;
+}
+
 mx::array nd_array_to_mlx(
     nb::ndarray<nb::ro> nd_array,
     std::optional<mx::Dtype> requested_dtype,
@@ -323,32 +453,45 @@ mx::array nd_array_to_mlx(
     }
     case nb::device::cuda::value:
     case nb::device::cuda_managed::value:
-      throw std::invalid_argument("[convert] CUDA import is not supported.");
+      return cuda_nd_array_to_mlx(
+          nd_array,
+          src_mlx_dtype,
+          dst_dtype,
+          copy.value_or(false) || dst_dtype != src_mlx_dtype);
     default:
       throw std::invalid_argument("[convert] Unsupported device.");
   }
 }
 
+std::tuple<int, int> mlx_dlpack_device(const mx::array& a) {
+  if (mx::metal::is_available()) {
+    return {nb::device::metal::value, 0};
+  } else if (mx::cu::is_available()) {
+    // Also report managed memory as CUDA, since most frameworks do not accept
+    // the managed device type.
+    return {nb::device::cuda::value, mx::cu::device_index(a)};
+  }
+  return {nb::device::cpu::value, 0};
+}
+
 template <typename... NDParams>
 nb::ndarray<NDParams...> mlx_to_nd_array(
     const mx::array& a,
-    std::optional<std::tuple<int, int>> dl_device) {
-  auto default_device = mx::metal::is_available()
-      ? std::tuple{nb::device::metal::value, 0}
-      : std::tuple{nb::device::cpu::value, 0};
-  auto [device_type, device_id] = dl_device.value_or(default_device);
+    std::optional<std::tuple<int, int>> dl_device,
+    bool default_stream = true) {
+  auto [device_type, device_id] = dl_device ? *dl_device : mlx_dlpack_device(a);
 
-  if (device_type == nb::device::cuda::value ||
-      device_type == nb::device::cuda_managed::value) {
-    throw nb::buffer_error("CUDA DLPack export is not supported.");
-  }
   if (device_type != nb::device::cpu::value &&
-      device_type != nb::device::metal::value) {
+      device_type != nb::device::metal::value &&
+      device_type != nb::device::cuda::value) {
     throw nb::buffer_error(
         "Cannot export mlx array to requested DLPack device.");
   }
   if (device_type == nb::device::metal::value && !mx::metal::is_available()) {
     throw nb::buffer_error("Metal DLPack export is not available.");
+  }
+  if (device_type == nb::device::cuda::value && !mx::cu::is_available()) {
+    throw nb::buffer_error("CUDA DLPack export is not available.");
   }
 
   auto arr = a;
@@ -358,12 +501,23 @@ nb::ndarray<NDParams...> mlx_to_nd_array(
     nb::gil_scoped_release nogil;
     arr.eval();
   }
-  data = device_type == nb::device::cpu::value ? arr.buffer().raw_ptr()
-                                               : arr.buffer().ptr();
+  nb::object owner;
+  if (device_type == nb::device::cuda::value) {
+    if (device_id != mx::cu::device_index(arr)) {
+      throw nb::buffer_error("Cannot export mlx array to another CUDA device.");
+    }
+    data = mx::cu::share_memory(arr);
+    owner = nb::capsule(
+        new CudaExport{arr.data_shared_ptr(), device_id, default_stream},
+        CudaExport::release);
+  } else {
+    data = device_type == nb::device::cpu::value ? arr.buffer().raw_ptr()
+                                                 : arr.buffer().ptr();
+    owner = nb::cast(arr);
+  }
   byte_offset = arr.offset();
 
   std::vector<size_t> shape(arr.shape().begin(), arr.shape().end());
-  auto owner = nb::cast(arr);
   return nb::ndarray<NDParams...>(
       data,
       arr.ndim(),
@@ -387,11 +541,15 @@ nb::ndarray<nb::numpy> mlx_to_np_array(const mx::array& a) {
 nb::ndarray<> mlx_to_dlpack(
     const mx::array& a,
     bool force_copy,
-    std::optional<std::tuple<int, int>> dl_device) {
+    std::optional<std::tuple<int, int>> dl_device,
+    nb::handle stream) {
+  // None and 1 are the default CUDA stream.
+  bool default_stream = stream.is_none() || stream.equal(nb::int_(1));
   if (force_copy) {
-    return mlx_to_nd_array<>(mx::astype(a, a.dtype(), true), dl_device);
+    return mlx_to_nd_array<>(
+        mx::astype(a, a.dtype(), true), dl_device, default_stream);
   }
-  return mlx_to_nd_array<>(a, dl_device);
+  return mlx_to_nd_array<>(a, dl_device, default_stream);
 }
 
 nb::object to_scalar(mx::array& a) {
@@ -725,10 +883,10 @@ mx::array create_array(
     // Nanobind does not recognize bfloat16 numpy array:
     // https://github.com/wjakob/nanobind/discussions/560
     if (nb::hasattr(v, "dtype") && v.attr("dtype").equal(nb::str("bfloat16"))) {
-      nd = nb::cast<ContigArray>(v.attr("view")("uint16"));
+      nd = to_nd_array(v.attr("view")("uint16"));
       nb_dtype = nb::dtype<mx::bfloat16_t>();
     } else {
-      nd = nb::cast<ContigArray>(v);
+      nd = to_nd_array(v);
     }
     return nd_array_to_mlx(nd, t, nb_dtype, copy);
   }

@@ -126,9 +126,8 @@ CudaBuffer* SmallSizePool::malloc() {
   Block* b = next_free_;
   uint64_t i = next_free_ - buffer_;
   next_free_ = next_free_->next;
-  b->buf.data = static_cast<char*>(data_) + i * small_block_size;
-  b->buf.size = small_block_size;
-  b->buf.device = -1;
+  b->buf = CudaBuffer{
+      static_cast<char*>(data_) + i * small_block_size, small_block_size, -1};
   return &b->buf;
 }
 
@@ -261,6 +260,10 @@ void CudaAllocator::free(Buffer buffer) {
     delete buf;
     return;
   }
+  buf->shared = false;
+  if (buf->original) {
+    free(Buffer{std::exchange(buf->original, nullptr)});
+  }
 
 #ifndef NDEBUG
   untrack_allocation(buf->data);
@@ -283,6 +286,20 @@ size_t CudaAllocator::size(Buffer buffer) const {
   return buf->size;
 }
 
+void CudaAllocator::release(Buffer buffer) {
+  auto* buf = static_cast<CudaBuffer*>(buffer.ptr());
+  if (!buf) {
+    return;
+  }
+  if (buf->original) {
+    // Only the memory from the move to unified memory is ours.
+    delete std::exchange(buf->original, nullptr);
+    free(buffer);
+  } else {
+    delete buf;
+  }
+}
+
 void CudaAllocator::move_to_unified_memory(
     CudaBuffer& buf,
     cudaStream_t stream) {
@@ -294,14 +311,23 @@ void CudaAllocator::move_to_unified_memory(
       supports_managed_memory() ? cudaMemcpyDefault : cudaMemcpyDeviceToHost;
   if (stream && mem_pools_[buf.device]) {
     CHECK_CUDA_ERROR(cudaMemcpyAsync(data, buf.data, buf.size, kind, stream));
-    cuda_free_async(buf.data, buf.device, stream);
   } else {
     CHECK_CUDA_ERROR(cudaMemcpy(data, buf.data, buf.size, kind));
-    cuda_free_async(buf.data, buf.device);
   }
+  if (buf.shared) {
+    buf.original = new CudaBuffer{buf.data, buf.size, buf.device};
+    std::lock_guard lock(mutex_);
+    active_memory_ += buf.size;
+    peak_memory_ = std::max(active_memory_, peak_memory_);
 #ifndef NDEBUG
-  swap_allocation(buf.data, data);
+    track_allocation(data, buf.size);
 #endif
+  } else {
+    cuda_free_async(buf.data, buf.device, stream);
+#ifndef NDEBUG
+    swap_allocation(buf.data, data);
+#endif
+  }
   buf.data = data;
   buf.device = -1;
 }

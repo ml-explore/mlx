@@ -43,6 +43,12 @@ struct ArrayLike {
   nb::object obj;
 };
 
+// Import a DLPack or buffer object, ordered after its pending CUDA work.
+nb::ndarray<nb::ro> to_nd_array(nb::handle x);
+
+// Wait for the pending CUDA work of an array that nanobind imported.
+void wait_for_producer(const nb::ndarray<nb::ro>& nd_array);
+
 mx::array nd_array_to_mlx(
     nb::ndarray<nb::ro> nd_array,
     std::optional<mx::Dtype> mx_dtype,
@@ -53,7 +59,11 @@ nb::ndarray<nb::numpy> mlx_to_np_array(const mx::array& a);
 nb::ndarray<> mlx_to_dlpack(
     const mx::array& a,
     bool force_copy,
-    std::optional<std::tuple<int, int>> dl_device);
+    std::optional<std::tuple<int, int>> dl_device,
+    nb::handle stream);
+
+// The DLPack device type and index that an array reports.
+std::tuple<int, int> mlx_dlpack_device(const mx::array& a);
 
 nb::object to_scalar(mx::array& a);
 

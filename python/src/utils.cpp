@@ -45,6 +45,7 @@ mx::array to_array(
   } else if (auto pv = std::get_if<mx::array>(&v); pv) {
     return *pv;
   } else if (auto pv = std::get_if<nb::ndarray<nb::ro>>(&v); pv) {
+    wait_for_producer(*pv);
     return nd_array_to_mlx(*pv, dtype);
   } else {
     return to_array_with_accessor(std::get<ArrayLike>(v).obj);

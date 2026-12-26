@@ -4,6 +4,7 @@
 #include "mlx/mlx.h"
 
 #include "mlx/backend/cuda/allocator.h"
+#include "mlx/backend/cuda/dlpack.h"
 
 #ifdef _WIN32
 #include "mlx/backend/cuda/wddm.h"
@@ -11,9 +12,12 @@
 
 #include <cuda_runtime.h>
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <memory>
+#include <thread>
 #include <vector>
 
 using namespace mlx::core;
@@ -144,4 +148,52 @@ TEST_CASE("test eval after cuda error") {
   auto a = ones({4}, float32, s);
   CHECK_NOTHROW(eval(a));
   CHECK(array_equal(a, ones({4})).item<bool>());
+}
+
+TEST_CASE("test shared cuda memory") {
+  int n = 1 << 14;
+  int* ptr;
+  REQUIRE_EQ(cudaMalloc(&ptr, n * sizeof(int)), cudaSuccess);
+  std::vector<int> values(n, 3);
+  REQUIRE_EQ(
+      cudaMemcpy(ptr, values.data(), n * sizeof(int), cudaMemcpyHostToDevice),
+      cudaSuccess);
+
+  // Worker threads free the memory, so wait for them.
+  auto is_freed = [active = get_active_memory()]() {
+    for (int i = 0; i < 1000 && get_active_memory() > active; ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    return get_active_memory() <= active;
+  };
+
+  // Memory of another framework survives a host read and a release.
+  {
+    array x(
+        allocator::Data(
+            cu::wrap_memory(ptr, n * sizeof(int), 0, false),
+            [](allocator::Buffer b) { allocator::release(b); }),
+        {n},
+        int32);
+    CHECK_FALSE(x.is_donatable());
+    CHECK(array_equal(x + 1, full({n}, 4), Device::gpu).item<bool>());
+    CHECK_EQ(x.data<int>()[n - 1], 3);
+    CHECK_EQ(residency(ptr), cudaMemoryTypeDevice);
+  }
+  CHECK(is_freed());
+  CHECK_EQ(cudaFree(ptr), cudaSuccess);
+
+  // Exported memory stays valid after a host read until its release.
+  auto y = std::make_unique<array>(full({n}, 5, Device::gpu));
+  y->eval();
+  auto* shared = cu::share_memory(*y);
+  auto data = y->data_shared_ptr();
+  CHECK_EQ(y->data<int>()[0], 5);
+  y.reset();
+  int value = 0;
+  CHECK_EQ(cudaMemcpy(&value, shared, 4, cudaMemcpyDefault), cudaSuccess);
+  CHECK_EQ(value, 5);
+
+  cu::release_after_consumer(std::move(data), 0, true);
+  CHECK(is_freed());
 }
