@@ -3955,6 +3955,59 @@ class TestQuantized(mlx_tests.MLXTestCase):
             check("fp8", 640, 131, mx.bfloat16)
             check("fp8", 384, 129, mx.bfloat16, gather=True)
 
+    def test_affine_qmm_tile_edges(self):
+        mx.random.seed(0)
+        all_bits = (1, 2, 3, 4, 5, 6, 8)[mx.cuda.is_available() :]
+        dtypes = (mx.float32, mx.float16, mx.bfloat16)
+
+        def check(M, N, groups, bits, gs, dtype):
+            K = groups * gs
+            with self.subTest(M=M, N=N, K=K, gs=gs, bits=bits, dtype=dtype):
+                # Keep the inputs and oracle independent of the GPU kernels.
+                with mx.stream(mx.cpu):
+                    x = mx.random.randint(-1, 2, (M + 1, K)).astype(dtype)[1:]
+                    w = mx.random.normal((N + 1, K)).astype(dtype)
+                    wq = mx.quantize(w, gs, bits)[0][1:]
+                    # Dyadic weights keep the dot products exact in float32.
+                    s = mx.random.randint(1, 3, (N, groups)).astype(dtype) * 2.0**-bits
+                    b = -s * (1 << (bits - 1))
+                    ref = mx.dequantize(wq, s, b, gs, bits).astype(mx.float32)
+                    expected = (x.astype(mx.float32) @ ref.T).astype(dtype)
+                out = mx.quantized_matmul(x, wq, s, b, True, gs, bits)
+                self.assertTrue(mx.array_equal(out, expected, stream=mx.cpu))
+
+        # Cover full and partial row tiles without splitting K.
+        shapes = ((33, 5120, 3), (64, 5120, 1), (511, 1536, 3), (512, 1568, 1))
+        for i, config in enumerate(product(all_bits, (32, 64, 128), dtypes)):
+            check(*shapes[i % len(shapes)], *config)
+        for M in (32, 65, 96, 129):
+            check(M, 1536, 1, 4, 64, mx.float16)
+        for M in (128, 513):
+            check(M, 1537, 1, 4, 64, mx.float16)
+        # Seven groups also avoid split-K on a smaller grid.
+        for groups in (1, 7):
+            check(33, 1568, groups, 4, 64, mx.bfloat16)
+
+    def test_affine_qmm_tile_vjp(self):
+        mx.random.seed(0)
+        atol = 1e-3 if mx.cuda.is_available() or mx.default_device() == mx.gpu else 1e-4
+        with mx.stream(mx.cpu):
+            # Keep both the inputs and the output cotangents exact in TF32.
+            wq = mx.quantize(mx.random.normal((5120, 64)), 64, 4)[0]
+            s = mx.full((5120, 1), 1 / 256)
+            packed = (wq, s, -8 * s)
+            ref = mx.dequantize(*packed, 64, 4)
+
+        def loss(x):
+            return mx.square(mx.quantized_matmul(x, *packed)).sum()
+
+        for M in (33, 64, 65):
+            with mx.stream(mx.cpu):
+                x = mx.random.randint(-1, 2, (M + 1, 64)).astype(mx.float32)[1:]
+                expected = 2 * (x @ ref.T) @ ref
+            grad = mx.grad(loss)(x)
+            self.assertTrue(mx.allclose(grad, expected, atol=atol, stream=mx.cpu))
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()

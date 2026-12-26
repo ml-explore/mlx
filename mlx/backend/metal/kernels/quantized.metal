@@ -32,9 +32,9 @@
 // affine_gather_qmm_n
 ///////////////////////////////////////////////////////////////////////////////
 
-#define instantiate_qmm(name, type, group_size, bits, aligned_n, batched) \
+#define instantiate_qmm_tile(name, type, group_size, bits, aligned_n, batched, bm) \
   instantiate_kernel( \
-      #name "_" #type "_gs_" #group_size "_b_" #bits "_hgs_0_alN_" #aligned_n "_batch_" #batched "_bm_32_bn_32", \
+      #name "_" #type "_gs_" #group_size "_b_" #bits "_hgs_0_alN_" #aligned_n "_batch_" #batched "_bm_" #bm "_bn_32", \
       name,       \
       type,       \
       group_size, \
@@ -42,9 +42,12 @@
       false,      \
       aligned_n,  \
       batched,    \
-      32,         \
+      bm,         \
       32,         \
       32)
+
+#define instantiate_qmm(name, type, group_size, bits, aligned_n, batched) \
+  instantiate_qmm_tile(name, type, group_size, bits, aligned_n, batched, 32)
 
 #define instantiate_qmm_aligned(name, type, group_size, bits) \
   instantiate_qmm(name, type, group_size, bits, 0, 0)         \
@@ -57,7 +60,7 @@
 #define instantiate_qmm_aligned_batched(name, type, group_size, bits) \
   instantiate_qmm(name, type, group_size, bits, 0, 0)                 \
   instantiate_qmm(name, type, group_size, bits, 0, 1)                 \
-  instantiate_qmm(name, type, group_size, bits, 1, 0)                 \
+  instantiate_qmm_tile(name, type, group_size, bits, 1, 0, 64)        \
   instantiate_qmm(name, type, group_size, bits, 1, 1)
 
 #define instantiate_qmm_all(type, group_size, bits) \
