@@ -2089,6 +2089,44 @@ class TestCompile(mlx_tests.MLXTestCase):
             self.assertEqual(buf.getvalue().count("Sin"), 1)
             self.assertTrue(mx.allclose(out, fn(x)))
 
+    def test_compile_simplify_leaf_noop_output(self):
+        x = mx.ones((16,))
+
+        # Returning a leaf no-op (e.g. stop_gradient) should not leave a
+        # dangling parent that breaks recompute or blocks fusion.
+        def loss_and_extra(x):
+            h = mx.sin(x)
+            return mx.sum(mx.cos(h)), mx.stop_gradient(h)
+
+        def step(x):
+            (loss, extra), g = mx.value_and_grad(loss_and_extra)(x)
+            return loss, extra, g
+
+        expected = step(x)
+        with mx.config.scoped_update(MLX_COMPILE_RECOMPUTE=1):
+            out = mx.compile(step)(x)
+        for a, b in zip(out, expected):
+            self.assertTrue(mx.allclose(a, b, atol=1e-5))
+
+        def fn(x):
+            h = mx.sin(x)
+            return mx.stop_gradient(h), mx.cos(h)
+
+        out = mx.compile(fn)(x)
+        buf = io.StringIO()
+        mx.export_to_dot(buf, *out)
+        self.assertEqual(buf.getvalue().count("Compiled"), 1)
+        for a, b in zip(out, fn(x)):
+            self.assertTrue(mx.allclose(a, b))
+
+        # Returning only a chained leaf no-op empties the input's parent list.
+        def only_noop(x):
+            h = mx.sin(x)
+            return mx.stop_gradient(mx.stop_gradient(h))
+
+        out = mx.compile(only_noop)(x)
+        self.assertTrue(mx.allclose(out, only_noop(x)))
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()
