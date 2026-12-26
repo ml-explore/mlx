@@ -53,6 +53,24 @@ void write_raw_safetensors(
   out.write(data.data(), data.size());
 }
 
+TEST_CASE("test safetensors JSON key scope") {
+  auto path = get_temp_file("test_json_key_scope.safetensors");
+  const std::string descriptor =
+      R"({"dtype":"U8","shape":[1],"data_offsets":[0,1]})";
+  const std::string field = R"("a":)" + descriptor;
+  for (const auto& header :
+       {"{" + field + "," + field + "}",
+        "{" + field + R"(,"\u0061":)" + descriptor + "}",
+        "{" + field + R"(,"__metadata__":{"x":"1","x":"2"}})"}) {
+    write_raw_safetensors(path, header, {7});
+    CHECK_THROWS_WITH_AS(
+        load_safetensors(path),
+        "[load_safetensors] Duplicate JSON key in header",
+        std::runtime_error);
+  }
+  std::filesystem::remove(path);
+}
+
 TEST_CASE("test safetensors file boundary validation") {
   // Test that loading a safetensors file where data_offsets extend beyond the
   // actual file size throws an error instead of reading out-of-bounds memory.

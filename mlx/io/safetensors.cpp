@@ -2,9 +2,11 @@
 
 #include <json.hpp>
 #include <algorithm>
+#include <map>
 #include <memory>
 #include <sstream>
 #include <stack>
+#include <stdexcept>
 
 #include "mlx/backend/cuda/cuda.h"
 #include "mlx/io.h"
@@ -108,6 +110,23 @@ Dtype dtype_from_safetensor_str(std::string_view str) {
   }
 }
 
+namespace {
+
+// The parser calls operator[] once per decoded key in each object.
+template <class Key, class Value, class... Args>
+struct HeaderObject : std::map<Key, Value, Args...> {
+  Value& operator[](const Key& key) {
+    auto [it, inserted] = this->try_emplace(key);
+    if (!inserted) {
+      throw std::runtime_error(
+          "[load_safetensors] Duplicate JSON key in header");
+    }
+    return it->second;
+  }
+};
+
+} // namespace
+
 /** Load array from reader in safetensor format */
 SafetensorsLoad load_safetensors(
     std::shared_ptr<io::Reader> in_stream,
@@ -149,7 +168,8 @@ SafetensorsLoad load_safetensors(
   }
   auto rawJson = std::make_unique<char[]>(jsonHeaderLength);
   in_stream->read(rawJson.get(), jsonHeaderLength);
-  auto metadata = json::parse(rawJson.get(), rawJson.get() + jsonHeaderLength);
+  auto metadata = nlohmann::basic_json<HeaderObject>::parse(
+      rawJson.get(), rawJson.get() + jsonHeaderLength);
   // Should always be an object on the top-level
   if (!metadata.is_object()) {
     std::ostringstream msg;
