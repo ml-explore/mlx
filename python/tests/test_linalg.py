@@ -1670,6 +1670,23 @@ class TestLinalg(mlx_tests.MLXTestCase):
         with self.assertRaises(ValueError):
             mx.linalg.slogdet(mx.eye(4).astype(mx.complex64), stream=mx.cpu)
 
+    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
+    def test_det_slogdet_metal(self):
+        rng = np.random.default_rng(42)
+        with mx.stream(mx.gpu):
+            for n in (0, 1, 2, 3, 4, 17):
+                with self.subTest(n=n):
+                    a = rng.standard_normal((3, n, n), dtype=np.float32)
+                    a[0] = 0
+                    x = mx.array(a).swapaxes(-1, -2)
+                    x = mx.broadcast_to(x, (2,) + x.shape)
+                    ref = np.asarray(x)
+                    assert_allclose(mx.linalg.det(x), np.linalg.det(ref), rtol=1e-5)
+                    sign, logabs = mx.linalg.slogdet(x)
+                    sign_np, logabs_np = np.linalg.slogdet(ref)
+                    np.testing.assert_array_equal(sign, sign_np)
+                    assert_allclose(logabs, logabs_np, atol=1e-5)
+
     def test_diagonal(self):
         a = mx.arange(24).reshape(2, 3, 4)
         for offset in (0, 1, -1, 5, -5):

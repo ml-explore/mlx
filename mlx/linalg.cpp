@@ -852,7 +852,9 @@ void validate_det(
     const array& a,
     const StreamOrDevice& stream,
     const std::string& fname) {
-  check_cpu_stream(stream, fname);
+  if (!metal::is_available()) {
+    check_cpu_stream(stream, fname);
+  }
   if (issubdtype(a.dtype(), complexfloating)) {
     throw std::invalid_argument(fname + " Complex inputs are not supported.");
   }
