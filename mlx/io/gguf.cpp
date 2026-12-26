@@ -379,16 +379,64 @@ void check_metadata_value_in_file(
   throw std::runtime_error("[load_gguf] Received unexpected type.");
 }
 
+void check_header_in_file(const gguf_ctx* ctx, uint64_t off, uint64_t len) {
+  if (off > ctx->size || len > ctx->size - off) {
+    throw std::runtime_error(
+        "[load_gguf] Header extends past the end of the file."
+        " Perhaps an incomplete download or corrupt file?");
+  }
+}
+
+// Metadata keys and tensor headers both start with a length-prefixed name
+// followed by a uint32. Returns the offset of that uint32.
+uint64_t check_name_in_file(const gguf_ctx* ctx, uint64_t off) {
+  check_header_in_file(ctx, off, sizeof(uint64_t));
+  auto len = load_unaligned<uint64_t>(ctx->data + off);
+  off += sizeof(uint64_t);
+  check_header_in_file(ctx, off, len);
+  check_header_in_file(ctx, off + len, sizeof(uint32_t));
+  return off + len;
+}
+
 std::unordered_map<std::string, GGUFMetaData> load_metadata(gguf_ctx* ctx) {
   std::unordered_map<std::string, GGUFMetaData> metadata;
   gguf_key key;
-  while (gguf_get_key(ctx, &key)) {
-    check_metadata_value_in_file(ctx, key.type, key.val);
+  while (ctx->left_kv > 0) {
+    // Check the value first, gguf_get_key reads the one of general.alignment.
+    auto type = ctx->data + check_name_in_file(ctx, ctx->off);
+    check_metadata_value_in_file(
+        ctx,
+        load_unaligned<uint32_t>(type),
+        reinterpret_cast<const gguf_value*>(type + sizeof(uint32_t)));
+    gguf_get_key(ctx, &key);
     std::string key_name = std::string(key.name, key.namelen);
     auto& val = metadata.insert({key_name, GGUFMetaData{}}).first->second;
     set_mx_value_from_gguf(ctx, key.type, key.val, val);
   }
   return metadata;
+}
+
+// The first call to gguf_get_tensor walks all the tensor headers, so they have
+// to be checked before it.
+void check_tensor_headers(const gguf_ctx* ctx) {
+  if (ctx->alignment == 0) {
+    throw std::runtime_error("[load_gguf] general.alignment cannot be 0.");
+  }
+  auto off = ctx->off;
+  for (uint64_t i = 0; i < ctx->left_tensors; i++) {
+    off = check_name_in_file(ctx, off);
+    auto ndim = load_unaligned<uint32_t>(ctx->data + off);
+    off += sizeof(uint32_t) + ndim * sizeof(uint64_t);
+    // The type and the data offset follow the dimensions.
+    check_header_in_file(ctx, off, sizeof(uint32_t) + sizeof(uint64_t));
+    auto type = load_unaligned<uint32_t>(ctx->data + off);
+    // Q4_2 and Q4_3 were removed and have a block size of 0 in gguflib.
+    if (type == 4 || type == 5) {
+      throw std::runtime_error(
+          "[load_gguf] Q4_2 and Q4_3 tensors are not supported.");
+    }
+    off += sizeof(uint32_t) + sizeof(uint64_t);
+  }
 }
 
 void check_tensor_in_file(const gguf_ctx* ctx, const gguf_tensor& tensor) {
@@ -416,6 +464,7 @@ std::unordered_map<std::string, array> load_arrays(gguf_ctx* ctx, Stream s) {
     }
   };
 
+  check_tensor_headers(ctx);
   while (gguf_get_tensor(ctx, &tensor)) {
     check_tensor_in_file(ctx, tensor);
     if (tensor.type == GGUF_TYPE_Q4_0 || tensor.type == GGUF_TYPE_Q4_1 ||

@@ -480,6 +480,39 @@ TEST_CASE("test gguf metadata value validation") {
   }
 }
 
+TEST_CASE("test gguf header validation") {
+  std::string file_path = get_temp_file("test_gguf_header.gguf");
+
+  SUBCASE("key name extends past the end of the file") {
+    write_raw_gguf_metadata(file_path, 1, std::vector<char>(8, 0x7f));
+  }
+
+  SUBCASE("tensor name extends past the end of the file") {
+    write_raw_gguf_dims(file_path, {1}, 0, 4);
+    std::fstream f(file_path, std::ios::binary | std::ios::in | std::ios::out);
+    f.seekp(24); // tensor name length
+    f.write("\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f", 8);
+  }
+
+  SUBCASE("tensor dimensions extend past the end of the file") {
+    write_raw_gguf_dims(file_path, {1}, 0, 4);
+    std::fstream f(file_path, std::ios::binary | std::ios::in | std::ios::out);
+    f.seekp(40); // number of dimensions
+    f.write("\x7f\x7f\x7f\x7f", 4);
+  }
+
+  SUBCASE("alignment of zero") {
+    save_gguf(
+        file_path, {{"w", array({1.0f})}}, {{"general.alignment", array(0u)}});
+  }
+
+  SUBCASE("removed tensor type") {
+    write_raw_gguf_dims(file_path, {32}, 4, 0); // Q4_2
+  }
+
+  CHECK_THROWS_AS(load_gguf(file_path), std::runtime_error);
+}
+
 TEST_CASE("test gguf metadata at unaligned offsets") {
   std::string file_path = get_temp_file("test_unaligned_metadata.gguf");
   std::unordered_map<std::string, array> weights = {{"w", array({1.0f, 2.0f})}};
