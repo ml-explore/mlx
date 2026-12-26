@@ -1,6 +1,8 @@
 // Copyright © 2024 Apple Inc.
 #include "mlx/export.h"
+#include <concepts>
 #include <map>
+#include <type_traits>
 #include "mlx/compile_impl.h"
 #include "mlx/fast_primitives.h"
 #include "mlx/graph_utils.h"
@@ -717,6 +719,9 @@ FunctionExporter::FunctionExporter(
 
 void FunctionExporter::close() {
   closed = true;
+  if (os.is_open()) {
+    os.close();
+  }
 };
 
 void FunctionExporter::export_with_callback(
@@ -956,13 +961,45 @@ FunctionExporter exporter(
   return FunctionExporter{file, fun, shapeless, metadata};
 }
 
+namespace {
+
+template <typename F, typename... Inputs>
+concept ExportableFunction = std::invocable<const F&, const Inputs&...> &&
+    std::same_as<std::invoke_result_t<const F&, const Inputs&...>,
+                 std::vector<array>>;
+
+static_assert(
+    ExportableFunction<std::function<std::vector<array>(const Args&)>, Args>);
+static_assert(!ExportableFunction<int, Args>);
+static_assert(!ExportableFunction<std::nullptr_t, Args>);
+static_assert(!ExportableFunction<
+              std::function<std::vector<array>(const Kwargs&)>,
+              Args>);
+
+template <typename F, typename... Inputs>
+  requires ExportableFunction<F, Inputs...>
+void export_to_file(
+    const std::string& file,
+    const F& fun,
+    bool shapeless,
+    const std::string& metadata,
+    const Inputs&... inputs) {
+  io::write_and_replace(file, [&](const std::string& path) {
+    auto e = exporter(path, fun, shapeless, metadata);
+    e(inputs...);
+    e.close();
+  });
+}
+
+} // namespace
+
 void export_function(
     const std::string& file,
     const std::function<std::vector<array>(const Args&)>& fun,
     const Args& args,
     bool shapeless /* = false */,
     const std::string& metadata /* = "" */) {
-  exporter(file, fun, shapeless, metadata)(args);
+  export_to_file(file, fun, shapeless, metadata, args);
 }
 
 void export_function(
@@ -971,7 +1008,7 @@ void export_function(
     const Kwargs& kwargs,
     bool shapeless /* = false */,
     const std::string& metadata /* = "" */) {
-  exporter(file, fun, shapeless, metadata)(kwargs);
+  export_to_file(file, fun, shapeless, metadata, kwargs);
 }
 
 void export_function(
@@ -981,7 +1018,7 @@ void export_function(
     const Kwargs& kwargs,
     bool shapeless /* = false */,
     const std::string& metadata /* = "" */) {
-  exporter(file, fun, shapeless, metadata)(args, kwargs);
+  export_to_file(file, fun, shapeless, metadata, args, kwargs);
 }
 
 FunctionExporter exporter(

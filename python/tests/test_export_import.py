@@ -1,9 +1,13 @@
 # Copyright © 2024 Apple Inc.
 
+import errno
 import gc
 import json
 import os
+import subprocess
+import sys
 import tempfile
+import textwrap
 import unittest
 
 import mlx.core as mx
@@ -902,6 +906,49 @@ class TestExportImport(mlx_tests.MLXTestCase):
 
         with self.assertRaises(ValueError):
             mx.export_function(lambda x: None, fun, x, metadata=metadata)
+
+    @unittest.skipIf(sys.platform == "win32", "Needs the resource module")
+    def test_export_write_error(self):
+        code = textwrap.dedent(
+            """
+            import resource, signal, sys
+            import mlx.core as mx
+
+            y = mx.arange(4096, dtype=mx.float32)
+            mx.eval(y)
+            signal.signal(signal.SIGXFSZ, signal.SIG_IGN)
+            resource.setrlimit(resource.RLIMIT_FSIZE, (4096, 4096))
+            try:
+                mx.export_function(sys.argv[1], lambda x: x + y, mx.array(1.0))
+            except RuntimeError as e:
+                print(e)
+                sys.exit(0)
+            sys.exit(1)
+            """
+        )
+
+        def run(path):
+            result = subprocess.run(
+                [sys.executable, "-c", code, path],
+                capture_output=True,
+                text=True,
+                timeout=60,
+            )
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertIn(os.path.basename(path), result.stdout)
+            self.assertIn(os.strerror(errno.EFBIG), result.stdout)
+            files = os.listdir(self.test_dir)
+            self.assertFalse(any(".mlxfn.tmp" in f for f in files), files)
+
+        path = os.path.join(self.test_dir, "write_error.mlxfn")
+        run(path)
+        self.assertFalse(os.path.exists(path))
+
+        with open(path, "wb") as f:
+            f.write(b"old")
+        run(path)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), b"old")
 
 
 if __name__ == "__main__":
