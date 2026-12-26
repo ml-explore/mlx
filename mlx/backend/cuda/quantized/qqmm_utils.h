@@ -5,6 +5,8 @@
 #include "mlx/array.h"
 #include "mlx/backend/cuda/device.h"
 
+#include <optional>
+
 namespace mlx::core {
 
 // Compute padded dimensions for tiled layout
@@ -50,13 +52,11 @@ inline array pad_and_swizzle_scales(
   return scale_tiled;
 }
 
-// Compute alpha = tensor_amax_x * tensor_amax_w / (448 * 6)^2
-// Allocate beta zero on device as well
 void compute_qqmm_pointers(
     array& alpha_out,
     array& beta_out,
-    const array& tensor_amax_x,
-    const array& tensor_amax_w,
+    const std::optional<array>& tensor_amax_x,
+    const std::optional<array>& tensor_amax_w,
     cu::CommandEncoder& enc);
 
 } // namespace mlx::core

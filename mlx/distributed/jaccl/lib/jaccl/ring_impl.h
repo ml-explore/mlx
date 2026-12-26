@@ -2,12 +2,17 @@
 
 #pragma once
 
+#include <atomic>
+#include <cstring>
 #include <span>
 
 #include "jaccl/rdma.h"
 #include "jaccl/threadpool.h"
 
 constexpr int RING_MAX_CONNS = 4;
+constexpr int RING_RECV_BUFFERS = 6;
+constexpr size_t RING_PER_QP_MIN_BYTES = 2 * 1024 * 1024;
+constexpr size_t RING_PER_QP_3W_MIN_BYTES = 8 * 1024 * 1024;
 
 namespace jaccl {
 
@@ -50,32 +55,6 @@ class RingImpl {
 
   RingImpl() : rank_(0), size_(1), n_conns_(0), pool_(nullptr) {}
 
-  // Copy the received chunk into the output. Used by the all gather passes.
-  struct CopyOp {
-    template <typename T>
-    inline void operator()(const T* recv, const T*, T* out, int64_t n) const {
-      std::copy(recv, recv + std::max<int64_t>(0, n), out);
-    }
-  };
-
-  // Reduce the received chunk with this rank's own input for the chunk. When
-  // in place (input aliases output) we use the fast two argument kernel;
-  // otherwise the fused out of place kernel seeds the output from the input.
-  template <typename ReduceOp, bool INPLACE>
-  struct ReduceRecvOp {
-    ReduceOp reduce_op;
-    template <typename T>
-    inline void operator()(const T* recv, const T* base, T* out, int64_t n)
-        const {
-      n = std::max<int64_t>(0, n);
-      if constexpr (INPLACE) {
-        reduce_op(recv, out, n);
-      } else {
-        reduce_op(base, recv, out, n);
-      }
-    }
-  };
-
   template <int MAX_DIR, typename T, typename ReduceOp>
   void all_reduce(
       const T* in_ptr,
@@ -84,183 +63,163 @@ class RingImpl {
       int n_wires,
       ReduceOp reduce_op) {
     int64_t chunk_size = (size + size_ - 1) / size_;
-    int64_t size_per_wire =
+    int64_t per_wire =
         (chunk_size + (MAX_DIR * n_wires) - 1) / (MAX_DIR * n_wires);
-
-    // Split the reduce scatter + all gather across the available wires. Each
-    // wire handles a contiguous slice of each chunk in every direction.
-    dispatch_wires(pool_, n_wires, [&](int lw) {
-      all_reduce_wire<MAX_DIR>(
-          in_ptr,
-          out_ptr,
-          size,
-          chunk_size,
-          size_per_wire,
-          n_wires,
-          lw,
-          reduce_op);
-    });
-  }
-
-  // Perform the ring all reduce (reduce scatter followed by all gather) for a
-  // single wire lw.
-  //
-  // Every chunk of chunk_size elements is divided into MAX_DIR directional
-  // regions and each region is further split into n_wires contiguous slices of
-  // size_per_wire elements. This function is responsible for slice lw in every
-  // direction and only touches left_[lw] / right_[lw] and the buffers that
-  // belong to wire lw, so several wires can run concurrently.
-  template <int MAX_DIR, typename T, typename ReduceOp>
-  void all_reduce_wire(
-      const T* in_ptr,
-      T* out_ptr,
-      int64_t size,
-      int64_t chunk_size,
-      int64_t size_per_wire,
-      int n_wires,
-      int lw,
-      ReduceOp reduce_op) {
-    // This wire's slice within the chunk: [wire_offset, wire_end). Clamp to the
-    // per wire end (not the whole region) so the last frame can't spill into
-    // the next wire's slice when size_per_wire is not a multiple of N.
-    int64_t wire_offset[MAX_DIR];
-    int64_t wire_end[MAX_DIR];
     int64_t send_offset[MAX_DIR];
     int64_t recv_offset[MAX_DIR];
     for (int lr = 0; lr < MAX_DIR; lr++) {
-      wire_offset[lr] = lr * n_wires * size_per_wire +
-          static_cast<int64_t>(lw) * size_per_wire;
-      int64_t region_end =
-          std::min(chunk_size, (lr + 1) * n_wires * size_per_wire);
-      wire_end[lr] = std::min(region_end, wire_offset[lr] + size_per_wire);
       send_offset[lr] = rank_ * chunk_size;
     }
     recv_offset[0] = ((rank_ + size_ - 1) % size_) * chunk_size;
     if constexpr (MAX_DIR == 2) {
       recv_offset[1] = ((rank_ + 1) % size_) * chunk_size;
+      if (use_per_qp(n_wires, static_cast<size_t>(size) * sizeof(T))) {
+        RingWireSync syncs[RING_MAX_CONNS];
+        dispatch_wires(pool_, 2 * n_wires, [&](int tid) {
+          int lw = tid / 2, side = tid % 2;
+          int64_t wo[2], we[2];
+          wire_bounds<2>(lw, n_wires, chunk_size, per_wire, wo, we);
+          ring_stream_qp<T>(
+              lw,
+              side,
+              syncs[lw],
+              size,
+              chunk_size,
+              size_ * chunk_size,
+              per_wire,
+              wo,
+              we,
+              send_offset,
+              recv_offset,
+              in_ptr,
+              out_ptr,
+              size_ - 1,
+              2 * (size_ - 1),
+              reduce_op);
+        });
+        return;
+      }
     }
 
-    // First reduce scatter, then all gather. The offsets carry over from the
-    // reduce scatter into the all gather. Pick the in place vs out of place
-    // reduction kernel once so the hot loop stays branch free.
-    if (in_ptr == out_ptr) {
-      ring_pass<MAX_DIR, T>(
+    dispatch_wires(pool_, n_wires, [&](int lw) {
+      int64_t wo[MAX_DIR], we[MAX_DIR];
+      wire_bounds<MAX_DIR>(lw, n_wires, chunk_size, per_wire, wo, we);
+      ring_stream<MAX_DIR, T>(
           lw,
           size,
           chunk_size,
           size_ * chunk_size,
-          size_per_wire,
-          wire_offset,
-          wire_end,
+          per_wire,
+          wo,
+          we,
           send_offset,
           recv_offset,
           in_ptr,
           out_ptr,
-          ReduceRecvOp<ReduceOp, true>{reduce_op});
-    } else {
-      ring_pass<MAX_DIR, T>(
-          lw,
-          size,
-          chunk_size,
-          size_ * chunk_size,
-          size_per_wire,
-          wire_offset,
-          wire_end,
-          send_offset,
-          recv_offset,
-          in_ptr,
-          out_ptr,
-          ReduceRecvOp<ReduceOp, false>{reduce_op});
-    }
-    ring_pass<MAX_DIR, T>(
-        lw,
-        size,
-        chunk_size,
-        size_ * chunk_size,
-        size_per_wire,
-        wire_offset,
-        wire_end,
-        send_offset,
-        recv_offset,
-        out_ptr,
-        out_ptr,
-        CopyOp{});
+          size_ - 1,
+          2 * (size_ - 1),
+          reduce_op);
+    });
   }
 
   void
   all_gather(const char* in_ptr, char* out_ptr, int64_t n_bytes, int n_wires) {
-    // Copy our data to the appropriate place
-    std::memcpy(out_ptr + rank_ * n_bytes, in_ptr, n_bytes);
-
-    // Split the all gather across the available wires. Each wire handles a
-    // contiguous slice of every rank's data in both directions.
-    size_t n_bytes_per_wire = (n_bytes + (2 * n_wires) - 1) / (2 * n_wires);
-    dispatch_wires(pool_, n_wires, [&](int lw) {
-      all_gather_wire(
-          out_ptr,
-          n_bytes,
-          static_cast<int64_t>(n_bytes_per_wire),
-          n_wires,
-          lw);
-    });
-  }
-
-  // Perform the ring all gather for a single wire lw.
-  //
-  // The wire is responsible for the contiguous slice
-  //   [lw * n_bytes_per_wire, (lw + 1) * n_bytes_per_wire)
-  // of every rank's n_bytes region, sent in the left direction (lr == 0), and
-  // the mirrored slice sent in the right direction (lr == 1).
-  //
-  // This function only ever touches left_[lw] / right_[lw] and the buffers that
-  // belong to wire lw so several wires can run concurrently.
-  void all_gather_wire(
-      char* out_ptr,
-      int64_t n_bytes,
-      int64_t n_bytes_per_wire,
-      int n_wires,
-      int lw) {
-    // Each rank's region is divided into 2 directional halves, each split
-    // into n_wires contiguous slices - mirroring all_reduce_wire. Without
-    // the lr term both directions cover the same lower-half slice and the
-    // upper half of every peer's region is never transferred.
-    int64_t wire_offset[2];
-    int64_t wire_end[2];
-    for (int lr = 0; lr < 2; lr++) {
-      wire_offset[lr] = lr * n_wires * n_bytes_per_wire +
-          static_cast<int64_t>(lw) * n_bytes_per_wire;
-      int64_t region_end =
-          std::min(n_bytes, (lr + 1) * n_wires * n_bytes_per_wire);
-      wire_end[lr] = std::min(region_end, wire_offset[lr] + n_bytes_per_wire);
-    }
+    int64_t per_wire = (n_bytes + (2 * n_wires) - 1) / (2 * n_wires);
     int64_t send_offset[2] = {rank_ * n_bytes, rank_ * n_bytes};
     int64_t recv_offset[2] = {
         ((rank_ + size_ - 1) % size_) * n_bytes,
         ((rank_ + 1) % size_) * n_bytes};
+    char* our_data = out_ptr + rank_ * n_bytes;
 
-    ring_pass<2, char>(
-        lw,
-        n_bytes * size_,
-        n_bytes,
-        n_bytes * size_,
-        n_bytes_per_wire,
-        wire_offset,
-        wire_end,
-        send_offset,
-        recv_offset,
-        out_ptr,
-        out_ptr,
-        CopyOp{});
+    if (use_per_qp(n_wires, static_cast<size_t>(n_bytes) * size_)) {
+      RingWireSync syncs[RING_MAX_CONNS];
+      dispatch_wires(pool_, 2 * n_wires, [&](int tid) {
+        int lw = tid / 2, side = tid % 2;
+        int64_t wo[2], we[2];
+        wire_bounds<2>(lw, n_wires, n_bytes, per_wire, wo, we);
+        int64_t copy_pos = (in_ptr == our_data) ? we[side] : wo[side];
+        auto idle_copy = [&]() {
+          if (copy_pos < we[side]) {
+            int64_t len = std::min<int64_t>(64 * 1024, we[side] - copy_pos);
+            std::memcpy(our_data + copy_pos, in_ptr + copy_pos, len);
+            copy_pos += len;
+          }
+        };
+        ring_stream_qp<char>(
+            lw,
+            side,
+            syncs[lw],
+            n_bytes * size_,
+            n_bytes,
+            n_bytes * size_,
+            per_wire,
+            wo,
+            we,
+            send_offset,
+            recv_offset,
+            in_ptr,
+            out_ptr,
+            /*phase1_k=*/0,
+            size_ - 1,
+            NoReduceOp{},
+            /*in_is_local=*/true,
+            /*out_is_local=*/false,
+            idle_copy);
+        if (copy_pos < we[side]) {
+          std::memcpy(
+              our_data + copy_pos, in_ptr + copy_pos, we[side] - copy_pos);
+        }
+      });
+      return;
+    }
+
+    dispatch_wires(pool_, n_wires, [&](int lw) {
+      int64_t wo[2], we[2];
+      wire_bounds<2>(lw, n_wires, n_bytes, per_wire, wo, we);
+      int64_t copy_pos[2] = {wo[0], wo[1]};
+      if (in_ptr == our_data) {
+        copy_pos[0] = we[0];
+        copy_pos[1] = we[1];
+      }
+      auto idle_copy = [&]() {
+        for (int lr = 0; lr < 2; lr++) {
+          if (copy_pos[lr] < we[lr]) {
+            int64_t len = std::min<int64_t>(64 * 1024, we[lr] - copy_pos[lr]);
+            std::memcpy(our_data + copy_pos[lr], in_ptr + copy_pos[lr], len);
+            copy_pos[lr] += len;
+            return;
+          }
+        }
+      };
+      ring_stream<2, char>(
+          lw,
+          n_bytes * size_,
+          n_bytes,
+          n_bytes * size_,
+          per_wire,
+          wo,
+          we,
+          send_offset,
+          recv_offset,
+          in_ptr,
+          out_ptr,
+          /*phase1_k=*/0,
+          size_ - 1,
+          NoReduceOp{},
+          /*in_is_local=*/true,
+          /*out_is_local=*/false,
+          idle_copy);
+      for (int lr = 0; lr < 2; lr++) {
+        if (copy_pos[lr] < we[lr]) {
+          std::memcpy(
+              our_data + copy_pos[lr],
+              in_ptr + copy_pos[lr],
+              we[lr] - copy_pos[lr]);
+        }
+      }
+    });
   }
 
-  // Standalone ring reduce scatter.
-  //
-  // The input holds size_ contiguous chunks of `chunk = size / size_` elements
-  // (size is guaranteed divisible by size_ for a sum_scatter). Rank r produces
-  // the full reduction of chunk r in out_ptr (chunk elements). Compared to the
-  // reduce scatter phase embedded in the ring all_reduce this converges every
-  // rank on its *own* chunk index so it can be exposed directly, and it writes
-  // straight into the chunk sized output using it as the rolling accumulator.
   template <typename T, typename ReduceOp>
   void reduce_scatter(
       const T* in_ptr,
@@ -269,340 +228,631 @@ class RingImpl {
       int n_wires,
       ReduceOp reduce_op) {
     int64_t chunk = size / size_;
-    // Two directional regions, each split across the wires.
-    int64_t size_per_wire = (chunk + (2 * n_wires) - 1) / (2 * n_wires);
+    int64_t per_wire = (chunk + (2 * n_wires) - 1) / (2 * n_wires);
+    int64_t send_offset[2] = {
+        ((rank_ - 1 + size_) % size_) * chunk, ((rank_ + 1) % size_) * chunk};
+    int64_t recv_offset[2] = {
+        ((rank_ - 2 + 2 * size_) % size_) * chunk,
+        ((rank_ + 2) % size_) * chunk};
+
+    if (use_per_qp(n_wires, static_cast<size_t>(size) * sizeof(T))) {
+      RingWireSync syncs[RING_MAX_CONNS];
+      dispatch_wires(pool_, 2 * n_wires, [&](int tid) {
+        int lw = tid / 2, side = tid % 2;
+        int64_t wo[2], we[2];
+        wire_bounds<2>(lw, n_wires, chunk, per_wire, wo, we);
+        ring_stream_qp<T>(
+            lw,
+            side,
+            syncs[lw],
+            size,
+            chunk,
+            static_cast<int64_t>(size_) * chunk,
+            per_wire,
+            wo,
+            we,
+            send_offset,
+            recv_offset,
+            in_ptr,
+            out_ptr,
+            size_ - 1,
+            size_ - 1,
+            reduce_op,
+            /*in_is_local=*/false,
+            /*out_is_local=*/true);
+      });
+      return;
+    }
 
     dispatch_wires(pool_, n_wires, [&](int lw) {
-      reduce_scatter_wire<T>(
-          in_ptr, out_ptr, chunk, size_per_wire, n_wires, lw, reduce_op);
+      int64_t wo[2], we[2];
+      wire_bounds<2>(lw, n_wires, chunk, per_wire, wo, we);
+      ring_stream<2, T>(
+          lw,
+          size,
+          chunk,
+          static_cast<int64_t>(size_) * chunk,
+          per_wire,
+          wo,
+          we,
+          send_offset,
+          recv_offset,
+          in_ptr,
+          out_ptr,
+          size_ - 1,
+          size_ - 1,
+          reduce_op,
+          /*in_is_local=*/false,
+          /*out_is_local=*/true);
     });
-  }
-
-  // Perform the dual direction ring reduce scatter for a single wire lw.
-  //
-  // The output chunk is divided into 2 directional regions and each region is
-  // split into n_wires contiguous slices of size_per_wire elements. Direction 0
-  // flows left (send right / recv left), direction 1 flows right. Both
-  // directions converge on chunk rank_, so together they fill the whole output
-  // chunk. This wire owns slice lw of every region and only touches
-  // left_[lw] / right_[lw].
-  //
-  // The rolling partial for each direction lives in the chunk sized output
-  // itself: every step sends the partial produced by the previous step and the
-  // recv writes the next partial into the same location. To avoid clobbering a
-  // partial that is still being staged for sending, a recv slice is only
-  // reduced into the output once the matching send slice has been staged (i.e.
-  // recv_count[lr] < send_count[lr]).
-  template <typename T, typename ReduceOp>
-  void reduce_scatter_wire(
-      const T* in_ptr,
-      T* out_ptr,
-      int64_t chunk,
-      int64_t size_per_wire,
-      int n_wires,
-      int lw,
-      ReduceOp reduce_op) {
-    constexpr int MAX_DIR = 2;
-    constexpr int PIPELINE = 2;
-    constexpr int WC_NUM = PIPELINE * 2 * MAX_DIR;
-
-    auto [sz, buffer_bytes] =
-        buffer_size_from_message(size_per_wire * sizeof(T));
-    int64_t N = buffer_bytes / sizeof(T);
-    int64_t total = static_cast<int64_t>(size_) * chunk;
-
-    // This wire's slice within the chunk: [wire_offset, wire_end). Clamp to the
-    // per wire end (not the whole region) so the last frame can't spill into
-    // the next wire's slice when size_per_wire is not a multiple of N.
-    int64_t wire_offset[MAX_DIR];
-    int64_t wire_end[MAX_DIR];
-    for (int lr = 0; lr < MAX_DIR; lr++) {
-      wire_offset[lr] = lr * n_wires * size_per_wire +
-          static_cast<int64_t>(lw) * size_per_wire;
-      int64_t region_end = std::min(chunk, (lr + 1) * n_wires * size_per_wire);
-      wire_end[lr] = std::min(region_end, wire_offset[lr] + size_per_wire);
-    }
-
-    // Input windows (count space, chunk aligned). Both directions converge on
-    // chunk rank_ (verified: rank r finishes chunk r). Direction 0 flows left
-    // and rotates backward; direction 1 flows right and rotates forward.
-    int64_t in_send_offset[MAX_DIR];
-    int64_t in_recv_offset[MAX_DIR];
-    in_send_offset[0] = ((rank_ - 1 + size_) % size_) * chunk;
-    in_recv_offset[0] = ((rank_ - 2 + 2 * size_) % size_) * chunk;
-    in_send_offset[1] = ((rank_ + 1) % size_) * chunk;
-    in_recv_offset[1] = ((rank_ + 2) % size_) * chunk;
-
-    int64_t n_steps = (size_per_wire + N - 1) / N;
-
-    int in_flight = 0;
-    int send_count[MAX_DIR] = {0};
-    int recv_count[MAX_DIR] = {0};
-    // Recv completions that arrived before their matching send slice was staged
-    // are deferred until the send catches up so we never overwrite a partial
-    // that is still being read for sending.
-    int deferred_recv[MAX_DIR] = {0};
-
-    // Apply as many deferred recv slices for direction lr as are now unblocked
-    // by staged sends. Recv completions arrive in FIFO order per queue pair, so
-    // recv slice recv_count[lr] lives in pipeline buffer recv_count[lr] %
-    // PIPELINE.
-    auto drain_deferred = [&](int lr) {
-      while (deferred_recv[lr] > 0 && recv_count[lr] < send_count[lr]) {
-        int slice = recv_count[lr];
-        int b = slice % PIPELINE;
-        int64_t offset = wire_offset[lr] + static_cast<int64_t>(slice) * N;
-        int64_t n = std::min(N, wire_end[lr] - offset);
-        reduce_op(
-            recv_buffer(sz, b, lr, lw).template begin<T>(),
-            in_ptr + in_recv_offset[lr] + offset,
-            out_ptr + offset,
-            std::max<int64_t>(0, n));
-        recv_count[lr]++;
-        deferred_recv[lr]--;
-        if (recv_count[lr] + (PIPELINE - 1) < n_steps) {
-          recv_from(sz, b, lr, lw);
-          in_flight++;
-        }
-      }
-    };
-
-    for (int k = 0; k < size_ - 1; k++) {
-      // Step 0 forwards this rank's own input; later steps forward the partial
-      // accumulated in the output by the previous step.
-      const T* send_base = (k == 0) ? in_ptr : out_ptr;
-      // For step 0 the send window is in the input (count space); for later
-      // steps the partial lives at wire_offset in the chunk sized output.
-      int64_t send_base_offset[MAX_DIR];
-      for (int lr = 0; lr < MAX_DIR; lr++) {
-        send_base_offset[lr] = (k == 0) ? in_send_offset[lr] : 0;
-      }
-
-      // Prefill the pipeline
-      int buff = 0;
-      while (buff < n_steps && buff < PIPELINE) {
-        for (int lr = 0; lr < MAX_DIR; lr++) {
-          recv_from(sz, buff, lr, lw);
-        }
-        for (int lr = 0; lr < MAX_DIR; lr++) {
-          int64_t offset = wire_offset[lr] + send_count[lr] * N;
-          std::copy(
-              send_base + send_base_offset[lr] + offset,
-              send_base + send_base_offset[lr] +
-                  std::max(offset, std::min(offset + N, wire_end[lr])),
-              send_buffer(sz, buff, lr, lw).template begin<T>());
-          send_count[lr]++;
-          send_to(sz, buff, lr, lw);
-        }
-
-        buff++;
-        in_flight += 2 * MAX_DIR;
-      }
-
-      // Main loop
-      while (in_flight > 0) {
-        ibv_wc wc[WC_NUM];
-        int n = poll_wire(lw, WC_NUM, wc);
-        for (int i = 0; i < n; i++) {
-          int work_type = wc[i].wr_id >> 16;
-          int buff = (wc[i].wr_id >> 8) & 0xff;
-          int lr = wc[i].wr_id & 0xff;
-
-          in_flight--;
-
-          if (work_type == SEND_WR) {
-            if (send_count[lr] < n_steps) {
-              int64_t offset = wire_offset[lr] + send_count[lr] * N;
-              std::copy(
-                  send_base + send_base_offset[lr] + offset,
-                  send_base + send_base_offset[lr] +
-                      std::max(offset, std::min(offset + N, wire_end[lr])),
-                  send_buffer(sz, buff, lr, lw).template begin<T>());
-              send_count[lr]++;
-              send_to(sz, buff, lr, lw);
-              in_flight++;
-            }
-            // A newly staged send may unblock deferred recvs.
-            drain_deferred(lr);
-          }
-
-          else if (work_type == RECV_WR) {
-            // Only reduce into the output once the matching send slice has been
-            // staged; otherwise defer until send_count catches up.
-            deferred_recv[lr]++;
-            drain_deferred(lr);
-          }
-        }
-      }
-
-      // Advance the input windows around the ring for the next step and reset
-      // the per step counters.
-      in_send_offset[0] = (in_send_offset[0] + total - chunk) % total;
-      in_recv_offset[0] = (in_recv_offset[0] + total - chunk) % total;
-      in_send_offset[1] = (in_send_offset[1] + chunk) % total;
-      in_recv_offset[1] = (in_recv_offset[1] + chunk) % total;
-      for (int lr = 0; lr < MAX_DIR; lr++) {
-        send_count[lr] = recv_count[lr] = 0;
-        deferred_recv[lr] = 0;
-      }
-    }
-  }
-
-  // Run size_ - 1 pipelined ring steps for a single wire in every direction.
-  //
-  // At every step each direction sends its current slice to a neighbor and
-  // receives the neighbor's slice, which recv_op either reduces or copies into
-  // out_ptr. After each step the send and recv windows rotate around the ring
-  // (direction 0 backward, direction 1 forward). This is the shared engine
-  // behind both all reduce passes and all gather.
-  //
-  // The first step sends from in_ptr, later steps from out_ptr; this lets the
-  // all reduce seed its output without an up front copy. Callers that stage
-  // into out_ptr (both all gather paths) pass out_ptr for in_ptr. wire_offset
-  // is this wire's element offset within a chunk, wire_end the end of its
-  // slice. send_offset and recv_offset are the starting windows, updated in
-  // place so callers can chain passes. stride is the elements a window moves
-  // per step and total is the wrap around modulus.
-  template <int MAX_DIR, typename T, typename RecvOp>
-  inline void ring_pass(
-      int lw,
-      int64_t size,
-      int64_t stride,
-      int64_t total,
-      int64_t size_per_wire,
-      const int64_t (&wire_offset)[MAX_DIR],
-      const int64_t (&wire_end)[MAX_DIR],
-      int64_t (&send_offset)[MAX_DIR],
-      int64_t (&recv_offset)[MAX_DIR],
-      const T* in_ptr,
-      T* out_ptr,
-      RecvOp recv_op) {
-    constexpr int PIPELINE = 2;
-    constexpr int WC_NUM = PIPELINE * 2 * MAX_DIR;
-    auto [sz, buffer_bytes] =
-        buffer_size_from_message(size_per_wire * sizeof(T));
-    int64_t N = buffer_bytes / sizeof(T);
-    int64_t n_steps = (size_per_wire + N - 1) / N;
-
-    int in_flight = 0;
-    int64_t send_limits[MAX_DIR];
-    int64_t recv_limits[MAX_DIR];
-    int send_count[MAX_DIR] = {0};
-    int recv_count[MAX_DIR] = {0};
-    auto set_limits = [&]() {
-      for (int lr = 0; lr < MAX_DIR; lr++) {
-        send_limits[lr] = std::min(
-            wire_end[lr], std::max<int64_t>(0, size - send_offset[lr]));
-        recv_limits[lr] = std::min(
-            wire_end[lr], std::max<int64_t>(0, size - recv_offset[lr]));
-      }
-    };
-    set_limits();
-
-    for (int k = 0; k < size_ - 1; k++) {
-      // Step 0 sends this rank's own input; later steps send the accumulated
-      // partial from out_ptr.
-      const T* send_base = (k == 0) ? in_ptr : out_ptr;
-
-      // Prefill the pipeline
-      int buff = 0;
-      while (buff < n_steps && buff < PIPELINE) {
-        for (int lr = 0; lr < MAX_DIR; lr++) {
-          recv_from(sz, buff, lr, lw);
-        }
-        for (int lr = 0; lr < MAX_DIR; lr++) {
-          int64_t offset = wire_offset[lr] + send_count[lr] * N;
-          std::copy(
-              send_base + send_offset[lr] + offset,
-              send_base + send_offset[lr] +
-                  std::max(offset, std::min(offset + N, send_limits[lr])),
-              send_buffer(sz, buff, lr, lw).template begin<T>());
-          send_count[lr]++;
-          send_to(sz, buff, lr, lw);
-        }
-
-        buff++;
-        in_flight += 2 * MAX_DIR;
-      }
-
-      // Main loop
-      //
-      // Keep going until we have no longer data in flight.
-      while (in_flight > 0) {
-        ibv_wc wc[WC_NUM];
-        int n = poll_wire(lw, WC_NUM, wc);
-        for (int i = 0; i < n; i++) {
-          int work_type = wc[i].wr_id >> 16;
-          int buff = (wc[i].wr_id >> 8) & 0xff;
-          int lr = wc[i].wr_id & 0xff;
-
-          in_flight--;
-
-          if (work_type == SEND_WR && send_count[lr] < n_steps) {
-            int64_t offset = wire_offset[lr] + send_count[lr] * N;
-            std::copy(
-                send_base + send_offset[lr] + offset,
-                send_base + send_offset[lr] +
-                    std::max(offset, std::min(offset + N, send_limits[lr])),
-                send_buffer(sz, buff, lr, lw).template begin<T>());
-            send_to(sz, buff, lr, lw);
-            in_flight++;
-            send_count[lr]++;
-          }
-
-          else if (work_type == RECV_WR) {
-            int64_t offset = wire_offset[lr] + recv_count[lr] * N;
-            // The base operand is this rank's own input for the chunk; the all
-            // gather passes copy and ignore it.
-            recv_op(
-                recv_buffer(sz, buff, lr, lw).template begin<T>(),
-                in_ptr + recv_offset[lr] + offset,
-                out_ptr + recv_offset[lr] + offset,
-                std::min(N, recv_limits[lr] - offset));
-            recv_count[lr]++;
-            if (recv_count[lr] + (PIPELINE - 1) < n_steps) {
-              recv_from(sz, buff, lr, lw);
-              in_flight++;
-            }
-          }
-        }
-      }
-
-      // Rotate the windows around the ring for the next step.
-      send_offset[0] = (send_offset[0] + total - stride) % total;
-      recv_offset[0] = (recv_offset[0] + total - stride) % total;
-      if constexpr (MAX_DIR == 2) {
-        send_offset[1] = (send_offset[1] + stride) % total;
-        recv_offset[1] = (recv_offset[1] + stride) % total;
-      }
-      set_limits();
-      for (int lr = 0; lr < MAX_DIR; lr++) {
-        send_count[lr] = recv_count[lr] = 0;
-      }
-    }
   }
 
   void send(const char* in_ptr, int64_t n_bytes, int dst, int n_wires) {
     int left = (rank_ + size_ - 1) % size_;
-
-    // In the case that size_ == 2 then left == right so we bias send towards
-    // left and recv towards right so that the selections will be correct for
-    // the 2 node case.
+    // When size_ == 2, left == right; bias send to left and recv to right.
     int dir = dst == left;
-
     int64_t bytes_per_wire = (n_bytes + n_wires - 1) / n_wires;
-
-    // Split the send across the available wires. Each wire handles the
-    // contiguous slice [lw * bytes_per_wire, (lw + 1) * bytes_per_wire).
     dispatch_wires(pool_, n_wires, [&](int lw) {
       send_wire(in_ptr, n_bytes, dir, bytes_per_wire, lw);
     });
   }
 
-  // Perform a point-to-point send for a single wire lw.
-  //
-  // Only touches the connection and buffers of wire lw so several wires can run
-  // concurrently.
+  void recv(char* out_ptr, int64_t n_bytes, int src, int n_wires) {
+    int right = (rank_ + 1) % size_;
+    // When size_ == 2, left == right; bias send to left and recv to right.
+    int dir = src == right;
+    int64_t bytes_per_wire = (n_bytes + n_wires - 1) / n_wires;
+    dispatch_wires(pool_, n_wires, [&](int lw) {
+      recv_wire(out_ptr, n_bytes, dir, bytes_per_wire, lw);
+    });
+  }
+
+ private:
+  struct NoReduceOp {
+    template <typename T>
+    void operator()(const T*, T*, int64_t) const {}
+    template <typename T>
+    void operator()(const T*, const T*, T*, int64_t) const {}
+  };
+
+  struct NoIdleOp {
+    void operator()() const {}
+  };
+
+  template <typename Item>
+  struct alignas(64) SpscQueue {
+    static constexpr int CAP = 8;
+    Item buf[CAP];
+    alignas(64) std::atomic<uint32_t> head{0};
+    alignas(64) std::atomic<uint32_t> tail{0};
+
+    void push(const Item& item) {
+      uint32_t t = tail.load(std::memory_order_relaxed);
+      buf[t & (CAP - 1)] = item;
+      tail.store(t + 1, std::memory_order_release);
+    }
+    bool try_pop(Item& item) {
+      uint32_t h = head.load(std::memory_order_relaxed);
+      if (h == tail.load(std::memory_order_acquire)) {
+        return false;
+      }
+      item = buf[h & (CAP - 1)];
+      head.store(h + 1, std::memory_order_release);
+      return true;
+    }
+  };
+
+  struct alignas(64) RingWireSync {
+    SpscQueue<int> fwd_q[2];
+    SpscQueue<int> ret_q[2];
+  };
+
+  // Shared tiled ring cursor iterating (tile t, hop k, slice s).
+  struct RingCursor {
+    int lr{0};
+    int total_k{0};
+    int64_t wire_offset{0};
+    int64_t wire_end{0};
+    int64_t dir_steps{0};
+    int64_t dir_tiles{0};
+    int64_t N{0};
+    int64_t size{0};
+    int64_t stride{0};
+    int64_t total{0};
+    int64_t base{0};
+
+    int64_t t{0};
+    int k{0};
+    int64_t s{0};
+    int64_t off{0};
+    int64_t lim{0};
+    int64_t end_s{0};
+
+    void init(
+        int dir,
+        int tk,
+        int64_t wo,
+        int64_t we,
+        int64_t chunk_elems,
+        int64_t sz,
+        int64_t st,
+        int64_t tot,
+        int64_t b) {
+      lr = dir;
+      total_k = tk;
+      wire_offset = wo;
+      wire_end = we;
+      N = chunk_elems;
+      size = sz;
+      stride = st;
+      total = tot;
+      base = b;
+      int64_t len = std::max<int64_t>(0, we - wo);
+      dir_steps = (len + N - 1) / N;
+      dir_tiles = (dir_steps + 3) / 4;
+      seek_valid();
+    }
+
+    bool done() const {
+      return t >= dir_tiles;
+    }
+
+    int64_t elem_offset() const {
+      return wire_offset + s * N;
+    }
+
+    int64_t elems() const {
+      return std::min(N, lim - elem_offset());
+    }
+
+    void seek_valid() {
+      while (t < dir_tiles) {
+        int64_t shift = (static_cast<int64_t>(k) * stride) % total;
+        off = lr == 0 ? (base + total - shift) % total : (base + shift) % total;
+        int64_t s0 = (t * dir_steps) / dir_tiles;
+        int64_t s1 = ((t + 1) * dir_steps) / dir_tiles;
+        int64_t start_off = wire_offset + s0 * N;
+        int64_t tile_end = std::min(wire_end, wire_offset + s1 * N);
+        lim = std::min(tile_end, std::max<int64_t>(0, size - off));
+        int64_t slices = (std::max<int64_t>(0, lim - start_off) + N - 1) / N;
+        s = s0;
+        end_s = s0 + slices;
+        if (s < end_s) {
+          return;
+        }
+        if (++k >= total_k) {
+          k = 0;
+          t++;
+        }
+      }
+    }
+
+    void advance() {
+      if (++s < end_s) {
+        return;
+      }
+      if (++k >= total_k) {
+        k = 0;
+        t++;
+      }
+      seek_valid();
+    }
+  };
+
+  bool use_per_qp(int n_wires, size_t total_bytes) const {
+    size_t min_bytes =
+        n_wires >= 3 ? RING_PER_QP_3W_MIN_BYTES : RING_PER_QP_MIN_BYTES;
+    return pool_ && pool_->size() >= static_cast<size_t>(2 * n_wires - 1) &&
+        total_bytes >= min_bytes;
+  }
+
+  template <int MAX_DIR>
+  static void wire_bounds(
+      int lw,
+      int n_wires,
+      int64_t chunk,
+      int64_t per_wire,
+      int64_t (&offset)[MAX_DIR],
+      int64_t (&end)[MAX_DIR]) {
+    for (int lr = 0; lr < MAX_DIR; lr++) {
+      offset[lr] =
+          lr * n_wires * per_wire + static_cast<int64_t>(lw) * per_wire;
+      int64_t region_end = std::min(chunk, (lr + 1) * n_wires * per_wire);
+      end[lr] = std::min(region_end, offset[lr] + per_wire);
+    }
+  }
+
+  // Process a completed recv slice in-place. Returns true if the buffer was
+  // handed to push_fwd() for zero-copy forwarding on the next hop.
+  template <typename T, typename ReduceOp, typename PushFwd>
+  bool handle_recv_slice(
+      int sz,
+      int buff,
+      int lr,
+      int lw,
+      const RingCursor& rd,
+      const T* in_ptr,
+      T* out_ptr,
+      int phase1_k,
+      int total_k,
+      ReduceOp& reduce_op,
+      bool out_is_local,
+      PushFwd&& push_fwd) {
+    int64_t offset = rd.elem_offset();
+    int64_t elems = rd.elems();
+    T* rbuf = recv_buffer(sz, buff, lr, lw).template begin<T>();
+    T* dst = out_is_local ? (out_ptr + offset) : (out_ptr + rd.off + offset);
+    const T* in_src = in_ptr + rd.off + offset;
+    bool forward = rd.k < total_k - 1;
+    if (rd.k < phase1_k) {
+      if (!forward) {
+        if (in_src == dst) {
+          reduce_op(rbuf, dst, elems);
+        } else {
+          reduce_op(in_src, rbuf, dst, elems);
+        }
+      } else {
+        reduce_op(in_src, rbuf, elems);
+        push_fwd(buff);
+        if (rd.k == phase1_k - 1) {
+          std::copy(rbuf, rbuf + elems, dst);
+        }
+      }
+    } else {
+      if (forward) {
+        push_fwd(buff);
+      }
+      std::copy(rbuf, rbuf + elems, dst);
+    }
+    return forward;
+  }
+
+  // Single-thread-per-wire cut-through engine for all_reduce, all_gather, and
+  // reduce_scatter. Hop 0 sends from send_buffer; hops k >= 1 forward
+  // recv_buffer zero-copy.
+  template <
+      int MAX_DIR,
+      typename T,
+      typename ReduceOp,
+      typename IdleOp = NoIdleOp>
+  inline void ring_stream(
+      int lw,
+      int64_t size,
+      int64_t stride,
+      int64_t total,
+      int64_t per_wire,
+      const int64_t (&wire_offset)[MAX_DIR],
+      const int64_t (&wire_end)[MAX_DIR],
+      const int64_t (&init_send_offset)[MAX_DIR],
+      const int64_t (&init_recv_offset)[MAX_DIR],
+      const T* in_ptr,
+      T* out_ptr,
+      int phase1_k,
+      int total_k,
+      ReduceOp reduce_op,
+      bool in_is_local = false,
+      bool out_is_local = false,
+      IdleOp idle_op = NoIdleOp{}) {
+    constexpr int SEND_PIPE = 2;
+    constexpr int WC_NUM = (SEND_PIPE + RING_RECV_BUFFERS) * MAX_DIR;
+
+    auto [sz, buffer_bytes] = buffer_size_from_message(per_wire * sizeof(T));
+    int64_t N = buffer_bytes / sizeof(T);
+
+    RingCursor send_cur[MAX_DIR], recv_post_cur[MAX_DIR],
+        recv_done_cur[MAX_DIR];
+    int free_send_buf[MAX_DIR][SEND_PIPE];
+    int free_send_head[MAX_DIR] = {0}, free_send_cnt[MAX_DIR] = {0};
+    int fwd_q[MAX_DIR][8];
+    int fwd_head[MAX_DIR] = {0}, fwd_cnt[MAX_DIR] = {0};
+    int fwd_in_flight[MAX_DIR] = {0};
+    int64_t max_steps = 0;
+
+    for (int lr = 0; lr < MAX_DIR; lr++) {
+      send_cur[lr].init(
+          lr,
+          total_k,
+          wire_offset[lr],
+          wire_end[lr],
+          N,
+          size,
+          stride,
+          total,
+          init_send_offset[lr]);
+      recv_post_cur[lr].init(
+          lr,
+          total_k,
+          wire_offset[lr],
+          wire_end[lr],
+          N,
+          size,
+          stride,
+          total,
+          init_recv_offset[lr]);
+      recv_done_cur[lr] = recv_post_cur[lr];
+      max_steps = std::max(max_steps, recv_post_cur[lr].dir_steps);
+      for (int b = 0; b < SEND_PIPE; b++) {
+        free_send_buf[lr][b] = b;
+      }
+      free_send_cnt[lr] = SEND_PIPE;
+    }
+
+    int recv_pipe = (max_steps <= 1) ? 2 : RING_RECV_BUFFERS;
+    int in_flight = 0;
+
+    auto repost_recv = [&](int lr, int b) {
+      if (!recv_post_cur[lr].done()) {
+        recv_from(sz, b, lr, lw, recv_post_cur[lr].elems() * sizeof(T));
+        in_flight++;
+        recv_post_cur[lr].advance();
+      }
+    };
+
+    auto try_post_sends = [&](int lr) {
+      auto& sc = send_cur[lr];
+      while (!sc.done()) {
+        int64_t offset = sc.elem_offset();
+        int64_t elems = sc.elems();
+        if (sc.k == 0) {
+          if (free_send_cnt[lr] == 0) {
+            break;
+          }
+          int sb = free_send_buf[lr][free_send_head[lr]];
+          free_send_head[lr] = (free_send_head[lr] + 1) % SEND_PIPE;
+          free_send_cnt[lr]--;
+          const T* src =
+              in_is_local ? (in_ptr + offset) : (in_ptr + sc.off + offset);
+          std::copy(
+              src,
+              src + elems,
+              send_buffer(sz, sb, lr, lw).template begin<T>());
+          send_to(sz, sb, lr, lw, elems * sizeof(T));
+          in_flight++;
+        } else {
+          if (fwd_in_flight[lr] >= SEND_PIPE || fwd_cnt[lr] == 0) {
+            break;
+          }
+          int rb = fwd_q[lr][fwd_head[lr]];
+          fwd_head[lr] = (fwd_head[lr] + 1) & 7;
+          fwd_cnt[lr]--;
+          forward_send_to(sz, rb, lr, lw, elems * sizeof(T));
+          fwd_in_flight[lr]++;
+          in_flight++;
+        }
+        sc.advance();
+      }
+    };
+
+    for (int buff = 0; buff < recv_pipe; buff++) {
+      for (int lr = 0; lr < MAX_DIR; lr++) {
+        repost_recv(lr, buff);
+      }
+    }
+    for (int lr = 0; lr < MAX_DIR; lr++) {
+      try_post_sends(lr);
+    }
+
+    while (in_flight > 0) {
+      ibv_wc wc[WC_NUM];
+      int n = poll_wire(lw, WC_NUM, wc);
+      if (n == 0) {
+        idle_op();
+        continue;
+      }
+      for (int i = 0; i < n; i++) {
+        int work_type = wc[i].wr_id >> 16;
+        int buff = (wc[i].wr_id >> 8) & 0xff;
+        int lr = wc[i].wr_id & 0xff;
+        in_flight--;
+
+        if (work_type == SEND_WR) {
+          if (buff & 0x80) {
+            fwd_in_flight[lr]--;
+            repost_recv(lr, buff & 0x7f);
+          } else {
+            free_send_buf[lr]
+                         [(free_send_head[lr] + free_send_cnt[lr]) %
+                          SEND_PIPE] = buff;
+            free_send_cnt[lr]++;
+          }
+          try_post_sends(lr);
+        } else if (work_type == RECV_WR) {
+          bool forwarded = handle_recv_slice(
+              sz,
+              buff,
+              lr,
+              lw,
+              recv_done_cur[lr],
+              in_ptr,
+              out_ptr,
+              phase1_k,
+              total_k,
+              reduce_op,
+              out_is_local,
+              [&](int b) {
+                fwd_q[lr][(fwd_head[lr] + fwd_cnt[lr]) & 7] = b;
+                fwd_cnt[lr]++;
+              });
+          recv_done_cur[lr].advance();
+          if (buffer_bytes <= FRAME_SIZE) {
+            try_post_sends(lr);
+            if (!forwarded) {
+              repost_recv(lr, buff);
+            }
+          } else {
+            if (!forwarded) {
+              repost_recv(lr, buff);
+            }
+            try_post_sends(lr);
+          }
+        }
+      }
+    }
+  }
+
+  // Per-QP cut-through engine: side == 0 owns left_[lw] (recv dir 0, send
+  // dir 1); side == 1 owns right_[lw] (recv dir 1, send dir 0).
+  template <typename T, typename ReduceOp, typename IdleOp = NoIdleOp>
+  inline void ring_stream_qp(
+      int lw,
+      int side,
+      RingWireSync& sync,
+      int64_t size,
+      int64_t stride,
+      int64_t total,
+      int64_t per_wire,
+      const int64_t (&wire_offset)[2],
+      const int64_t (&wire_end)[2],
+      const int64_t (&init_send_offset)[2],
+      const int64_t (&init_recv_offset)[2],
+      const T* in_ptr,
+      T* out_ptr,
+      int phase1_k,
+      int total_k,
+      ReduceOp reduce_op,
+      bool in_is_local = false,
+      bool out_is_local = false,
+      IdleOp idle_op = NoIdleOp{}) {
+    constexpr int SEND_PIPE = 2;
+    constexpr int WC_NUM = SEND_PIPE + RING_RECV_BUFFERS;
+
+    const int recv_dir = side;
+    const int send_dir = 1 - side;
+    Connection& conn = side ? right_[lw] : left_[lw];
+
+    auto [sz, buffer_bytes] = buffer_size_from_message(per_wire * sizeof(T));
+    int64_t N = buffer_bytes / sizeof(T);
+
+    RingCursor send_cur, recv_post_cur;
+    send_cur.init(
+        send_dir,
+        total_k,
+        wire_offset[send_dir],
+        wire_end[send_dir],
+        N,
+        size,
+        stride,
+        total,
+        init_send_offset[send_dir]);
+    recv_post_cur.init(
+        recv_dir,
+        total_k,
+        wire_offset[recv_dir],
+        wire_end[recv_dir],
+        N,
+        size,
+        stride,
+        total,
+        init_recv_offset[recv_dir]);
+    RingCursor recv_done_cur = recv_post_cur;
+
+    int free_send_buf[SEND_PIPE] = {0, 1};
+    int free_send_head = 0, free_send_cnt = SEND_PIPE;
+    int fwd_in_flight = 0;
+    int in_flight = 0;
+
+    auto repost_recv = [&](int b) {
+      if (!recv_post_cur.done()) {
+        recv_from(sz, b, recv_dir, lw, recv_post_cur.elems() * sizeof(T));
+        in_flight++;
+        recv_post_cur.advance();
+      }
+    };
+
+    auto drain_ret = [&]() {
+      int b;
+      while (sync.ret_q[recv_dir].try_pop(b)) {
+        repost_recv(b);
+      }
+    };
+
+    auto try_post_sends = [&]() {
+      while (!send_cur.done()) {
+        int64_t offset = send_cur.elem_offset();
+        int64_t elems = send_cur.elems();
+        if (send_cur.k == 0) {
+          if (free_send_cnt == 0) {
+            break;
+          }
+          int sb = free_send_buf[free_send_head];
+          free_send_head = (free_send_head + 1) % SEND_PIPE;
+          free_send_cnt--;
+          const T* src = in_is_local ? (in_ptr + offset)
+                                     : (in_ptr + send_cur.off + offset);
+          std::copy(
+              src,
+              src + elems,
+              send_buffer(sz, sb, send_dir, lw).template begin<T>());
+          send_to(sz, sb, send_dir, lw, elems * sizeof(T));
+          in_flight++;
+        } else {
+          int rb;
+          if (fwd_in_flight >= SEND_PIPE || !sync.fwd_q[send_dir].try_pop(rb)) {
+            break;
+          }
+          forward_send_to(sz, rb, send_dir, lw, elems * sizeof(T));
+          fwd_in_flight++;
+          in_flight++;
+        }
+        send_cur.advance();
+      }
+    };
+
+    for (int buff = 0; buff < RING_RECV_BUFFERS && !recv_post_cur.done();
+         buff++) {
+      repost_recv(buff);
+    }
+    try_post_sends();
+
+    while (in_flight > 0 || !send_cur.done() || !recv_done_cur.done()) {
+      drain_ret();
+      try_post_sends();
+      if (in_flight == 0) {
+        idle_op();
+        continue;
+      }
+      ibv_wc wc[WC_NUM];
+      int n = conn.poll(WC_NUM, wc);
+      if (n == 0) {
+        idle_op();
+        continue;
+      }
+      for (int i = 0; i < n; i++) {
+        int work_type = wc[i].wr_id >> 16;
+        int buff = (wc[i].wr_id >> 8) & 0xff;
+        in_flight--;
+        if (work_type == SEND_WR) {
+          if (buff & 0x80) {
+            fwd_in_flight--;
+            sync.ret_q[send_dir].push(buff & 0x7f);
+          } else {
+            free_send_buf[(free_send_head + free_send_cnt) % SEND_PIPE] = buff;
+            free_send_cnt++;
+          }
+          try_post_sends();
+        } else if (work_type == RECV_WR) {
+          bool forwarded = handle_recv_slice(
+              sz,
+              buff,
+              recv_dir,
+              lw,
+              recv_done_cur,
+              in_ptr,
+              out_ptr,
+              phase1_k,
+              total_k,
+              reduce_op,
+              out_is_local,
+              [&](int b) { sync.fwd_q[recv_dir].push(b); });
+          recv_done_cur.advance();
+          if (!forwarded) {
+            repost_recv(buff);
+          }
+        }
+      }
+    }
+  }
+
   void send_wire(
       const char* in_ptr,
       int64_t n_bytes,
@@ -610,50 +860,37 @@ class RingImpl {
       int64_t bytes_per_wire,
       int lw) {
     auto& conns = dir ? left_ : right_;
-
     constexpr int PIPELINE = 2;
-    constexpr int WC_NUM = PIPELINE;
-
     auto [sz, N] = buffer_size_from_message(bytes_per_wire);
 
     int in_flight = 0;
     int64_t read_offset = std::min(lw * bytes_per_wire, n_bytes);
     int64_t limit = std::min((lw + 1) * bytes_per_wire, n_bytes);
 
-    // Prefill the pipeline
-    int buff = 0;
-    while (read_offset < limit && buff < PIPELINE) {
+    for (int buff = 0; read_offset < limit && buff < PIPELINE; buff++) {
+      int64_t chunk_bytes = std::min(N, limit - read_offset);
       std::copy(
           in_ptr + read_offset,
-          in_ptr + std::min(read_offset + N, limit),
+          in_ptr + read_offset + chunk_bytes,
           send_buffer(sz, buff, dir, lw).begin<char>());
-      send_to(sz, buff, dir, lw);
-
-      buff++;
+      send_to(sz, buff, dir, lw, chunk_bytes);
       read_offset += N;
       in_flight++;
     }
 
-    // Main loop
     while (in_flight > 0) {
-      // Poll the hardware for completions.
-      //
-      // If a send was completed and we have more data to send then go ahead
-      // and send them.
-      ibv_wc wc[WC_NUM];
-      int n = conns[lw].poll(WC_NUM, wc);
+      ibv_wc wc[PIPELINE];
+      int n = conns[lw].poll(PIPELINE, wc);
       for (int i = 0; i < n; i++) {
         int buff = (wc[i].wr_id >> 8) & 0xff;
-
         in_flight--;
-
         if (read_offset < limit) {
+          int64_t chunk_bytes = std::min(N, limit - read_offset);
           std::copy(
               in_ptr + read_offset,
-              in_ptr + std::min(read_offset + N, limit),
+              in_ptr + read_offset + chunk_bytes,
               send_buffer(sz, buff, dir, lw).begin<char>());
-          send_to(sz, buff, dir, lw);
-
+          send_to(sz, buff, dir, lw, chunk_bytes);
           read_offset += N;
           in_flight++;
         }
@@ -661,27 +898,6 @@ class RingImpl {
     }
   }
 
-  void recv(char* out_ptr, int64_t n_bytes, int src, int n_wires) {
-    int right = (rank_ + 1) % size_;
-
-    // In the case that size_ == 2 then left == right so we bias send towards
-    // left and recv towards right so that the selections will be correct for
-    // the 2 node case.
-    int dir = src == right;
-
-    int64_t bytes_per_wire = (n_bytes + n_wires - 1) / n_wires;
-
-    // Split the recv across the available wires. Each wire handles the
-    // contiguous slice [lw * bytes_per_wire, (lw + 1) * bytes_per_wire).
-    dispatch_wires(pool_, n_wires, [&](int lw) {
-      recv_wire(out_ptr, n_bytes, dir, bytes_per_wire, lw);
-    });
-  }
-
-  // Perform a point-to-point recv for a single wire lw.
-  //
-  // Only touches the connection and buffers of wire lw so several wires can run
-  // concurrently.
   void recv_wire(
       char* out_ptr,
       int64_t n_bytes,
@@ -689,38 +905,26 @@ class RingImpl {
       int64_t bytes_per_wire,
       int lw) {
     auto& conns = dir ? right_ : left_;
-
     constexpr int PIPELINE = 2;
-    constexpr int WC_NUM = PIPELINE;
-
     auto [sz, N] = buffer_size_from_message(bytes_per_wire);
 
     int in_flight = 0;
     int64_t write_offset = std::min(lw * bytes_per_wire, n_bytes);
     int64_t limit = std::min((lw + 1) * bytes_per_wire, n_bytes);
 
-    // Prefill the pipeline
-    int buff = 0;
-    while (write_offset + N * buff < limit && buff < PIPELINE) {
-      recv_from(sz, buff, dir, lw);
-
-      buff++;
+    for (int buff = 0; write_offset + N * buff < limit && buff < PIPELINE;
+         buff++) {
+      recv_from(
+          sz, buff, dir, lw, std::min(N, limit - (write_offset + N * buff)));
       in_flight++;
     }
 
-    // Main loop
     while (in_flight > 0) {
-      // Poll the hardware for completions.
-      //
-      // If a recv was completed copy it to the output and if we have more
-      // data to fetch post another recv.
-      ibv_wc wc[WC_NUM];
-      int n = conns[lw].poll(WC_NUM, wc);
+      ibv_wc wc[PIPELINE];
+      int n = conns[lw].poll(PIPELINE, wc);
       for (int i = 0; i < n; i++) {
         int buff = (wc[i].wr_id >> 8) & 0xff;
-
         in_flight--;
-
         std::copy(
             recv_buffer(sz, buff, dir, lw).begin<char>(),
             recv_buffer(sz, buff, dir, lw).begin<char>() +
@@ -728,29 +932,38 @@ class RingImpl {
                     0, std::min<int64_t>(limit - write_offset, N)),
             out_ptr + write_offset);
         write_offset += N;
-
-        if (write_offset + (PIPELINE - 1) * N < limit) {
-          recv_from(sz, buff, dir, lw);
-
+        int64_t next_off = write_offset + (PIPELINE - 1) * N;
+        if (next_off < limit) {
+          recv_from(sz, buff, dir, lw, std::min(N, limit - next_off));
           in_flight++;
         }
       }
     }
   }
 
- private:
-  void send_to(int sz, int buff, int left_right, int wire) {
+  void send_to(int sz, int buff, int left_right, int wire, size_t n_bytes) {
     auto& conns = left_right ? left_ : right_;
     conns[wire].post_send(
         send_buffer(sz, buff, left_right, wire),
-        SEND_WR << 16 | buff << 8 | left_right);
+        SEND_WR << 16 | buff << 8 | left_right,
+        n_bytes);
   }
 
-  void recv_from(int sz, int buff, int left_right, int wire) {
+  void
+  forward_send_to(int sz, int rb, int left_right, int wire, size_t n_bytes) {
+    auto& conns = left_right ? left_ : right_;
+    conns[wire].post_send(
+        recv_buffer(sz, rb, left_right, wire),
+        SEND_WR << 16 | (0x80 | rb) << 8 | left_right,
+        n_bytes);
+  }
+
+  void recv_from(int sz, int buff, int left_right, int wire, size_t n_bytes) {
     auto& conns = left_right ? right_ : left_;
     conns[wire].post_recv(
         recv_buffer(sz, buff, left_right, wire),
-        RECV_WR << 16 | buff << 8 | left_right);
+        RECV_WR << 16 | buff << 8 | left_right,
+        n_bytes);
   }
 
   SharedBuffer& send_buffer(int sz, int buff, int left_right, int wire) {
@@ -761,16 +974,10 @@ class RingImpl {
 
   SharedBuffer& recv_buffer(int sz, int buff, int left_right, int wire) {
     return recv_buffers_
-        [sz * NUM_BUFFERS * n_conns_ * 2 + buff * n_conns_ * 2 +
+        [sz * RING_RECV_BUFFERS * n_conns_ * 2 + buff * n_conns_ * 2 +
          left_right * n_conns_ + wire];
   }
 
-  // Poll the completion queues that belong to a single wire.
-  //
-  // A wire always uses both its left and right connections (direction 0 sends
-  // right / receives left, direction 1 sends left / receives right) so both are
-  // polled here. Restricting polling to a single wire's connections is what
-  // allows several wires to run concurrently.
   int poll_wire(int wire, int num_completions, ibv_wc* work_completions) {
     return poll(
         std::span<Connection>(&left_[wire], 1),

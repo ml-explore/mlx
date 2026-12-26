@@ -395,6 +395,9 @@ bool supports_sdpa_cudnn(
     bool output_logsumexp,
     Stream s) {
   bool enabled = config::get("MLX_CUDA_USE_CUDNN_SDPA", 1);
+  if (!enabled) {
+    return false;
+  }
 
   // cuDNN SDPA requires Ampere and later.
   if (cu::device(s.device).compute_capability_major() < 8) {

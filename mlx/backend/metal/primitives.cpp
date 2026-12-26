@@ -78,12 +78,33 @@ void ArgReduce::eval_gpu(const std::vector<array>& inputs, array& out) {
       break;
   }
 
+  auto axis_stride = in.strides(axis_);
+  size_t axis_size = in.shape(axis_);
+
+  // On short axes, only a few SIMD lanes load data in the general kernel.
+  // Use one thread per output when we can fill several threadgroups.
+  constexpr size_t max_short_axis_size = 16;
+  constexpr size_t min_outputs = 1024;
+  if (in.flags().row_contiguous && axis_size > 1 &&
+      axis_size <= max_short_axis_size && out.size() >= min_outputs &&
+      in.size() <= UINT32_MAX) {
+    constexpr size_t thread_group_size = 256;
+    concatenate(op_name, "small_", type_to_name(in));
+    auto kernel = d.get_kernel(op_name);
+    compute_encoder.set_compute_pipeline_state(kernel);
+    compute_encoder.set_input_array(in, 0);
+    compute_encoder.set_output_array(out, 1);
+    compute_encoder.set_bytes<uint32_t>(axis_stride, 2);
+    compute_encoder.set_bytes<uint32_t>(axis_size, 3);
+    compute_encoder.dispatch_threads(
+        {out.size(), 1, 1}, {thread_group_size, 1, 1});
+    return;
+  }
+
   // Prepare the shapes, strides and axis arguments.
   auto in_strides = in.strides();
   auto shape = in.shape();
   auto out_strides = out.strides();
-  auto axis_stride = in_strides[axis_];
-  size_t axis_size = shape[axis_];
   if (out_strides.size() == in_strides.size()) {
     out_strides.erase(out_strides.begin() + axis_);
   }
