@@ -38,8 +38,9 @@ class MLX_API CommandEncoder {
     }
     ~ConcurrentContext() {
       enc.concurrent_ = false;
-      enc.prev_outputs_.insert(
-          enc.concurrent_outputs_.begin(), enc.concurrent_outputs_.end());
+      for (const auto& [buffer, _] : enc.concurrent_outputs_) {
+        enc.prev_outputs_.insert(buffer);
+      }
       enc.concurrent_outputs_.clear();
     }
 
@@ -51,6 +52,8 @@ class MLX_API CommandEncoder {
   void set_input_array(const array& a, int idx, int64_t offset = 0);
   void set_output_array(array& a, int idx, int64_t offset = 0);
   void register_output_array(const array& a);
+  // Mark the array as used by another stream.
+  void share_array(const array& a);
   allocator::Data malloc(size_t size);
 
   void add_temporary(array arr);
@@ -114,6 +117,8 @@ class MLX_API CommandEncoder {
   void signal_event(Event event, uint64_t value);
   bool needs_commit() const;
   void commit(std::function<void()> completion = nullptr);
+  // Commit at the end of an eval.
+  void finalize();
   void synchronize();
 #ifndef NDEBUG
   void verify_graph(
@@ -137,6 +142,15 @@ class MLX_API CommandEncoder {
   NS::SharedPtr<MTL::CommandBuffer> buffer_;
   int buffer_ops_{0};
   size_t buffer_sizes_{0};
+
+  struct Allocation;
+  struct BufferPool;
+  struct BufferLease;
+  // Get the allocation if no other stream can use the array.
+  std::shared_ptr<Allocation> get_allocation(const array& a) const;
+  std::shared_ptr<BufferPool> buffer_pool_;
+  // Unique for each stream and eval.
+  uint64_t eval_id_;
 
   // The residency set and how many of its sets this queue has attached.
   ResidencySets& residency_sets_;
@@ -162,19 +176,25 @@ class MLX_API CommandEncoder {
   SmallUnorderedSet<MTL::Resource*> prev_outputs_;
   SmallUnorderedSet<MTL::Resource*> next_inputs_;
   SmallUnorderedSet<MTL::Resource*> next_outputs_;
-  SmallUnorderedSet<MTL::Resource*> concurrent_outputs_;
+  std::unordered_map<MTL::Resource*, std::weak_ptr<array::Data>>
+      concurrent_outputs_;
   SmallUnorderedSet<const void*> all_inputs_;
   SmallUnorderedSet<const void*> all_outputs_;
 #ifndef NDEBUG
   std::vector<void*> registered_data_ptrs_;
 #endif
 
-  // Array storage and raw buffers retained until the next commit().
+  // Allocations, array storage and raw buffers retained until commit().
+  std::unordered_map<const void*, std::shared_ptr<Allocation>> allocations_;
   std::vector<std::shared_ptr<array::Data>> pending_retained_;
   std::vector<NS::SharedPtr<MTL::Buffer>> pending_retained_buffers_;
 
-  // A map of prior command encoder outputs to their corresponding fence.
-  std::unordered_map<const void*, NS::SharedPtr<MTL::Fence>> prev_ce_outputs_;
+  struct BufferAccess {
+    NS::SharedPtr<MTL::Fence> writer;
+    std::vector<NS::SharedPtr<MTL::Fence>> readers;
+  };
+  // A map of buffers to the fences of prior command encoders that use them.
+  std::unordered_map<const void*, BufferAccess> prev_ce_accesses_;
   std::mutex outputs_mtx_;
 };
 
