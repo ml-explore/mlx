@@ -4950,9 +4950,10 @@ void init_ops(nb::module_& m) {
       "mode"_a = "affine",
       "global_scale"_a = nb::none(),
       nb::kw_only(),
+      "kernel"_a = "auto",
       "stream"_a = nb::none(),
       nb::sig(
-          "def quantized_matmul(x: array, w: array, /, scales: array, biases: array | None = None, transpose: bool = True, group_size: int | None = None, bits: int | None = None, mode: str = 'affine', global_scale: array | None = None, *, stream: StreamOrDevice = None) -> array"),
+          "def quantized_matmul(x: array, w: array, /, scales: array, biases: array | None = None, transpose: bool = True, group_size: int | None = None, bits: int | None = None, mode: str = 'affine', global_scale: array | None = None, *, kernel: str = 'auto', stream: StreamOrDevice = None) -> array"),
       R"pbdoc(
         Perform the matrix multiplication with the quantized matrix ``w``. The
         quantization uses one floating point scale and bias per ``group_size`` of
@@ -4977,6 +4978,13 @@ void init_ops(nb::module_& m) {
           mode (str, optional): The quantization mode. Default: ``"affine"``.
           global_scale (array, optional): The per-input float32 scale used for
             ``nvfp4`` quantization of ``w``. Default: ``None``.
+          kernel (str, optional): The Metal kernel to use with
+            ``transpose=True``: ``"qmv"``, ``"qmv_wide"``, ``"qmv_mma"``,
+            ``"qmm"`` or ``"qmm_splitk"``. An error is raised if the kernel does
+            not support the inputs. ``"auto"`` selects a fast kernel from the
+            shapes, so a row of the result can change slightly with the number
+            of rows in ``x``. With ``"qmv"`` and ``"qmv_wide"`` it does not
+            change. Gradients do not use ``kernel``. Default: ``"auto"``.
 
         Returns:
           array: The result of the multiplication of ``x`` with ``w``.

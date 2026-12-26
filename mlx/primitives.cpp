@@ -3782,6 +3782,45 @@ std::pair<int, int> quantization_params_from_mode(QuantizationMode mode) {
   throw std::invalid_argument("Invalid quantization mode.");
 }
 
+std::string quantized_matmul_kernel_to_string(QuantizedMatmulKernel kernel) {
+  switch (kernel) {
+    case QuantizedMatmulKernel::Qmv:
+      return "qmv";
+    case QuantizedMatmulKernel::QmvWide:
+      return "qmv_wide";
+    case QuantizedMatmulKernel::QmvMma:
+      return "qmv_mma";
+    case QuantizedMatmulKernel::Qmm:
+      return "qmm";
+    case QuantizedMatmulKernel::QmmSplitk:
+      return "qmm_splitk";
+    case QuantizedMatmulKernel::Auto:
+    default:
+      return "auto";
+  }
+}
+
+QuantizedMatmulKernel string_to_quantized_matmul_kernel(
+    const std::string& kernel) {
+  if (kernel == "auto") {
+    return QuantizedMatmulKernel::Auto;
+  } else if (kernel == "qmv") {
+    return QuantizedMatmulKernel::Qmv;
+  } else if (kernel == "qmv_wide") {
+    return QuantizedMatmulKernel::QmvWide;
+  } else if (kernel == "qmv_mma") {
+    return QuantizedMatmulKernel::QmvMma;
+  } else if (kernel == "qmm") {
+    return QuantizedMatmulKernel::Qmm;
+  } else if (kernel == "qmm_splitk") {
+    return QuantizedMatmulKernel::QmmSplitk;
+  }
+  throw std::invalid_argument(
+      "[quantized_matmul] Invalid kernel '" + kernel +
+      "'. Expected 'auto', 'qmv', 'qmv_wide', 'qmv_mma', 'qmm' or "
+      "'qmm_splitk'.");
+}
+
 std::pair<std::vector<array>, std::vector<int>> QuantizedMatmul::vmap(
     const std::vector<array>& inputs,
     const std::vector<int>& axes) {
@@ -3816,6 +3855,7 @@ std::vector<array> QuantizedMatmul::vjp(
           bits_,
           quantization_mode_to_string(mode_),
           global_scale,
+          "auto", // a selected kernel requires transpose=True
           stream()));
     }
 
@@ -3889,13 +3929,15 @@ std::vector<array> QuantizedMatmul::jvp(
       bits_,
       quantization_mode_to_string(mode_),
       global_scale,
+      quantized_matmul_kernel_to_string(kernel_),
       stream())};
 }
 
 bool QuantizedMatmul::is_equivalent(const Primitive& other) const {
   const QuantizedMatmul& qm_other = static_cast<const QuantizedMatmul&>(other);
   return group_size_ == qm_other.group_size_ && bits_ == qm_other.bits_ &&
-      mode_ == qm_other.mode_ && transpose_ == qm_other.transpose_;
+      mode_ == qm_other.mode_ && transpose_ == qm_other.transpose_ &&
+      kernel_ == qm_other.kernel_;
 }
 
 std::vector<Shape> QuantizedMatmul::output_shapes(
