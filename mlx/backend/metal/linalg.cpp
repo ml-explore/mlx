@@ -614,6 +614,7 @@ void LUF::eval_gpu(
         enc.set_compute_pipeline_state(solve);
         enc.set_output_array(lu, 0, a_offset);
         enc.set_input_array(pivots, 1, p_offset);
+        enc.set_output_array(scales, 3);
         enc.dispatch_threadgroups(
             {ceildiv(n - width, block * block), 1, batch},
             {block * block, 1, 1});

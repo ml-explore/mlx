@@ -7,6 +7,9 @@
 using namespace metal;
 
 constant constexpr uint block = 16;
+// Partial pivoting allows at most one doubling per elimination step.
+constant constexpr float panel_growth = 1u << block;
+constant constexpr float scale_up = 0x1p32f;
 using Frag = mlx::steel::BaseMMAFrag<float, 8, 8>;
 
 struct Panel {
@@ -17,24 +20,43 @@ struct Panel {
   uint swaps[block];
 };
 
+// Reserve space for the trailing update and one panel of growth.
+inline float scale_limit(float peak, uint k) {
+  float limit = (FLT_MAX / panel_growth) / k;
+  int shift;
+  frexp(max(peak, 1.0f) / limit, shift);
+  return ldexp(1.0f, -shift);
+}
+
 // Positive column scaling leaves L and the pivots unchanged. Lift subnormal
 // inputs by their mantissas before Metal flushes them to zero.
 template <typename Index>
 inline float
 prepare_column(device const float* input, device float* a, uint m, uint n) {
-  float peak = 0;
+  float peak = 0, smallest = FLT_MAX;
 #pragma clang loop unroll_count(8)
   for (uint i = 0; i < m; ++i) {
     float v = input[Index(i) * n];
     peak = max(peak, abs(v));
+    if (as_type<uint>(abs(v)) != 0) {
+      smallest = min(smallest, abs(v));
+    }
     a[Index(i) * n] = v;
   }
-  float scale = peak > 0x1p103f ? 0x1p-24f : peak < 0x1p-64f ? 0x1p64f : 1;
+  // Keep a one-ulp difference in the normal range after scaling down.
+  float scale = 1;
+  if (peak <= 1 || smallest < FLT_MIN / FLT_EPSILON) {
+    scale = clamp(scale_limit(peak, min(m, n)), 1.0f, scale_up);
+  } else if (peak >= FLT_MAX / scale_up &&
+             smallest >= FLT_MIN * scale_up / FLT_EPSILON) {
+    scale = 1 / scale_up;
+  }
   if (scale != 1) {
     for (uint i = 0; i < m; ++i) {
       float v = input[Index(i) * n];
       a[Index(i) * n] = scale > 1 && abs(v) < FLT_MIN
-          ? copysign(float(as_type<uint>(abs(v))) * 0x1p-85f, v)
+          ? copysign(
+                float(as_type<uint>(abs(v))) * FLT_EPSILON * (FLT_MIN * scale), v)
           : v * scale;
     }
   }
@@ -48,8 +70,10 @@ inline void restore_column(device float* a, uint rows, uint n, float scale) {
   }
   for (uint i = 0; i < rows; ++i) {
     float v = a[Index(i) * n];
-    if (scale < 1 && abs(v) < 0x1p-62f) {
-      v = copysign(as_type<float>(uint(rint(abs(v) * 0x1p85f))), v);
+    if (scale < 1 && abs(v) < FLT_MIN / scale) {
+      float mantissa = abs(v) < FLT_MIN ? float(as_type<uint>(abs(v)))
+                                        : (abs(v) / FLT_MIN) / FLT_EPSILON;
+      v = copysign(as_type<float>(uint(rint(mantissa * scale))), v);
     } else {
       v *= scale;
     }
@@ -196,13 +220,14 @@ inline void factor(
 }
 
 // Replay the swaps on one column. Solve L11 U12 = A12 on the right.
-template <typename Index>
+template <typename Index, typename ScalePtr>
 inline void solve(
     device float* a,
-    uint n,
-    uint width,
+    uint4 dims,
     bool right,
-    threadgroup const Panel& panel) {
+    threadgroup const Panel& panel,
+    ScalePtr inv_scale) {
+  uint m = dims.x, n = dims.y, s = dims.z, width = dims.w;
   float y[block];
   MLX_MTL_PRAGMA_UNROLL
   for (uint j = 0; j < block; ++j) {
@@ -225,11 +250,20 @@ inline void solve(
       }
     }
   }
+  float peak = 0;
   MLX_MTL_PRAGMA_UNROLL
   for (uint j = 0; j < block; ++j) {
     if (j < width) {
       a[Index(j) * n] = y[j];
+      peak = max(peak, abs(y[j]));
     }
+  }
+  // Reduce the scale only as much as necessary to protect tiny pivots.
+  if (right && peak >= (FLT_MAX / panel_growth) / min(m, n) &&
+      *inv_scale < 1) {
+    float scale = max(*inv_scale, scale_limit(peak, min(m, n)));
+    restore_column<Index>(a - Index(s) * n, m, n, scale);
+    *inv_scale /= scale;
   }
 }
 
@@ -237,38 +271,39 @@ inline void solve(
 template <bool bounds, typename Index>
 inline void
 update(device float* a, uint m, uint n, uint s, uint i, uint j, short2 xy) {
-  float2 prod[2][2] = {};
-  MLX_MTL_PRAGMA_UNROLL
-  for (uint k = s; k < s + block; k += 8) {
-    for (uint ii = 0; ii < 2; ii++) {
-      float2 left = 0;
-      uint r = i + 8 * ii + xy.y;
+  // A separate L21 U12 product can overflow before the subtraction.
+  float2 left[2][2] = {}, right[2][2];
+  for (uint kk = 0; kk < 2; kk++) {
+    uint k = s + kk * 8;
+    for (uint t = 0; t < 2; t++) {
+      uint r = i + t * 8 + xy.y, c = j + t * 8 + xy.x;
       if (!bounds || r < m) {
-        Frag::load(left, a + Index(r) * n + k + xy.x, n, 1);
+        Frag::load(left[t][kk], a + Index(r) * n + k + xy.x, n, 1);
       }
-      for (uint jj = 0; jj < 2; jj++) {
-        float2 right;
-        uint c = j + 8 * jj + xy.x;
-        if (bounds) {
-          Frag::load_safe(right, a, Index(n), 1, m, n, k + xy.y, c);
-        } else {
-          Frag::load(right, a + Index(k + xy.y) * n + c, n, 1);
-        }
-        Frag::mma(prod[ii][jj], left, right, prod[ii][jj]);
+      left[t][kk] = -left[t][kk];
+      if (bounds) {
+        Frag::load_safe(right[kk][t], a, Index(n), 1, m, n, k + xy.y, c);
+      } else {
+        Frag::load(right[kk][t], a + Index(k + xy.y) * n + c, n, 1);
       }
     }
   }
   for (uint ii = 0; ii < 2; ii++) {
     for (uint jj = 0; jj < 2; jj++) {
       uint r = i + ii * 8 + xy.y, c = j + jj * 8 + xy.x;
-      float2 v;
+      float2 acc;
       if (bounds) {
-        Frag::load_safe(v, a, Index(n), 1, m, n, r, c);
-        Frag::store_safe(v - prod[ii][jj], a, Index(n), 1, m, n, r, c);
+        Frag::load_safe(acc, a, Index(n), 1, m, n, r, c);
       } else {
-        auto dst = a + Index(r) * n + c;
-        Frag::load(v, dst, n, 1);
-        Frag::store(v - prod[ii][jj], dst, n, 1);
+        Frag::load(acc, a + Index(r) * n + c, n, 1);
+      }
+      for (uint kk = 0; kk < 2; kk++) {
+        Frag::mma(acc, left[ii][kk], right[kk][jj], acc);
+      }
+      if (bounds) {
+        Frag::store_safe(acc, a, Index(n), 1, m, n, r, c);
+      } else {
+        Frag::store(acc, a + Index(r) * n + c, n, 1);
       }
     }
   }
@@ -303,7 +338,7 @@ kernel void lu_small(
         base + s, pivots + s, m - s, n, s, width, tid, size.x, panel, row);
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (tid < s || (tid >= end && tid < n)) {
-      solve<uint>(base + tid, n, width, tid >= end, panel);
+      solve<uint>(base + tid, {m, n, s, width}, tid >= end, panel, &scale);
     }
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     uint cols = (n - end + block - 1) / block;
@@ -371,6 +406,7 @@ kernel void lu_solve(
     device float* a,
     device const uint* pivots,
     constant uint4& dims,
+    device float* scales,
     uint3 gid [[thread_position_in_grid]],
     uint tid [[thread_index_in_threadgroup]]) {
   uint m = dims.x, n = dims.y, s = dims.z, width = dims.w;
@@ -385,7 +421,8 @@ kernel void lu_solve(
   threadgroup_barrier(mem_flags::mem_threadgroup);
   uint col = gid.x < s ? gid.x : gid.x + width;
   if (col < n) {
-    solve<size_t>(a + col, n, width, col >= s, panel);
+    auto inv_scale = scales + size_t(gid.z) * n + col;
+    solve<size_t>(a + col, dims, col >= s, panel, inv_scale);
   }
 }
 

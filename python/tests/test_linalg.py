@@ -1255,6 +1255,51 @@ class TestLinalg(mlx_tests.MLXTestCase):
                 expected[1] = [0.5, -y / 2]
                 np.testing.assert_array_equal(lu, expected)
 
+        # A large entry must not erase a tiny pivot in the same column.
+        limits = np.finfo(np.float32)
+        for m in (3, 1025):
+            a = np.zeros((m, 3), dtype=np.float32)
+            a[:3] = [[1, limits.max, 0], [0, 0, 1], [0, limits.tiny, 0]]
+            lu, pivots = mx.linalg.lu_factor(mx.array(a), stream=mx.gpu)
+            np.testing.assert_array_equal(pivots, [0, 2, 2])
+            np.testing.assert_array_equal(lu[:3], a[[0, 2, 1]])
+
+        # The last pivot is subnormal even though all inputs are normal.
+        t = 2.0**-126
+        a = mx.array([[1, 0, 2.0**104], [0, 1, t], [0, 1, 1.25 * t], [0, 1, 1.5 * t]])
+        lu, pivots = mx.linalg.lu_factor(a, stream=mx.gpu)
+        self.assertEqual(pivots[2].item(), 3)
+        self.assertEqual(lu[2, 2].item(), t / 2)
+
+        # The product overflows, but the trailing update h - h - h is finite.
+        h = 2.0**127
+        for m in (17, 1025):
+            a = np.eye(m, 17, dtype=np.float32)
+            a[16, :2] = 1
+            a[[0, 1, 16], 16] = h
+            a[2, 16] = limits.tiny
+            lu, _ = mx.linalg.lu_factor(mx.array(a), stream=mx.gpu)
+            self.assertEqual(lu[2, 16].item(), limits.tiny)
+            self.assertEqual(lu[16, 16].item(), -h)
+
+        # The last column of a Wilkinson matrix doubles at each step.
+        for n, exponent in [(130, -65), (260, -149)]:
+            a = np.eye(n, dtype=np.float32) - np.tri(n, k=-1, dtype=np.float32)
+            a[:, -1] = 2.0**exponent
+            lu, _ = mx.linalg.lu_factor(mx.array(a), stream=mx.gpu)
+            np.testing.assert_array_equal(lu[:, -1], np.exp2(np.arange(n) + exponent))
+
+        # A growing column can still need a tiny pivot in a later panel.
+        n = 160
+        for m in (n, 1025):
+            a = np.eye(m, n, dtype=np.float32)
+            a[: n - 3] -= np.tri(n - 3, n, k=-1, dtype=np.float32)
+            a[: n - 3, -1] = 2.0**-65
+            a[n - 3 : n, -1] = limits.tiny
+            a[n - 1, -3:-1] = [0.5, -0.5]
+            lu, _ = mx.linalg.lu_factor(mx.array(a), stream=mx.gpu)
+            self.assertEqual(lu[n - 1, -1].item(), limits.tiny)
+
     @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
     def test_lu_factor_vjp_metal(self):
         # At the identity, the packed LU gradient equals the input cotangent.
