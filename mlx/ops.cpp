@@ -5116,10 +5116,23 @@ array quantized_matmul(
     std::optional<int> bits_ /* = std::nullopt */,
     const std::string& mode /* = "affine" */,
     const std::optional<array>& global_scale /* = std::nullopt */,
+    const std::string& kernel /* = "auto" */,
     StreamOrDevice s /* = {} */) {
   auto [dtype, qmode] = validate_mode_with_type(
       "quantized_matmul", scales, biases, std::nullopt, mode);
   validate_global_scale("quantized_matmul", qmode, global_scale);
+
+  auto qkernel = string_to_quantized_matmul_kernel(kernel);
+  if (qkernel != QuantizedMatmulKernel::Auto) {
+    if (!transpose) {
+      throw std::invalid_argument(
+          "[quantized_matmul] Selecting a kernel requires transpose=True.");
+    }
+    if (to_stream(s).device != Device::gpu || !metal::is_available()) {
+      throw std::invalid_argument(
+          "[quantized_matmul] Selecting a kernel is only supported on Metal.");
+    }
+  }
 
   auto [group_size, bits] =
       quantization_params_from_mode(qmode, group_size_, bits_);
@@ -5172,7 +5185,7 @@ array quantized_matmul(
       std::move(out_shape),
       dtype,
       std::make_shared<QuantizedMatmul>(
-          to_stream(s), group_size, bits, qmode, transpose),
+          to_stream(s), group_size, bits, qmode, transpose, qkernel),
       std::move(inputs));
 }
 
@@ -5964,6 +5977,7 @@ array gather_qmm(
         bits_,
         mode,
         global_scale,
+        "auto",
         s);
   }
 

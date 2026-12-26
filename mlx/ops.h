@@ -1660,6 +1660,7 @@ MLX_API array quantized_matmul(
     std::optional<int> bits = std::nullopt,
     const std::string& mode = "affine",
     const std::optional<array>& global_scale = std::nullopt,
+    const std::string& kernel = "auto",
     StreamOrDevice s = {});
 
 /** Quantize a matrix along its last axis */

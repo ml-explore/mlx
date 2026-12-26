@@ -1362,6 +1362,113 @@ class TestQuantized(mlx_tests.MLXTestCase):
                 relative_error = delta.max() / mx.abs(expected).max()
                 self.assertLess(relative_error, 1e-2)
 
+    @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
+    def test_qmm_select_kernel(self):
+        if mx.default_device() == mx.cpu:
+            self.skipTest("Covers GPU kernels only")
+        mx.random.seed(0)
+        N, K = 576, 640  # aligned for the NAX kernels
+        for (mode, bits, gs), dtype, kernel in product(
+            [("affine", 4, 64), ("affine", 6, 32), ("mxfp8", 8, 32), ("nvfp4", 4, 16)],
+            [mx.bfloat16, mx.float32],
+            ["qmv", "qmv_wide", "qmv_mma", "qmm", "qmm_splitk"],
+        ):
+            if kernel == "qmv_mma" and dtype == mx.float32:
+                continue  # not supported with NAX
+            quant = dict(group_size=gs, bits=bits, mode=mode)
+            x = (mx.random.normal((40, K)) / K**0.5).astype(dtype)
+            w_q = mx.quantize(mx.random.normal((N, K), dtype=dtype), **quant)
+            y_ref = x @ mx.dequantize(*w_q, **quant).T
+            y_max = mx.abs(y_ref).max()
+
+            def qmm(x):
+                return mx.quantized_matmul(x, *w_q, **quant, kernel=kernel)
+
+            rows = mx.concatenate([qmm(x[i : i + 1]) for i in range(40)])
+            for M in [1, 2, 9, 16, 40]:
+                if kernel == "qmv_mma" and M > 16:
+                    continue
+                with self.subTest(kernel=kernel, M=M, dtype=dtype, **quant):
+                    out = qmm(x[:M])
+                    tol = 1e-5 if dtype == mx.float32 else 3e-2
+                    self.assertLess(mx.abs(out - y_ref[:M]).max() / y_max, tol)
+                    # These kernels compute a row in the same way for all M.
+                    if kernel in ("qmv", "qmv_wide"):
+                        self.assertTrue(mx.array_equal(out, rows[:M]))
+
+            # Slices of a batch give the same rows as a contiguous batch.
+            x = x[:32].reshape(8, 4, K)[::2]
+            self.assertTrue(mx.array_equal(qmm(x), qmm(mx.contiguous(x))))
+
+        # qmm_splitk splits K for all M, here in 3 parts.
+        x = mx.random.normal((128, 576))
+        w_q = mx.quantize(mx.random.normal((4096, 576)))
+        y_ref = x @ mx.dequantize(*w_q).T
+        out = mx.quantized_matmul(x, *w_q, kernel="qmm_splitk")
+        self.assertLess(mx.abs(out - y_ref).max() / mx.abs(y_ref).max(), 1e-5)
+        y_qmm = mx.quantized_matmul(x, *w_q, kernel="qmm")
+        self.assertFalse(mx.array_equal(out, y_qmm))
+
+    @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
+    def test_qmm_select_kernel_unsupported_shape(self):
+        if mx.default_device() == mx.cpu:
+            self.skipTest("Covers GPU kernels only")
+        for kernel, x_shape, w_shape, bits in [
+            ("qmv_mma", (17, 128), (128, 128), 4),
+            ("qmv_mma", (1, 128), (100, 128), 4),
+            ("qmv_mma", (1, 192), (128, 192), 4),
+            ("qmv_mma", (1, 128), (128, 128), 1),
+            ("qmv_mma", (2, 1, 128), (2, 128, 128), 4),
+            ("qmm_splitk", (1, 64), (128, 64), 4),
+            ("qmm_splitk", (2, 1, 128), (2, 128, 128), 4),
+        ]:
+            with self.subTest(kernel=kernel, x=x_shape, w=w_shape, bits=bits):
+                w_q = mx.quantize(mx.zeros(w_shape), bits=bits)
+                out = mx.quantized_matmul(
+                    mx.zeros(x_shape), *w_q, bits=bits, kernel=kernel
+                )
+                with self.assertRaises(RuntimeError):
+                    mx.eval(out)
+
+    def test_qmm_select_kernel_invalid(self):
+        x = mx.zeros((1, 128))
+        w_q = mx.quantize(mx.zeros((128, 128)))
+        cases = [
+            {"kernel": "gemm"},
+            {"kernel": "qmv", "transpose": False},
+            {"kernel": "qmv", "stream": mx.cpu},
+        ]
+        if not mx.metal.is_available():
+            cases.append({"kernel": "qmv"})
+        for kwargs in cases:
+            with self.assertRaises(ValueError):
+                mx.quantized_matmul(x, *w_q, **kwargs)
+
+    @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
+    def test_qmm_select_kernel_transforms(self):
+        if mx.default_device() == mx.cpu:
+            self.skipTest("Covers GPU kernels only")
+        mx.random.seed(0)
+        x = mx.random.normal((40, 512))
+        w_q = mx.quantize(mx.random.normal((512, 512)))
+
+        def qmm(x, kernel):
+            return mx.quantized_matmul(x, *w_q, kernel=kernel)
+
+        # compile must not merge calls with different kernels
+        def diff(x):
+            return qmm(x, "qmv") - qmm(x, "qmm")
+
+        self.assertTrue(mx.any(diff(x) != 0))
+        self.assertTrue(mx.array_equal(mx.compile(diff)(x), diff(x)))
+
+        # jvp uses the same kernel, vjp needs the other transpose
+        _, (jvp,) = mx.jvp(lambda x: qmm(x, "qmv"), (x,), (x,))
+        self.assertTrue(mx.array_equal(jvp, qmm(x, "qmv")))
+        _, (vjp,) = mx.vjp(lambda x: qmm(x, "qmv"), (x,), (x,))
+        _, (expected,) = mx.vjp(lambda x: qmm(x, "auto"), (x,), (x,))
+        self.assertTrue(mx.array_equal(vjp, expected))
+
     def test_qmm_vjp(self):
         key = mx.random.key(0)
         k1, k2 = mx.random.split(key)

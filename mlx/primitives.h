@@ -1670,6 +1670,13 @@ class Power : public UnaryPrimitive {
   DEFINE_INPUT_OUTPUT_SHAPE()
 };
 
+// The Metal kernels that quantized_matmul can select by name.
+enum class QuantizedMatmulKernel { Auto, Qmv, QmvWide, QmvMma, Qmm, QmmSplitk };
+
+std::string quantized_matmul_kernel_to_string(QuantizedMatmulKernel kernel);
+QuantizedMatmulKernel string_to_quantized_matmul_kernel(
+    const std::string& kernel);
+
 class QuantizedMatmul : public UnaryPrimitive {
  public:
   explicit QuantizedMatmul(
@@ -1677,12 +1684,14 @@ class QuantizedMatmul : public UnaryPrimitive {
       int group_size,
       int bits,
       QuantizationMode mode,
-      bool transpose)
+      bool transpose,
+      QuantizedMatmulKernel kernel)
       : UnaryPrimitive(stream),
         group_size_(group_size),
         bits_(bits),
         mode_(mode),
-        transpose_(transpose) {}
+        transpose_(transpose),
+        kernel_(kernel) {}
 
   void eval_cpu(const std::vector<array>& inputs, array& out) override;
   void eval_gpu(const std::vector<array>& inputs, array& out) override;
@@ -1693,7 +1702,7 @@ class QuantizedMatmul : public UnaryPrimitive {
   bool is_equivalent(const Primitive& other) const override;
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
   auto state() const {
-    return std::make_tuple(group_size_, bits_, mode_, transpose_);
+    return std::make_tuple(group_size_, bits_, mode_, transpose_, kernel_);
   }
 
  private:
@@ -1701,6 +1710,7 @@ class QuantizedMatmul : public UnaryPrimitive {
   int bits_;
   QuantizationMode mode_;
   bool transpose_;
+  QuantizedMatmulKernel kernel_;
 };
 
 class QQMatmul : public UnaryPrimitive {

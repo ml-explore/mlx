@@ -567,7 +567,8 @@ void qmv_wide(
   // registers, so use one tile up to the widest tile that still fits.
   int tile_cap = mode == "affine" ? 8 : 5;
   int n_tiles = (M + tile_cap - 1) / tile_cap;
-  int vecs_per_tg = (M + n_tiles - 1) / n_tiles;
+  // The narrowest tile takes 2 vectors. The kernel skips the ones past M.
+  int vecs_per_tg = std::max(2, (M + n_tiles - 1) / n_tiles);
 
   // k_lanes: lanes reducing K per output row (32/k_lanes rows per simdgroup).
   // The affine subchunk decode has enough ALU per weight load to favor more
@@ -636,6 +637,36 @@ void qmv_wide(
   compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
 }
 
+// Whether qmv_mma can run the product, even if another kernel is faster.
+inline bool supports_qmv_mma(
+    const array& x,
+    const array& w,
+    const array& scales,
+    QuantizationMode mode,
+    int bits,
+    int M,
+    int N,
+    int K) {
+  bool nax = metal::is_nax_available();
+  if ((M > 16) || (N % (nax ? 32 : 16) != 0) || (K % 128 != 0)) {
+    return false;
+  }
+  // Require aligned vector load.
+  if ((x.offset() % (8 * x.itemsize())) || (w.offset() % 16) ||
+      (scales.offset() % 2)) {
+    return false;
+  }
+  if (mode == QuantizationMode::Affine) {
+    // qmv_nax reads 3 to 8 bits and qmv_mma reads 2 to 8 bits (not 7).
+    return (bits >= (nax ? 3 : 2)) && (bits != 7) &&
+        (!nax || x.dtype() == float16 || x.dtype() == bfloat16);
+  }
+  // There is no qmv_nax for fp8.
+  return !nax ||
+      (mode != QuantizationMode::Fp8 &&
+       (env::enable_tf32() || x.dtype() != float32));
+}
+
 inline bool use_qmv_mma(
     const array& x,
     const array& w,
@@ -647,6 +678,9 @@ inline bool use_qmv_mma(
     int N,
     int K,
     metal::Device& d) {
+  if (!supports_qmv_mma(x, w, scales, mode, bits, M, N, K)) {
+    return false;
+  }
   bool nax = metal::is_nax_available();
   bool affine = mode == QuantizationMode::Affine;
   // affine_qmv_mma beats qmv from 3 rows on gen 13 and 14 GPUs (4 on their
@@ -659,35 +693,23 @@ inline bool use_qmv_mma(
   } else if (affine && bits == 4) {
     min_rows = 4;
   }
-  if ((M < min_rows) || (K % 128 != 0)) {
-    return false;
-  }
-  // Require aligned vector load.
-  if ((x.offset() % (8 * x.itemsize())) || (w.offset() % 16) ||
-      (scales.offset() % 2)) {
+  if (M < min_rows) {
     return false;
   }
   // Route for large K/N.
   if (affine) {
     if (nax) {
-      // qmv_nax reads affine weights with 3 to 8 bits.
-      return (bits >= 3 && bits != 7) &&
-          (x.dtype() == float16 || x.dtype() == bfloat16) && (N >= 512) &&
-          (K >= 1024) && (N % 32 == 0);
+      return (N >= 512) && (K >= 1024);
     } else { // non-nax
-      // qmv_mma reads 2 to 8 bits (not 7).
-      if (bits < 2 || bits == 7) {
-        return false;
-      }
       // On M3 Ultra and newer, as for fp, only for large layers.
       if (ultra && d.get_architecture_gen() >= 15) {
-        return (N >= 4096) && (K >= 4096) && (N % 16 == 0);
+        return (N >= 4096) && (K >= 4096);
       }
       // Affine pays off from a smaller N * K than fp, and from 2^20 on gen 15+
       // (M4).
       int nk_log2 = d.get_architecture_gen() >= 15 ? 20 : 21;
       return (N >= 512) && (K >= 512) &&
-          (int64_t(N) * K >= (int64_t(1) << nk_log2)) && (N % 16 == 0);
+          (int64_t(N) * K >= (int64_t(1) << nk_log2));
     }
   } else { // fp quantization
     if (nax) {
@@ -696,14 +718,12 @@ inline bool use_qmv_mma(
       bool nvfp4_wide = (mode == QuantizationMode::Nvfp4) &&
           (M < 8 || (M < 12 && M * N < 16384));
       int min_size = nvfp4_wide ? 2048 : 1024;
-      return (env::enable_tf32() || x.dtype() != float32) && (N >= min_size) &&
-          (K >= min_size) && (N % 32 == 0);
+      return (N >= min_size) && (K >= min_size);
     } else { // non-nax
       if (d.get_architecture().back() == 'd') {
-        return (N >= 4096) && (K >= 4096) && (N % 16 == 0);
+        return (N >= 4096) && (K >= 4096);
       }
-      return (N >= 512) && (K >= 512) &&
-          (int64_t(N) * K >= (int64_t(1) << 22)) && (N % 16 == 0);
+      return (N >= 512) && (K >= 512) && (int64_t(N) * K >= (int64_t(1) << 22));
     }
   }
 }
@@ -1557,6 +1577,18 @@ int qmm_nax_k_partitions(int M, int N, int K, int group_size) {
   return split_k;
 }
 
+// The fewest partitions that split K for qmm_splitk, or 1 if K has no split.
+inline int min_k_partitions(int K, int group_size) {
+  int k_align = std::max(32, group_size);
+  for (int split_k = 2; split_k * k_align <= K; split_k++) {
+    if (K % (split_k * k_align) == 0) {
+      return split_k;
+    }
+  }
+  return 1;
+}
+
+// With min_split_k > 1 the product is always split.
 void qmm_splitk_nax(
     const array& x,
     const array& w,
@@ -1571,7 +1603,8 @@ void qmm_splitk_nax(
     int K,
     metal::Device& d,
     const Stream& s,
-    const std::string& mode) {
+    const std::string& mode,
+    int min_split_k = 1) {
   // The staged kernel needs an 8-byte aligned activation offset.
   auto& compute_encoder = metal::get_command_encoder(s);
   if ((x.dtype() != float32) && (x.offset() % 8 != 0)) {
@@ -1591,7 +1624,8 @@ void qmm_splitk_nax(
         K,
         d,
         s,
-        mode);
+        mode,
+        min_split_k);
   }
 
   int bm = (M <= 32) ? 32 : 64;
@@ -1609,7 +1643,8 @@ void qmm_splitk_nax(
     group_dims = MTL::Size(32 * wm, 1, 1);
   }
 
-  int split_k = qmm_nax_k_partitions(M, N, K, group_size);
+  int split_k =
+      std::max(min_split_k, qmm_nax_k_partitions(M, N, K, group_size));
   if (split_k == 1) {
     return qmm_nax(
         x,
@@ -1726,7 +1761,8 @@ void qmm_splitk(
     int K,
     metal::Device& d,
     const Stream& s,
-    const std::string& mode) {
+    const std::string& mode,
+    int min_split_k = 1) {
   // The split-K NAX route.
   if (use_qmm_nax_splitk(x, M, N, K, mode, group_size)) {
     return qmm_splitk_nax(
@@ -1743,7 +1779,8 @@ void qmm_splitk(
         K,
         d,
         s,
-        mode);
+        mode,
+        min_split_k);
   }
 
   // Choose split_k to target ~512 threadgroups
@@ -1751,7 +1788,7 @@ void qmm_splitk(
   int n_tiles = (N + bn - 1) / bn;
   int m_tiles = (M + bm - 1) / bm;
   int current_tgs = n_tiles * m_tiles;
-  int split_k = std::max(1, 512 / current_tgs);
+  int split_k = std::max(min_split_k, 512 / current_tgs);
 
   // Each K partition must be a whole number of BK-wide (32) K-tiles as well as
   // whole quantization groups. The qmm_t_splitk kernels tile K by BK=32 and do
@@ -2481,9 +2518,76 @@ void dispatch_qmm_t(
     int K,
     metal::Device& d,
     const Stream& s,
-    QuantizationMode qmode) {
+    QuantizationMode qmode,
+    QuantizedMatmulKernel selected = QuantizedMatmulKernel::Auto) {
   int vector_limit = get_qmv_batch_limit(K, N, d);
   auto mode = quantization_mode_to_string(qmode);
+
+  // Run the kernel that the caller selected, or throw if it cannot run.
+  if (selected != QuantizedMatmulKernel::Auto) {
+    int B = out.size() / M / N;
+    auto run = [&](auto kernel, auto... args) {
+      kernel(
+          x,
+          w,
+          scales,
+          biases,
+          global_scale,
+          out,
+          group_size,
+          bits,
+          M,
+          N,
+          K,
+          d,
+          s,
+          mode,
+          args...);
+    };
+    switch (selected) {
+      case QuantizedMatmulKernel::Qmv:
+        return run(qmv);
+      case QuantizedMatmulKernel::QmvWide:
+        return run(qmv_wide);
+      case QuantizedMatmulKernel::QmvMma:
+        if (B == 1 && supports_qmv_mma(x, w, scales, qmode, bits, M, N, K)) {
+          return run(qmv_mma);
+        }
+        break;
+      case QuantizedMatmulKernel::Qmm:
+        return qmm(
+            x,
+            w,
+            scales,
+            biases,
+            global_scale,
+            out,
+            true,
+            group_size,
+            bits,
+            M,
+            N,
+            K,
+            d,
+            s,
+            mode);
+      case QuantizedMatmulKernel::QmmSplitk:
+        if (int split_k = min_k_partitions(K, group_size);
+            B == 1 && split_k > 1) {
+          return run(qmm_splitk, split_k);
+        }
+        break;
+      default:
+        break;
+    }
+    std::ostringstream msg;
+    msg << "[quantized_matmul] Kernel '"
+        << quantized_matmul_kernel_to_string(selected)
+        << "' does not support batch size " << B << ", M = " << M
+        << ", N = " << N << ", K = " << K << " with " << bits << " bits, "
+        << "group size " << group_size << " and type " << x.dtype() << ".";
+    throw std::runtime_error(msg.str());
+  }
 
   // For few rows use qmv_mma when N/K is large enough.
   if (non_batched && (M <= 16) &&
@@ -2611,7 +2715,10 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   // Make sure the last two dims of x and w, s, b are contiguous. This should
   // be relaxed for x.
-  array x = ensure_row_contiguous_matrix(inputs[0], d, s);
+  // With a selected kernel, M must depend only on the shape of x.
+  array x = (kernel_ == QuantizedMatmulKernel::Auto)
+      ? ensure_row_contiguous_matrix(inputs[0], d, s)
+      : ensure_row_contiguous(inputs[0], d, s);
   array w = ensure_row_contiguous_matrix(inputs[1], d, s);
   array scales = ensure_row_contiguous_matrix(inputs[2], d, s);
   std::optional<array> biases = std::nullopt;
@@ -2644,7 +2751,8 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
         K,
         d,
         s,
-        mode_);
+        mode_,
+        kernel_);
     return;
   }
 

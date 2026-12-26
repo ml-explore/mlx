@@ -873,6 +873,7 @@ TEST_CASE("test int8 qmm edge cases") {
                 bits,
                 "affine",
                 std::nullopt,
+                "auto",
                 Device::gpu);
             eval(out);
 
@@ -914,6 +915,7 @@ TEST_CASE("test int8 qmm edge cases") {
           4,
           "affine",
           std::nullopt,
+          "auto",
           Device::gpu);
       eval(out);
       auto r0 = slice(out, {0, 0}, {1, N}, Device::gpu);
@@ -967,6 +969,7 @@ TEST_CASE("test int8 qmm edge cases") {
             bits,
             "affine",
             std::nullopt,
+            "auto",
             Device::gpu);
         eval(out);
 
@@ -1012,6 +1015,7 @@ TEST_CASE("test int8 qmm edge cases") {
             bits,
             "affine",
             std::nullopt,
+            "auto",
             Device::gpu);
         auto ref = matmul(
             astype(x, float32, Device::gpu),
@@ -1047,7 +1051,17 @@ TEST_CASE("test int8 qmm edge cases") {
       auto w_b = full({N, K / 128}, c.w_val, bfloat16, Device::gpu);
       auto x = full({M, K}, c.x_val, bfloat16, Device::gpu);
       auto out = quantized_matmul(
-          x, w_q, w_s, w_b, true, 128, 4, "affine", std::nullopt, Device::gpu);
+          x,
+          w_q,
+          w_s,
+          w_b,
+          true,
+          128,
+          4,
+          "affine",
+          std::nullopt,
+          "auto",
+          Device::gpu);
       eval(out);
       auto delta =
           abs(astype(out, float32, Device::gpu) - c.expected, Device::gpu);
@@ -1070,7 +1084,17 @@ TEST_CASE("test int8 qmm edge cases") {
           full({s.N, s.K / 128}, std::ldexp(1.0f, -10), bfloat16, Device::gpu);
       auto x = full({s.M, s.K}, std::ldexp(1.0f, 122), bfloat16, Device::gpu);
       auto out = quantized_matmul(
-          x, w_q, w_s, w_b, true, 128, 4, "affine", std::nullopt, Device::gpu);
+          x,
+          w_q,
+          w_s,
+          w_b,
+          true,
+          128,
+          4,
+          "affine",
+          std::nullopt,
+          "auto",
+          Device::gpu);
       eval(out);
       float expected = std::ldexp(9.0f * (s.K / 256), 120);
       CHECK(all(isfinite(out, Device::gpu), Device::gpu).item<bool>());
@@ -1092,7 +1116,17 @@ TEST_CASE("test int8 qmm edge cases") {
     auto w_b = full({N, K / 128}, 1.0f, bfloat16, Device::gpu);
     auto x = full({M, K}, 3e36f, bfloat16, Device::gpu);
     auto out = quantized_matmul(
-        x, w_q, w_s, w_b, true, 128, 4, "affine", std::nullopt, Device::gpu);
+        x,
+        w_q,
+        w_s,
+        w_b,
+        true,
+        128,
+        4,
+        "affine",
+        std::nullopt,
+        "auto",
+        Device::gpu);
     eval(out);
     CHECK(all(equal(out, array(inf_val, bfloat16), Device::gpu), Device::gpu)
               .item<bool>());
@@ -1118,7 +1152,17 @@ TEST_CASE("test int8 qmm edge cases") {
     }
     auto x = astype(array(x_data.data(), {M, K}), bfloat16, Device::gpu);
     auto out = quantized_matmul(
-        x, q[0], q[1], q[2], true, 64, 8, "affine", std::nullopt, Device::gpu);
+        x,
+        q[0],
+        q[1],
+        q[2],
+        true,
+        64,
+        8,
+        "affine",
+        std::nullopt,
+        "auto",
+        Device::gpu);
     auto ref = matmul(
         astype(x, float32, Device::gpu),
         transpose(w_hat, Device::gpu),
