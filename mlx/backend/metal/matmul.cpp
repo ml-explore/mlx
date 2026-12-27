@@ -239,7 +239,10 @@ void steel_matmul_regular_axpby_nax(
     }
   } else if (devc == 'g') {
     if (K < 512 && (K >= 128 || out.dtype() != float32)) {
-      bk = 64;
+      // One 256-wide tile replaces four 64-wide tiles without changing the tail.
+      bk = (K >= 256 && K < 320) ? 256 : 64;
+    } else if (K % 512 >= 256 && std::min(M, N) > 64) {
+      bk = 256;
     }
   }
 
