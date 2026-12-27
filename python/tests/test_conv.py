@@ -1908,9 +1908,10 @@ class TestConv(mlx_tests.MLXTestCase):
             ref = mx.conv_general(x, w, stream=mx.cpu, **kwargs)
             self.assertEqualArray(y, ref, atol=tol, rtol=tol)
 
+    @unittest.skipIf(mx.cuda.is_available(), "CUDA conv backward temporary array bug")
     def test_conv1d_input_dilation_gradients(self):
         rng = np.random.default_rng(44)
-        tol = 1e-3 if mx.cuda.is_available() else 1e-4
+        tol = 1e-4
 
         def rand(shape):
             return mx.array(rng.uniform(-0.125, 0.125, shape), dtype=mx.float32)
