@@ -157,6 +157,7 @@ std::string quantization_mode_to_string(QuantizationMode mode);
 QuantizationMode string_to_quantization_mode(
     const std::string& mode,
     std::string_view error_tag = "");
+std::pair<int, int> quantization_params_from_mode(QuantizationMode mode);
 
 class Abs : public UnaryPrimitive {
  public:
@@ -1706,13 +1707,15 @@ class QQMatmul : public UnaryPrimitive {
  public:
   explicit QQMatmul(
       Stream stream,
-      int group_size,
-      int bits,
-      QuantizationMode mode)
+      QuantizationMode mode_x,
+      QuantizationMode mode_w,
+      bool has_global_scale_x = false,
+      bool has_global_scale_w = false)
       : UnaryPrimitive(stream),
-        group_size_(group_size),
-        bits_(bits),
-        mode_(mode) {}
+        mode_x_(mode_x),
+        mode_w_(mode_w),
+        has_global_scale_x_(has_global_scale_x),
+        has_global_scale_w_(has_global_scale_w) {}
 
   void eval_cpu(const std::vector<array>& inputs, array& out) override;
   void eval_gpu(const std::vector<array>& inputs, array& out) override;
@@ -1723,13 +1726,15 @@ class QQMatmul : public UnaryPrimitive {
   bool is_equivalent(const Primitive& other) const override;
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
   auto state() const {
-    return std::make_tuple(group_size_, bits_, mode_);
+    return std::make_tuple(
+        mode_x_, mode_w_, has_global_scale_x_, has_global_scale_w_);
   }
 
  private:
-  int group_size_;
-  int bits_;
-  QuantizationMode mode_;
+  QuantizationMode mode_x_;
+  QuantizationMode mode_w_;
+  bool has_global_scale_x_;
+  bool has_global_scale_w_;
 };
 
 class GatherQMM : public UnaryPrimitive {
@@ -1776,15 +1781,17 @@ class GatherQQMM : public UnaryPrimitive {
  public:
   explicit GatherQQMM(
       Stream stream,
-      int group_size,
-      int bits,
-      QuantizationMode mode,
+      QuantizationMode mode_x,
+      QuantizationMode mode_w,
+      bool has_global_scale_x = false,
+      bool has_global_scale_w = false,
       bool left_sorted = false,
       bool right_sorted = false)
       : UnaryPrimitive(stream),
-        group_size_(group_size),
-        bits_(bits),
-        mode_(mode),
+        mode_x_(mode_x),
+        mode_w_(mode_w),
+        has_global_scale_x_(has_global_scale_x),
+        has_global_scale_w_(has_global_scale_w),
         left_sorted_(left_sorted),
         right_sorted_(right_sorted) {}
 
@@ -1796,13 +1803,19 @@ class GatherQQMM : public UnaryPrimitive {
   std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
   auto state() const {
     return std::make_tuple(
-        group_size_, bits_, mode_, left_sorted_, right_sorted_);
+        mode_x_,
+        mode_w_,
+        has_global_scale_x_,
+        has_global_scale_w_,
+        left_sorted_,
+        right_sorted_);
   }
 
  private:
-  int group_size_;
-  int bits_;
-  QuantizationMode mode_;
+  QuantizationMode mode_x_;
+  QuantizationMode mode_w_;
+  bool has_global_scale_x_;
+  bool has_global_scale_w_;
   bool left_sorted_;
   bool right_sorted_;
 };

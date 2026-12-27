@@ -429,7 +429,7 @@ class TestQuantized(mlx_tests.MLXTestCase):
                     x,
                     w_q,
                     scales,
-                    mode=mode,
+                    mode_x=mode,
                     global_scale_x=global_scale_x,
                     global_scale_w=global_scale_w,
                 )
@@ -475,13 +475,128 @@ class TestQuantized(mlx_tests.MLXTestCase):
                     x,
                     w_q,
                     scales,
-                    mode=mode,
+                    mode_x=mode,
                     global_scale_x=global_scale_x,
                     global_scale_w=global_scale_w,
                 )
                 y_hat = x_hat @ mx.swapaxes(w_hat, -1, -2)
                 self.assertEqual(y_q.shape, y_hat.shape)
                 self.assertLess((y_q - y_hat).abs().max(), tol)
+
+    def test_qqmm_asymmetric(self):
+        tol = 5e-2 if mx.cuda.is_available() else 1e-3
+        key = mx.random.key(0)
+        k1, k2 = mx.random.split(key)
+        modes = ["nvfp4", "mxfp4", "mxfp8"]
+        M, N, K = 32, 128, 128
+        x = mx.random.normal((M, K), key=k1)
+        w = mx.random.normal((N, K), key=k2)
+        gs_x_val = mx.max(mx.abs(x)).astype(mx.float32)
+        gs_w_val = mx.max(mx.abs(w)).astype(mx.float32)
+
+        for mode_x, mode_w in product(modes, modes):
+            gs_x_opts = [None, gs_x_val] if mode_x == "nvfp4" else [None]
+            gs_w_opts = [None, gs_w_val] if mode_w == "nvfp4" else [None]
+            for gs_x, gs_w in product(gs_x_opts, gs_w_opts):
+                with self.subTest(
+                    mode_x=mode_x,
+                    mode_w=mode_w,
+                    has_gs_x=gs_x is not None,
+                    has_gs_w=gs_w is not None,
+                ):
+                    x_hat = mx.dequantize(
+                        *mx.quantize(x, mode=mode_x, global_scale=gs_x),
+                        mode=mode_x,
+                        dtype=mx.float32,
+                        global_scale=gs_x,
+                    )
+                    w_q, scales = mx.quantize(w, mode=mode_w, global_scale=gs_w)
+                    w_hat = mx.dequantize(
+                        w_q,
+                        scales,
+                        mode=mode_w,
+                        dtype=mx.float32,
+                        global_scale=gs_w,
+                    )
+                    y_hat = x_hat @ mx.swapaxes(w_hat, -1, -2)
+                    y_q = mx.qqmm(
+                        x,
+                        w_q,
+                        scales,
+                        mode_x=mode_x,
+                        mode_w=mode_w,
+                        global_scale_x=gs_x,
+                        global_scale_w=gs_w,
+                    )
+                    self.assertEqual(y_q.shape, y_hat.shape)
+                    self.assertLess((y_q - y_hat).abs().max(), tol)
+
+                    if mx.default_device() != mx.cpu:
+                        y_unq = mx.qqmm(
+                            x,
+                            w,
+                            mode_x=mode_x,
+                            mode_w=mode_w,
+                            global_scale_x=gs_x,
+                            global_scale_w=gs_w,
+                        )
+                        self.assertTrue(mx.array_equal(y_q, y_unq))
+
+        if mx.default_device() != mx.cpu:
+            cotan = mx.random.normal((M, N), key=k1)
+            cotan_amax = mx.max(mx.abs(cotan)).astype(mx.float32)
+            vjp_cases = [
+                ("mxfp8", "mxfp4", None, None),
+                ("mxfp8", "nvfp4", None, gs_w_val),
+                ("nvfp4", "mxfp8", gs_x_val, None),
+                ("nvfp4", "nvfp4", gs_x_val, None),
+                ("nvfp4", "nvfp4", None, gs_w_val),
+            ]
+            for mode_x, mode_w, gs_x, gs_w in vjp_cases:
+                with self.subTest(
+                    vjp=(mode_x, mode_w, gs_x is not None, gs_w is not None)
+                ):
+
+                    def fn(a, b):
+                        return mx.qqmm(
+                            a,
+                            b,
+                            mode_x=mode_x,
+                            mode_w=mode_w,
+                            global_scale_x=gs_x,
+                            global_scale_w=gs_w,
+                        )
+
+                    _, vjps = mx.vjp(fn, [x, w], [cotan])
+                    c_gs = cotan_amax if gs_x is not None else None
+                    exp_dx = mx.qqmm(
+                        cotan,
+                        w.T,
+                        mode_x=mode_x,
+                        mode_w=mode_w,
+                        global_scale_x=c_gs,
+                        global_scale_w=gs_w,
+                    )
+                    exp_dw = mx.qqmm(
+                        cotan.T,
+                        x.T,
+                        mode_x=mode_x,
+                        mode_w=mode_x,
+                        global_scale_x=c_gs,
+                        global_scale_w=gs_x,
+                    )
+                    self.assertTrue(mx.array_equal(vjps[0], exp_dx))
+                    self.assertTrue(mx.array_equal(vjps[1], exp_dw))
+
+        # Validation errors
+        with self.assertRaises(ValueError):
+            mx.qqmm(x, w, mode_x="mxfp8", mode_w="nvfp4", global_scale_x=gs_x_val)
+        with self.assertRaises(ValueError):
+            mx.qqmm(x, w, mode_x="nvfp4", mode_w="mxfp8", global_scale_w=gs_w_val)
+        x_48 = mx.zeros((8, 48))
+        w_48, s_48 = mx.quantize(mx.zeros((16, 48)), mode="nvfp4")
+        with self.assertRaises(ValueError):
+            mx.qqmm(x_48, w_48, s_48, mode_x="mxfp8", mode_w="nvfp4")
 
     def test_qqmm_unquantized_w(self):
         if mx.default_device() == mx.cpu:
@@ -499,10 +614,15 @@ class TestQuantized(mlx_tests.MLXTestCase):
                 with self.subTest(mode=mode, layout=layout):
                     gx = mx.max(mx.abs(x)) if mode == "nvfp4" else None
                     gw = mx.max(mx.abs(w)) if mode == "nvfp4" else None
-                    y = mx.qqmm(x, w, mode=mode, global_scale_x=gx, global_scale_w=gw)
+                    y = mx.qqmm(x, w, mode_x=mode, global_scale_x=gx, global_scale_w=gw)
                     w_q, scales = mx.quantize(w, mode=mode, global_scale=gw)
                     y_q = mx.qqmm(
-                        x, w_q, scales, mode=mode, global_scale_x=gx, global_scale_w=gw
+                        x,
+                        w_q,
+                        scales,
+                        mode_x=mode,
+                        global_scale_x=gx,
+                        global_scale_w=gw,
                     )
                     self.assertTrue(mx.array_equal(y, y_q))
 
@@ -539,7 +659,7 @@ class TestQuantized(mlx_tests.MLXTestCase):
                     x,
                     w_q,
                     scales,
-                    mode="nvfp4",
+                    mode_x="nvfp4",
                     global_scale_x=global_scale_x,
                     global_scale_w=global_scale_w,
                 )
@@ -569,7 +689,7 @@ class TestQuantized(mlx_tests.MLXTestCase):
                 w_hat = mx.dequantize(w_q, scales, mode=mode, dtype=mx.float32)
 
                 expected = x_hat @ mx.swapaxes(w_hat, -1, -2)
-                actual = mx.qqmm(x, w_q, scales, mode=mode)
+                actual = mx.qqmm(x, w_q, scales, mode_x=mode)
                 delta = mx.abs(actual.astype(mx.float32) - expected)
                 relative_error = delta.max() / mx.abs(expected).max()
                 tol = 3e-2 if mx.default_device() == mx.gpu else 4e-2
@@ -579,9 +699,13 @@ class TestQuantized(mlx_tests.MLXTestCase):
         x = mx.zeros((32, 128))
         w = mx.zeros((64, 128))
         with self.assertRaises(ValueError):
-            mx.qqmm(x, w, mode="affine")
+            mx.qqmm(x, w, mode_x="affine")
         with self.assertRaises(ValueError):
-            mx.gather_qqmm(x, w, mode="affine")
+            mx.qqmm(x, w, mode_x="nvfp4", mode_w="affine")
+        with self.assertRaises(ValueError):
+            mx.gather_qqmm(x, w, mode_x="affine")
+        with self.assertRaises(ValueError):
+            mx.gather_qqmm(x, w, mode_x="nvfp4", mode_w="affine")
 
     def test_qmm(self):
         key = mx.random.key(0)
@@ -1551,7 +1675,7 @@ class TestQuantized(mlx_tests.MLXTestCase):
                     x,
                     q,
                     s,
-                    mode="nvfp4",
+                    mode_x="nvfp4",
                     global_scale_x=global_scale_x,
                     global_scale_w=global_scale_w,
                 )
@@ -1563,7 +1687,7 @@ class TestQuantized(mlx_tests.MLXTestCase):
                         x,
                         mx.pad(q, [(0, (-n) % 8), (0, 0)]),
                         mx.pad(s, [(0, (-n) % 8), (0, 0)]),
-                        mode="nvfp4",
+                        mode_x="nvfp4",
                         global_scale_x=global_scale_x,
                         global_scale_w=global_scale_w,
                     )
@@ -2638,9 +2762,86 @@ class TestQuantized(mlx_tests.MLXTestCase):
                     scales,
                     lhs_indices,
                     rhs_indices,
-                    mode=mode,
+                    mode_x=mode,
                     global_scale_x=global_scale_x,
                     global_scale_w=global_scale_w,
+                )
+                y_hat = mx.gather_mm(
+                    x_hat, mx.swapaxes(w_hat, -1, -2), lhs_indices, rhs_indices
+                )
+                self.assertEqual(y_q.shape, y_hat.shape)
+                self.assertLess((y_q - y_hat).abs().max(), 1e-3)
+
+    def test_gather_qqmm_asymmetric(self):
+        if mx.default_device() == mx.cpu:
+            self.skipTest("Not implemented for CPU")
+            return
+
+        key = mx.random.key(0)
+        k1, k2 = mx.random.split(key)
+        E, M, N, K = 3, 16, 64, 128
+        x = mx.random.normal((2, M, K), key=k1)
+        w = mx.random.normal((E, N, K), key=k2)
+        lhs_indices = mx.array([0, 1])
+        rhs_indices = mx.array([2, 0])
+        gs_x_val = mx.max(mx.abs(x)).astype(mx.float32)
+        gs_w_val = mx.max(mx.abs(w), axis=(1, 2)).astype(mx.float32)
+
+        cases = [
+            ("mxfp8", "mxfp4", None, None),
+            ("mxfp4", "mxfp8", None, None),
+            ("mxfp8", "nvfp4", None, None),
+            ("mxfp8", "nvfp4", None, gs_w_val),
+            ("nvfp4", "mxfp8", gs_x_val, None),
+            ("nvfp4", "nvfp4", gs_x_val, None),
+            ("nvfp4", "nvfp4", None, gs_w_val),
+        ]
+        for mode_x, mode_w, gs_x, gs_w in cases:
+            with self.subTest(
+                mode_x=mode_x,
+                mode_w=mode_w,
+                has_gs_x=gs_x is not None,
+                has_gs_w=gs_w is not None,
+            ):
+                x_hat = mx.dequantize(
+                    *mx.quantize(x, mode=mode_x, global_scale=gs_x),
+                    mode=mode_x,
+                    dtype=mx.float32,
+                    global_scale=gs_x,
+                )
+                if gs_w is not None:
+                    qs = [
+                        mx.quantize(w[e], mode=mode_w, global_scale=gs_w[e])
+                        for e in range(E)
+                    ]
+                    w_q = mx.stack([q for q, _ in qs])
+                    scales = mx.stack([s for _, s in qs])
+                    w_hat = mx.stack(
+                        [
+                            mx.dequantize(
+                                q,
+                                s,
+                                mode=mode_w,
+                                dtype=mx.float32,
+                                global_scale=gs_w[e],
+                            )
+                            for e, (q, s) in enumerate(qs)
+                        ]
+                    )
+                else:
+                    w_q, scales = mx.quantize(w, mode=mode_w)
+                    w_hat = mx.dequantize(w_q, scales, mode=mode_w, dtype=mx.float32)
+
+                y_q = mx.gather_qqmm(
+                    x,
+                    w_q,
+                    scales,
+                    lhs_indices,
+                    rhs_indices,
+                    mode_x=mode_x,
+                    mode_w=mode_w,
+                    global_scale_x=gs_x,
+                    global_scale_w=gs_w,
                 )
                 y_hat = mx.gather_mm(
                     x_hat, mx.swapaxes(w_hat, -1, -2), lhs_indices, rhs_indices
@@ -2688,7 +2889,7 @@ class TestQuantized(mlx_tests.MLXTestCase):
                 scales_w,
                 lhs,
                 rhs,
-                mode="nvfp4",
+                mode_x="nvfp4",
                 global_scale_x=global_scale_x,
                 global_scale_w=global_scale_w,
                 sorted_indices=sorted_indices,

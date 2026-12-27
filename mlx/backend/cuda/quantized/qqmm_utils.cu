@@ -74,10 +74,11 @@ __global__ void compute_qqmm_pointers(
     float* beta_out,
     const float* tensor_amax_x,
     const float* tensor_amax_w) {
-  // Compute alpha = tensor_amax_x * tensor_amax_w / (448 * 6)^2
-  constexpr float inv_scale_sq =
-      1.0f / (F8E4M3_MAX * F4E2M1_MAX * F8E4M3_MAX * F4E2M1_MAX);
-  *alpha_out = (*tensor_amax_x) * (*tensor_amax_w) * inv_scale_sq;
+  constexpr float scale_max = F8E4M3_MAX * F4E2M1_MAX;
+  constexpr float inv_scale_sq = 1.0f / (scale_max * scale_max);
+  float amax_x = tensor_amax_x ? *tensor_amax_x : scale_max;
+  float amax_w = tensor_amax_w ? *tensor_amax_w : scale_max;
+  *alpha_out = amax_x * amax_w * inv_scale_sq;
   *beta_out = 0.0f;
 }
 
@@ -237,21 +238,25 @@ void swizzle_scales(
 void compute_qqmm_pointers(
     array& alpha_out,
     array& beta_out,
-    const array& tensor_amax_x,
-    const array& tensor_amax_w,
+    const std::optional<array>& tensor_amax_x,
+    const std::optional<array>& tensor_amax_w,
     cu::CommandEncoder& enc) {
-  enc.set_input_array(tensor_amax_x);
-  enc.set_input_array(tensor_amax_w);
+  if (tensor_amax_x) {
+    enc.set_input_array(*tensor_amax_x);
+  }
+  if (tensor_amax_w) {
+    enc.set_input_array(*tensor_amax_w);
+  }
   enc.set_output_array(alpha_out);
   enc.set_output_array(beta_out);
   enc.add_kernel_node(
       cu::compute_qqmm_pointers,
       dim3(1),
       dim3(1),
-      gpu_ptr<void>(alpha_out),
-      gpu_ptr<void>(beta_out),
-      gpu_ptr<void>(tensor_amax_x),
-      gpu_ptr<void>(tensor_amax_w));
+      gpu_ptr<float>(alpha_out),
+      gpu_ptr<float>(beta_out),
+      tensor_amax_x ? gpu_ptr<float>(*tensor_amax_x) : nullptr,
+      tensor_amax_w ? gpu_ptr<float>(*tensor_amax_w) : nullptr);
 }
 
 } // namespace mlx::core

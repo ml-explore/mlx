@@ -329,7 +329,9 @@ svd(const array& a, bool compute_uv, StreamOrDevice s /* = {} */) {
 }
 
 array inv_impl(const array& a, bool tri, bool upper, StreamOrDevice s) {
-  check_cpu_stream(s, "[linalg::inv]");
+  if (!tri || !metal::is_available()) {
+    check_cpu_stream(s, "[linalg::inv]");
+  }
   check_float(a.dtype(), "[linalg::inv]");
 
   if (a.ndim() < 2) {
@@ -545,7 +547,9 @@ array cholesky_inv(
     const array& L,
     bool upper /* = false */,
     StreamOrDevice s /* = {} */) {
-  check_cpu_stream(s, "[linalg::cholesky_inv]");
+  if (!metal::is_available()) {
+    check_cpu_stream(s, "[linalg::cholesky_inv]");
+  }
   check_float(L.dtype(), "[linalg::cholesky_inv]");
 
   if (L.ndim() < 2) {
@@ -563,10 +567,11 @@ array cholesky_inv(
   }
 
   array L_inv = tri_inv(L, upper, s);
+  array L_inv_t = swapaxes(L_inv, -1, -2, s);
   if (upper) {
-    return matmul(L_inv, swapaxes(L_inv, -1, -2, s), s);
+    return matmul(L_inv, L_inv_t, /* allow_tf32 = */ false, s);
   } else {
-    return matmul(swapaxes(L_inv, -1, -2, s), L_inv, s);
+    return matmul(L_inv_t, L_inv, /* allow_tf32 = */ false, s);
   }
 }
 
@@ -709,7 +714,9 @@ void validate_lu(
     const array& a,
     const StreamOrDevice& stream,
     const std::string& fname) {
-  check_cpu_stream(stream, fname);
+  if (!metal::is_available()) {
+    check_cpu_stream(stream, fname);
+  }
   check_float(a.dtype(), fname);
 
   if (a.ndim() < 2) {
