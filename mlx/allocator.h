@@ -23,9 +23,9 @@ class CommandEncoder;
 allocator::Data malloc_async(size_t size, CommandEncoder& encoder);
 } // namespace mlx::core::cu
 
-namespace mlx::core::metal {
-class CommandEncoder;
-}
+namespace mlx::core {
+class BufferPool;
+} // namespace mlx::core
 
 namespace mlx::core::allocator {
 
@@ -131,7 +131,7 @@ class Data {
       : buffer_(buffer), deleter_(std::move(d)), owned_(owned) {}
   friend Data malloc(size_t size);
   friend Data cu::malloc_async(size_t size, cu::CommandEncoder& encoder);
-  friend class metal::CommandEncoder;
+  friend class mlx::core::BufferPool;
 };
 
 inline Data malloc(size_t size) {

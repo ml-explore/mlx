@@ -1,10 +1,8 @@
 // Copyright © 2023-2024 Apple Inc.
 
 #include <algorithm>
-#include <atomic>
 #include <cstdlib>
 #include <functional>
-#include <map>
 #include <sstream>
 
 #include <fmt/format.h>
@@ -18,7 +16,6 @@
 #define CA_PRIVATE_IMPLEMENTATION
 #define MTL_PRIVATE_IMPLEMENTATION
 
-#include "mlx/backend/common/buffer_cache.h"
 #include "mlx/backend/common/utils.h"
 #include "mlx/backend/metal/allocator.h"
 #include "mlx/backend/metal/device.h"
@@ -352,51 +349,12 @@ MTL::Library* load_library(
 
 } // namespace
 
-// Freed buffers that pending command buffers still hold.
-struct CommandEncoder::BufferPool {
-  std::mutex mutex;
-  std::multimap<size_t, std::weak_ptr<Allocation>> available;
-};
-
-struct CommandEncoder::Allocation {
-  allocator::Data data;
-  std::weak_ptr<BufferPool> pool;
-  // 0 if another stream can use the buffer.
-  uint64_t eval_id;
-  // Made in malloc(), so that the deleter does not allocate.
-  decltype(BufferPool::available)::node_type entry;
-};
-
-struct CommandEncoder::BufferLease {
-  std::shared_ptr<Allocation> allocation;
-
-  void operator()(allocator::Buffer) {
-    // Free the buffer if no command buffer holds it.
-    if (auto pool = allocation->pool.lock();
-        pool && allocation.use_count() > 1) {
-      std::lock_guard lock(pool->mutex);
-      pool->available.insert(std::move(allocation->entry));
-    }
-    allocation.reset();
-  }
-};
-
-namespace {
-
-uint64_t new_eval_id() {
-  static std::atomic<uint64_t> next{1};
-  return next++;
-}
-
-} // namespace
-
 CommandEncoder::CommandEncoder(
     Device& d,
     int index,
     ResidencySets& residency_sets)
     : device_(d),
       buffer_pool_(std::make_shared<BufferPool>()),
-      eval_id_(new_eval_id()),
       residency_sets_(residency_sets) {
   auto pool = new_scoped_memory_pool();
   queue_ = NS::TransferPtr(device_.mtl_device()->newCommandQueue());
@@ -467,12 +425,8 @@ void CommandEncoder::set_output_array(
     int idx,
     int64_t offset /* = 0 */) {
   // A donated buffer joins this command buffer.
-  if (auto* lease = a.data_shared_ptr()->deleter_.target<BufferLease>()) {
-    const auto& allocation = lease->allocation;
-    if (allocations_.emplace(a.buffer().ptr(), allocation).second) {
-      allocation->pool = buffer_pool_;
-    }
-    allocation->eval_id = eval_id_;
+  if (auto allocation = buffer_pool_->adopt(a)) {
+    allocations_.emplace(a.buffer().ptr(), std::move(allocation));
   }
   // Add barriers before adding the output to the output set
   set_input_array(a, idx, offset);
@@ -507,53 +461,25 @@ allocator::Data CommandEncoder::malloc(size_t size) {
   if (size == 0) {
     return allocator::malloc(0);
   }
-  std::shared_ptr<Allocation> allocation;
+  std::shared_ptr<BufferPool::Allocation> allocation;
   // Skip the pool on overflow.
   if (size_t aligned_size = align_buffer_size(size); aligned_size >= size) {
-    auto& available = buffer_pool_->available;
-    std::lock_guard lock(buffer_pool_->mutex);
-    auto it = available.lower_bound(aligned_size);
-    while (!allocation && it != available.end() &&
-           buffer_fits(it->first, aligned_size, vm_page_size)) {
-      auto entry = available.extract(it++);
-      allocation = entry.mapped().lock();
-      if (allocation) {
-        allocation->entry = std::move(entry);
-      }
-    }
+    allocation = buffer_pool_->reuse(aligned_size, vm_page_size);
   }
   if (!allocation) {
-    allocation = std::make_shared<Allocation>(
-        Allocation{allocator::malloc(size), buffer_pool_, eval_id_});
-    auto* buffer = static_cast<MTL::Buffer*>(allocation->data.buffer().ptr());
-    decltype(BufferPool::available) entries;
-    allocation->entry =
-        entries.extract(entries.emplace(buffer->length(), allocation));
+    allocation = buffer_pool_->add(allocator::malloc(size));
   }
-  allocation->eval_id = eval_id_;
-  auto buffer = allocation->data.buffer();
-  allocations_.emplace(buffer.ptr(), allocation);
-  return allocator::Data(
-      buffer, BufferLease{std::move(allocation)}, /* owned = */ true);
-}
-
-std::shared_ptr<CommandEncoder::Allocation> CommandEncoder::get_allocation(
-    const array& a) const {
-  const auto& data = a.data_shared_ptr();
-  auto* lease = data ? data->deleter_.target<BufferLease>() : nullptr;
-  return lease && lease->allocation->eval_id == eval_id_ ? lease->allocation
-                                                         : nullptr;
+  allocations_.emplace(allocation->data.buffer().ptr(), allocation);
+  return BufferPool::make_data(std::move(allocation));
 }
 
 void CommandEncoder::share_array(const array& a) {
-  if (auto allocation = get_allocation(a)) {
-    allocation->eval_id = 0;
-  }
+  buffer_pool_->share(a);
 }
 
 void CommandEncoder::add_temporary(array arr) {
   // The command buffer holds a buffer from malloc() already.
-  if (!get_allocation(arr)) {
+  if (!buffer_pool_->find(arr)) {
     temporaries_.push_back(std::move(arr));
   }
 }
@@ -568,7 +494,7 @@ void CommandEncoder::reserve_retained(const array& arr, bool needs_fence) {
   // Hold only the buffers of this eval's arrays, so that the arrays can be
   // donated and their buffers reused before the command buffer completes.
   for (const auto& in : arr.inputs()) {
-    if (auto allocation = get_allocation(in)) {
+    if (auto allocation = buffer_pool_->find(in)) {
       allocations_.emplace(in.buffer().ptr(), std::move(allocation));
     }
   }
@@ -593,7 +519,7 @@ void CommandEncoder::retain_inputs(const array& arr) {
   const void* out_data = arr.data_shared_ptr().get();
   auto retain = [&](const array& a) {
     if (const auto& p = a.data_shared_ptr();
-        p && p.get() != out_data && !get_allocation(a)) {
+        p && p.get() != out_data && !buffer_pool_->find(a)) {
       pending_retained_.push_back(p);
     }
   };
@@ -802,12 +728,7 @@ void CommandEncoder::commit(std::function<void()> completion) {
     throw std::runtime_error(
         "[metal::CommandEncoder] Unable to make a command buffer.");
   }
-  {
-    std::lock_guard lock(buffer_pool_->mutex);
-    std::erase_if(buffer_pool_->available, [](const auto& entry) {
-      return entry.second.expired();
-    });
-  }
+  buffer_pool_->remove_expired();
   struct Done {
     Error* error;
     decltype(allocations_) allocations;
@@ -880,8 +801,8 @@ void CommandEncoder::commit(std::function<void()> completion) {
 }
 
 void CommandEncoder::finalize() {
-  // Change the id first, as the rest can throw.
-  eval_id_ = new_eval_id();
+  // Do this first, as the rest can throw.
+  buffer_pool_->start_new_eval();
   end_encoding();
   commit();
 }

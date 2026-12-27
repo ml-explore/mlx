@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "mlx/array.h"
+#include "mlx/backend/common/buffer_pool.h"
 #include "mlx/backend/common/custom_kernel.h"
 #include "mlx/backend/metal/metal.h"
 #include "mlx/backend/metal/resident.h"
@@ -52,7 +53,7 @@ class MLX_API CommandEncoder {
   void set_input_array(const array& a, int idx, int64_t offset = 0);
   void set_output_array(array& a, int idx, int64_t offset = 0);
   void register_output_array(const array& a);
-  // Mark the array as used by another stream.
+  // Let another stream use the array.
   void share_array(const array& a);
   allocator::Data malloc(size_t size);
 
@@ -143,14 +144,7 @@ class MLX_API CommandEncoder {
   int buffer_ops_{0};
   size_t buffer_sizes_{0};
 
-  struct Allocation;
-  struct BufferPool;
-  struct BufferLease;
-  // Get the allocation if no other stream can use the array.
-  std::shared_ptr<Allocation> get_allocation(const array& a) const;
   std::shared_ptr<BufferPool> buffer_pool_;
-  // Unique for each stream and eval.
-  uint64_t eval_id_;
 
   // The residency set and how many of its sets this queue has attached.
   ResidencySets& residency_sets_;
@@ -185,7 +179,8 @@ class MLX_API CommandEncoder {
 #endif
 
   // Allocations, array storage and raw buffers retained until commit().
-  std::unordered_map<const void*, std::shared_ptr<Allocation>> allocations_;
+  std::unordered_map<const void*, std::shared_ptr<BufferPool::Allocation>>
+      allocations_;
   std::vector<std::shared_ptr<array::Data>> pending_retained_;
   std::vector<NS::SharedPtr<MTL::Buffer>> pending_retained_buffers_;
 
@@ -193,7 +188,8 @@ class MLX_API CommandEncoder {
     NS::SharedPtr<MTL::Fence> writer;
     std::vector<NS::SharedPtr<MTL::Fence>> readers;
   };
-  // A map of buffers to the fences of prior command encoders that use them.
+  // Fences of prior command encoders that use each buffer. A new writer waits
+  // for the readers too, as malloc() can reuse a buffer that they still read.
   std::unordered_map<const void*, BufferAccess> prev_ce_accesses_;
   std::mutex outputs_mtx_;
 };

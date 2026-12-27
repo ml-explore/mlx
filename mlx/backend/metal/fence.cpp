@@ -90,6 +90,7 @@ uint32_t Fence::update(Stream stream, const array& x, bool cross_device) {
   f.count++;
 
   if (stream.device == Device::gpu) {
+    // Later reads on this stream must stop the other stream from donating x.
     metal::get_command_encoder(stream).share_array(x);
   }
 
