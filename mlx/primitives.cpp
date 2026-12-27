@@ -2052,7 +2052,15 @@ std::pair<std::vector<array>, std::vector<int>> Equal::vmap(
     const std::vector<array>& inputs,
     const std::vector<int>& axes) {
   auto [a, b, to_ax] = vmap_binary_op(inputs, axes, stream());
-  return {{equal(a, b, stream())}, {to_ax}};
+  auto operands = broadcast_arrays({a, b}, stream());
+  auto shape = operands[0].shape();
+  return {
+      {array(
+          std::move(shape),
+          bool_,
+          std::make_shared<Equal>(stream(), equal_nan_),
+          std::move(operands))},
+      {to_ax}};
 }
 
 bool Equal::is_equivalent(const Primitive& other) const {
