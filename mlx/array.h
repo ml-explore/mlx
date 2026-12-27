@@ -322,7 +322,14 @@ class MLX_API array {
   /** Detach the array from the graph. */
   void detach();
 
-  /** Get the Flags bit-field. */
+  /** Get the Flags bit-field.
+   *
+   * Note: For unevaluated lazy arrays (`!is_available()`), runtime storage
+   * layout is not yet materialized and all flags are conservatively initialized
+   * to `false`. Callers checking contiguity before scheduling custom kernels
+   * should guard with `is_available() && flags().row_contiguous` (or call
+   * `contiguous(...)`).
+   */
   const Flags& flags() const {
     return array_desc_->flags;
   }

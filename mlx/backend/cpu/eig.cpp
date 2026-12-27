@@ -252,7 +252,7 @@ void Eig::eval_cpu(
   if (compute_eigenvectors_) {
     // Set the strides and flags so the eigenvectors
     // are in the columns of the output
-    auto flags = vectors.flags();
+    array::Flags flags{true, true, true};
     auto strides = vectors.strides();
     auto ndim = a.ndim();
     std::swap(strides[ndim - 1], strides[ndim - 2]);

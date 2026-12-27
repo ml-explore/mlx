@@ -1012,11 +1012,9 @@ void multi_block_sort(
   encoder.add_temporary(argsort ? dev_vals_in : dev_idxs_in);
   if (axis == in.ndim() - 1) {
     // Copy buffer to out, no need for temporary
+    const auto& sorted = argsort ? dev_idxs_in : dev_vals_in;
     out.copy_shared_buffer(
-        argsort ? dev_idxs_in : dev_vals_in,
-        out.strides(),
-        out.flags(),
-        out.size());
+        sorted, out.strides(), sorted.flags(), out.size());
   } else {
     encoder.add_temporary(argsort ? dev_idxs_in : dev_vals_in);
     out.set_data(cu::malloc_async(out.nbytes(), encoder));

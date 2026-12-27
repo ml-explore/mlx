@@ -270,6 +270,11 @@ array::ArrayDesc::ArrayDesc(
       primitive(std::move(primitive)),
       status(Status::unscheduled),
       inputs(std::move(inputs)) {
+  if (this->primitive) {
+    // Unevaluated lazy arrays have no materialized storage layout yet; default
+    // conservatively to false until set_data(...) populates actual flags.
+    flags = {false, false, false};
+  }
   init();
 }
 

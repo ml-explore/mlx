@@ -548,6 +548,7 @@ void write_gguf(
       eval(v);
       if (!v.flags().row_contiguous) {
         v = reshape(flatten(v), v.shape());
+        eval(v);
       }
       if (!v.flags().row_contiguous) {
         throw std::runtime_error(

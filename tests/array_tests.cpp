@@ -878,3 +878,54 @@ TEST_CASE("test unaligned scalar item") {
     CHECK_EQ(static_cast<const array&>(scalar).item<uint64_t>(), expected);
   }
 }
+
+TEST_CASE("test unevaluated lazy array flags") {
+  // Eagerly constructed arrays keep their materialized layout flags.
+  array w({1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f}, {2, 3});
+  CHECK(w.is_available());
+  CHECK(w.flags().contiguous);
+  CHECK(w.flags().row_contiguous);
+  CHECK_FALSE(w.flags().col_contiguous);
+
+  // Unevaluated lazy transpose reports conservative false flags before eval.
+  auto wt = transpose(w);
+  CHECK_FALSE(wt.is_available());
+  CHECK(wt.has_primitive());
+  CHECK_FALSE(wt.flags().contiguous);
+  CHECK_FALSE(wt.flags().row_contiguous);
+  CHECK_FALSE(wt.flags().col_contiguous);
+
+  eval(wt);
+  CHECK(wt.is_available());
+  CHECK_FALSE(wt.has_primitive());
+  CHECK(wt.flags().contiguous);
+  CHECK_FALSE(wt.flags().row_contiguous);
+  CHECK(wt.flags().col_contiguous);
+
+  // Unevaluated lazy creation op also reports false flags until eval.
+  auto z = zeros({4, 8}, float32);
+  CHECK_FALSE(z.is_available());
+  CHECK(z.has_primitive());
+  CHECK_FALSE(z.flags().contiguous);
+  CHECK_FALSE(z.flags().row_contiguous);
+  CHECK_FALSE(z.flags().col_contiguous);
+
+  eval(z);
+  CHECK(z.is_available());
+  CHECK(z.flags().contiguous);
+  CHECK(z.flags().row_contiguous);
+  CHECK_FALSE(z.flags().col_contiguous);
+
+  // Unevaluated strided slice stays conservative before and after eval.
+  auto s = slice(w, {0, 0}, {2, 3}, {1, 2});
+  CHECK_FALSE(s.is_available());
+  CHECK_FALSE(s.flags().contiguous);
+  CHECK_FALSE(s.flags().row_contiguous);
+  CHECK_FALSE(s.flags().col_contiguous);
+
+  eval(s);
+  CHECK(s.is_available());
+  CHECK_FALSE(s.flags().contiguous);
+  CHECK_FALSE(s.flags().row_contiguous);
+  CHECK_FALSE(s.flags().col_contiguous);
+}
