@@ -5089,6 +5089,8 @@ class TestOps(mlx_tests.MLXTestCase):
         )
 
         ops = ["arccos", "arcsin", "arctan", "square", "sqrt"]
+        if mx.default_device() == mx.cpu or mx.metal.is_available():
+            ops.append("arctanh")
         for op in ops:
             with self.subTest(op=op):
                 np_op = getattr(np, op)
@@ -5096,6 +5098,27 @@ class TestOps(mlx_tests.MLXTestCase):
                 self.assertTrue(np.allclose(mx_op(x), np_op(x)))
 
         if mx.metal.is_available() and mx.default_device() == mx.gpu:
+            with self.subTest(op="arctanh"):
+                x = np.array(
+                    [
+                        complex(2, 0.0),
+                        complex(2, -0.0),
+                        1e20 + 1e20j,
+                        1 + 1e-30j,
+                        complex(-1, -np.finfo(np.float32).smallest_subnormal),
+                    ],
+                    dtype=np.complex64,
+                )
+                out = np.asarray(mx.arctanh(mx.array(x)))
+                expected = np.arctanh(x)
+                # A complex comparison can miss a tiny real part next to pi/2.
+                np.testing.assert_allclose(out.real, expected.real, rtol=1e-6, atol=0)
+                np.testing.assert_allclose(out.imag, expected.imag, rtol=1e-6, atol=0)
+
+                pole = mx.arctanh(mx.array(complex(-1, -0.0))).item()
+                self.assertEqual(pole, complex(-np.inf, -0.0))
+                self.assertTrue(np.signbit(pole.imag))
+
             x = mx.array(
                 [1e20 + 1e20j, 2.5e-20 - 3e-20j, 3e38 + 0j, 1e-19j], mx.complex64
             )
