@@ -145,16 +145,6 @@ Simd<T, 1> expm1(Simd<T, 1> in) {
     if (y == 0) { // adding zero turns -0 into +0
       return Simd<T, 1>{T{std::expm1(x) + R(0), y}};
     }
-    if (std::isinf(x)) {
-      if (x < 0) {
-        auto zero =
-            std::isfinite(y) ? R(0) * std::sin(y) : std::copysign(R(0), y);
-        return Simd<T, 1>{T{R(-1), zero}};
-      }
-      if (!std::isfinite(y)) {
-        return Simd<T, 1>{T{x, std::numeric_limits<R>::quiet_NaN()}};
-      }
-    }
     auto s = std::sin(y / 2);
     return Simd<T, 1>{
         T{std::expm1(x) * std::cos(y) - 2 * s * s, std::exp(x) * std::sin(y)}};

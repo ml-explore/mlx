@@ -147,19 +147,12 @@ struct Expm1 {
       if (y == 0) { // adding zero turns -0 into +0
         return {expm1f(x) + 0.0f, y};
       }
-      if (isinf(x)) {
-        if (x < 0) {
-          float zero = isfinite(y) ? 0.0f * sinf(y) : copysignf(0.0f, y);
-          return {-1.0f, zero};
-        }
-        if (!isfinite(y)) {
-          return {x, cuda::std::numeric_limits<float>::quiet_NaN()};
-        }
-      }
       float s = sinf(0.5f * y);
-      return {expm1f(x) * cosf(y) - 2.0f * s * s, expf(x) * sinf(y)};
+      float sin_y, cos_y;
+      sincosf(y, &sin_y, &cos_y);
+      return {expm1f(x) * cos_y - 2.0f * s * s, expf(x) * sin_y};
     } else {
-      return cuda::std::expm1(x);
+      return cuda::std::expm1(z);
     }
   }
 };
