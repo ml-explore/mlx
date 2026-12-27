@@ -1449,8 +1449,33 @@ class TestConv(mlx_tests.MLXTestCase):
             ( 1,  14,  14,  40,  5,      2,       2),
             ( 2,   9,   9,   8,  3,      1,       1),
             ( 1,  12,  12,  56,  7,      1,       3),
+            ( 1,  13,  17,  96,  7,      2,       3),
         )
         # fmt: on
+
+        # Cover unaligned input, partial strips and rectangular filters.
+        x = (mx.arange(2 * 9 * 11 * 24 + 1) % 5 - 2).astype(mx.bfloat16)[1:]
+        x = x.reshape(2, 9, 11, 24)
+        for kh, kw, stride in [
+            (1, 1, (1, 1)),
+            (3, 3, (2, 2)),
+            (2, 7, (1, 2)),
+            (7, 1, (2, 1)),
+            (4, 6, (1, 2)),
+            (5, 5, (2, 2)),
+            (7, 5, (1, 2)),
+        ]:
+            w = (mx.arange(24 * kh * kw) % 7 - 3).astype(mx.bfloat16)
+            for flip in (False, True):
+                self.__assert_gpu_matches_cpu(
+                    mx.conv_general,
+                    x,
+                    w.reshape(24, kh, kw, 1),
+                    stride=stride,
+                    padding=(kh // 2, kw // 2),
+                    groups=24,
+                    flip=flip,
+                )
 
         for dtype in (mx.float32, mx.float16):
             for N, H, W, C, k, stride, padding in shapes:

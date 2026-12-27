@@ -181,119 +181,115 @@ constant int ker_h [[function_constant(00)]];
 constant int ker_w [[function_constant(01)]];
 constant int str_h [[function_constant(10)]];
 constant int str_w [[function_constant(11)]];
-constant int tgp_h [[function_constant(100)]];
-constant int tgp_w [[function_constant(101)]];
+constant int weight_pairs [[function_constant(100)]];
 constant bool do_flip [[function_constant(200)]];
 
-constant int span_h = tgp_h * str_h + ker_h - 1;
-constant int span_w = tgp_w * str_w + ker_w - 1;
-constant int span_hw = span_h * span_w;
-
-template <typename T>
+template <typename T, typename IdxT>
 [[kernel]] void depthwise_conv_2d(
-    const device T* in [[buffer(0)]],
+    const device packed_vec<T, 2>* in [[buffer(0)]],
     const device T* wt [[buffer(1)]],
-    device T* out [[buffer(2)]],
-    const constant MLXConvParams<2>& params [[buffer(3)]],
-    uint3 tid [[threadgroup_position_in_grid]],
-    uint3 lid [[thread_position_in_threadgroup]],
+    device vec<T, 2>* out [[buffer(2)]],
+    const constant MLXConvParams<2>& p [[buffer(3)]],
+    const constant int64_t& offset [[buffer(4)]],
     uint3 gid [[thread_position_in_grid]],
-    uint simd_gid [[simdgroup_index_in_threadgroup]],
-    uint simd_lid [[thread_index_in_simdgroup]]) {
-  constexpr int tc = 8;
-  constexpr int tw = 8;
-  constexpr int th = 4;
-
-  constexpr int c_per_thr = 8;
-
-  constexpr int TGH = th * 2 + 6;
-  constexpr int TGW = tw * 2 + 6;
-  constexpr int TGC = tc;
-
-  threadgroup T ins[TGH * TGW * TGC];
-
-  const int n_tgblocks_h = (params.oS[0] + th - 1) / th;
-  const int n = tid.z / n_tgblocks_h;
-  const int tghid = tid.z % n_tgblocks_h;
-  const int oh = tghid * th + lid.z;
-  const int ow = gid.y;
-  const int c = gid.x;
-
-  in += n * params.in_strides[0];
-
-  // Load in
-  {
-    constexpr int n_threads = th * tw * tc;
-    const int tg_oh = (tghid * th) * str_h - params.pad[0];
-    const int tg_ow = (tid.y * tw) * str_w - params.pad[1];
-    const int tg_c = tid.x * tc;
-
-    const int thread_idx = simd_gid * 32 + simd_lid;
-    constexpr int thr_per_hw = tc / c_per_thr;
-    constexpr int hw_per_group = n_threads / thr_per_hw;
-
-    const int thr_c = thread_idx % thr_per_hw;
-    const int thr_hw = thread_idx / thr_per_hw;
-
-    for (int hw = thr_hw; hw < span_hw; hw += hw_per_group) {
-      const int h = hw / span_w;
-      const int w = hw % span_w;
-
-      const int ih = tg_oh + h;
-      const int iw = tg_ow + w;
-
-      const int in_s_offset = h * span_w * TGC + w * TGC;
-
-      if (ih >= 0 && ih < params.iS[0] && iw >= 0 && iw < params.iS[1]) {
-        const auto in_load =
-            in + ih * params.in_strides[1] + iw * params.in_strides[2] + tg_c;
-
-        MLX_MTL_PRAGMA_UNROLL
-        for (int cc = 0; cc < c_per_thr; ++cc) {
-          ins[in_s_offset + c_per_thr * thr_c + cc] =
-              in_load[c_per_thr * thr_c + cc];
-        }
-      } else {
-        MLX_MTL_PRAGMA_UNROLL
-        for (int cc = 0; cc < c_per_thr; ++cc) {
-          ins[in_s_offset + c_per_thr * thr_c + cc] = T(0);
-        }
-      }
+    uint3 grid [[threads_per_grid]],
+    uint tid [[thread_index_in_threadgroup]],
+    uint3 threads [[threads_per_threadgroup]],
+    threadgroup float2* weights [[threadgroup(0)]]) {
+  constexpr int cols = 4;
+  const int span = (cols - 1) * str_w + ker_w;
+  const IdxT pairs = p.C / 2;
+  const uint strips = (uint(p.oS[1]) + cols - 1) / cols;
+  IdxT index = gid.x;
+  uint oh = gid.y;
+  if constexpr (sizeof(IdxT) == 8) {
+    if (weight_pairs) {
+      index += offset;
+    } else {
+      // A row can exceed the maximum grid width.
+      index += IdxT(gid.y) * grid.x;
+      oh = index / (pairs * strips);
+      index %= pairs * strips;
     }
   }
 
-  threadgroup_barrier(mem_flags::mem_threadgroup);
-  wt += c * params.wt_strides[0];
+  const int area = ker_h * ker_w;
+  // Direct reads group nearby strips by up to 64 bytes of channels.
+  const uint block_pairs = weight_pairs
+      ? uint(weight_pairs)
+      : min(uint(32 / sizeof(T)), uint(pairs & -pairs));
+  const IdxT strip = index / block_pairs;
+  const uint lane = index % block_pairs;
+  const uint first_pair = (weight_pairs ? gid.y : strip / strips) * block_pairs;
+  const uint c = first_pair + lane;
 
-  const auto ins_ptr =
-      &ins[lid.z * str_h * span_w * TGC + lid.y * str_w * TGC + lid.x];
-  float o = 0.;
+  if (weight_pairs) {
+    // Transpose channel-major weights so adjacent threads read adjacent pairs.
+    for (uint i = tid; i < block_pairs * area; i += threads.x) {
+      const uint pair = i / area;
+      const uint k = i % area;
+      const auto w = wt + IdxT(first_pair + pair) * 2 * area;
+      weights[k * block_pairs + pair] = float2(w[k], w[area + k]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    // The final group may include strips beyond the last output row.
+    oh = strip / strips;
+    if (oh >= uint(p.oS[0])) {
+      return;
+    }
+  }
+
+  const IdxT ow = strip % strips * cols;
+  const IdxT ih = IdxT(oh) * str_h - p.pad[0];
+  const IdxT iw = ow * str_w - p.pad[1];
+
+  wt += IdxT(c) * 2 * area;
+  float2 acc[cols] = {};
+
   for (int h = 0; h < ker_h; ++h) {
+    if (ih + h < 0 || ih + h >= p.iS[0] || p.iS[1] == 0) {
+      continue;
+    }
+    const auto row = in + (IdxT(gid.z) * p.iS[0] + ih + h) * p.iS[1] * pairs + c;
+
+    // The maximum horizontal stride is 2 and the maximum filter width is 7.
+    vec<T, 2> window[(cols - 1) * 2 + 7];
+    MLX_MTL_PRAGMA_UNROLL
+    for (int i = 0; i < span; ++i) {
+      const IdxT x = iw + i;
+      const IdxT col = clamp(x, IdxT(0), IdxT(p.iS[1] - 1));
+      const auto value = vec<T, 2>(row[col * pairs]);
+      window[i] = x >= 0 && x < p.iS[1] ? value : vec<T, 2>(0);
+    }
+
+    MLX_MTL_PRAGMA_UNROLL
     for (int w = 0; w < ker_w; ++w) {
-      int wt_h = h;
-      int wt_w = w;
-      if (do_flip) {
-        wt_h = ker_h - h - 1;
-        wt_w = ker_w - w - 1;
+      const int tap = h * ker_w + w;
+      const int k = do_flip ? area - 1 - tap : tap;
+      const float2 weight = weight_pairs ? weights[k * block_pairs + lane]
+                                         : float2(wt[k], wt[area + k]);
+      for (int j = 0; j < cols; ++j) {
+        acc[j] = fma(float2(window[j * str_w + w]), weight, acc[j]);
       }
-      auto inv = ins_ptr[h * span_w * TGC + w * TGC];
-      auto wtv = wt[wt_h * ker_w + wt_w];
-      o += inv * wtv;
     }
   }
-  threadgroup_barrier(mem_flags::mem_none);
 
-  if (oh >= params.oS[0] || ow >= params.oS[1]) {
-    return;
+  out += ((IdxT(gid.z) * p.oS[0] + oh) * p.oS[1] + ow) * pairs + c;
+  for (int j = 0; j < cols; ++j) {
+    if (ow + j < p.oS[1]) {
+      out[j * pairs] = vec<T, 2>(acc[j]);
+    }
   }
-
-  out += n * params.out_strides[0] + oh * params.out_strides[1] +
-      ow * params.out_strides[2];
-  out[c] = static_cast<T>(o);
 }
 
-#define instantiate_depthconv2d(iname, itype) \
-  instantiate_kernel("depthwise_conv_2d_" #iname, depthwise_conv_2d, itype)
+#define instantiate_depthconv2d(iname, itype)                         \
+  instantiate_kernel(                                                 \
+      "depthwise_conv_2d_" #iname, depthwise_conv_2d, itype, int32_t) \
+  instantiate_kernel(                                                 \
+      "depthwise_conv_2d_" #iname "_large",                           \
+      depthwise_conv_2d,                                              \
+      itype,                                                          \
+      int64_t)
 
 instantiate_depthconv2d(float32, float);
 instantiate_depthconv2d(float16, half);
