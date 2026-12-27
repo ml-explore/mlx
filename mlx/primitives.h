@@ -2262,10 +2262,7 @@ class DynamicSliceUpdate : public UnaryPrimitive {
 
 class Softmax : public UnaryPrimitive {
  public:
-  explicit Softmax(
-      Stream stream,
-      bool precise,
-      bool zero_if_all_neg_inf = false)
+  explicit Softmax(Stream stream, bool precise, bool zero_if_all_neg_inf)
       : UnaryPrimitive(stream),
         precise_(precise),
         zero_if_all_neg_inf_(zero_if_all_neg_inf) {}

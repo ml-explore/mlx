@@ -124,10 +124,6 @@ void softmax(
 
 void Softmax::eval_cpu(const std::vector<array>& inputs, array& out) {
   assert(inputs.size() == 1);
-  if (out.size() == 0) {
-    out.set_data(allocator::malloc(0));
-    return;
-  }
 
   // Make sure that the last dimension is contiguous
   auto set_output = [s = stream(), &out](const array& x) {

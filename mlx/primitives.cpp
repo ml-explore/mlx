@@ -5743,19 +5743,19 @@ std::pair<std::vector<array>, std::vector<int>> Softmax::vmap(
   assert(inputs.size() == 1);
   assert(axes.size() == 1);
 
-  auto ax = axes[0];
-  auto in = inputs[0];
-  if (ax == (in.ndim() - 1)) {
-    in = swapaxes(in, -1, -2, stream());
-    ax = in.ndim() - 2;
+  std::vector<int> softmax_axes;
+
+  // We are vectorizing over an axis other than the last one so keep the
+  // softmax axis unchanged
+  if (axes[0] >= 0 && axes[0] < inputs[0].ndim() - 1) {
+    softmax_axes.push_back(-1);
+  } else {
+    softmax_axes.push_back(-2);
   }
   return {
-      {array(
-          in.shape(),
-          in.dtype(),
-          std::make_shared<Softmax>(stream(), precise_, zero_if_all_neg_inf_),
-          {in})},
-      {ax}};
+      {softmax(
+          inputs[0], softmax_axes, precise_, zero_if_all_neg_inf_, stream())},
+      axes};
 }
 
 std::vector<array> Softmax::vjp(
@@ -5779,11 +5779,12 @@ std::vector<array> Softmax::jvp(
     const std::vector<int>& argnums) {
   assert(primals.size() == 1);
   assert(tangents.size() == 1);
-  auto s = array(
-      primals[0].shape(),
-      primals[0].dtype(),
-      std::make_shared<Softmax>(stream(), precise_, zero_if_all_neg_inf_),
-      {primals[0]});
+  auto s = softmax(
+      primals[0],
+      std::vector<int>{-1},
+      precise_,
+      zero_if_all_neg_inf_,
+      stream());
   auto sv = multiply(s, tangents[0], stream());
   return {subtract(
       sv,

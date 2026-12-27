@@ -487,6 +487,11 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
             )
             self.assertTrue(mx.allclose(ref, out, atol=1e-3, rtol=1e-3))
 
+        # All the visible scores overflow to -inf.
+        q, k = mx.full(q.shape, 100.0, q.dtype), mx.full(k.shape, -100.0, k.dtype)
+        out = mx.fast.scaled_dot_product_attention(q, k, v, scale=1.0, mask="causal")
+        self.assertTrue(mx.all(out == 0))
+
     @unittest.skipIf(not mx.metal.is_available(), "Metal kernel path only")
     def test_sdpa_full_head_dim_512_nax(self):
         if mx.default_device() != mx.gpu:

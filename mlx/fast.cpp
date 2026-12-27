@@ -5,6 +5,7 @@
 #include "mlx/fast.h"
 #include "mlx/fast_primitives.h"
 #include "mlx/ops.h"
+#include "mlx/ops_impl.h"
 #include "mlx/transforms.h"
 #include "mlx/transforms_impl.h"
 
@@ -918,14 +919,12 @@ array scaled_dot_product_attention(
       scores = concatenate({broadcast_to(sinks, bsx_shape, s), scores}, -1, s);
     }
     // Rows with all keys masked out are zero after the softmax.
-    scores = array(
-        scores.shape(),
-        scores.dtype(),
-        std::make_shared<Softmax>(
-            to_stream(s),
-            /* precise = */ true,
-            /* zero_if_all_neg_inf = */ true),
-        {scores});
+    scores = softmax(
+        scores,
+        std::vector<int>{-1},
+        /* precise = */ true,
+        /* zero_if_all_neg_inf = */ true,
+        s);
     if (has_sinks) {
       // Slice off scores
       auto start = Shape(scores.ndim(), 0);
