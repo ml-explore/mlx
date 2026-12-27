@@ -100,6 +100,32 @@ auto get_inputs(auto& a) {
   return std::views::take(a.inputs(), count);
 }
 
+// Release redundant input references held by non-owner sibling outputs before
+// primitive evaluation so inputs with no external aliases are donatable.
+bool release_non_owner_sibling_inputs(array& arr) {
+  if (arr.siblings().empty() || arr.is_tracer()) {
+    return false;
+  }
+  for (const auto& sib : arr.siblings()) {
+    if (sib.is_tracer()) {
+      return false;
+    }
+  }
+  const auto& owner_inputs = arr.inputs();
+  if (owner_inputs.empty()) {
+    return false;
+  }
+  bool cleared = false;
+  for (auto& sib : arr.siblings()) {
+    if (&sib.inputs() != &owner_inputs &&
+        sib.inputs().size() == owner_inputs.size()) {
+      sib.inputs().clear();
+      cleared = true;
+    }
+  }
+  return cleared;
+}
+
 } // namespace
 
 /* This class is only meant to be used in eval
@@ -335,10 +361,23 @@ array eval_impl(std::vector<array> outputs, bool async) {
         }
       }
 
-      if (arr.primitive().device() == Device::gpu) {
-        gpu::eval(arr, needs_fence.contains(arr.id()));
-      } else {
-        cpu::eval(arr);
+      bool cleared_sibling_inputs = release_non_owner_sibling_inputs(arr);
+      try {
+        if (arr.primitive().device() == Device::gpu) {
+          gpu::eval(arr, needs_fence.contains(arr.id()));
+        } else {
+          cpu::eval(arr);
+        }
+      } catch (...) {
+        if (cleared_sibling_inputs &&
+            arr.status() == array::Status::unscheduled) {
+          for (auto& sib : arr.siblings()) {
+            if (sib.inputs().empty()) {
+              sib.inputs() = arr.inputs();
+            }
+          }
+        }
+        throw;
       }
 
 #ifndef NDEBUG
