@@ -236,12 +236,15 @@ Buffer MetalAllocator::make_buffer(
     std::function<void(void*)> deleter) {
   // Metal calls the block when it frees the buffer, after all command buffers
   // that retain it complete.
-  auto buf =
-      device_->newBuffer(ptr, size, resource_options, ^(void* p, NS::UInteger) {
-        if (deleter) {
+  MTL::Buffer* buf;
+  if (deleter) {
+    buf = device_->newBuffer(
+        ptr, size, resource_options, ^(void* p, NS::UInteger) {
           deleter(p);
-        }
-      });
+        });
+  } else {
+    buf = device_->newBuffer(ptr, size, resource_options, nullptr);
+  }
   if (!buf) {
     return Buffer{nullptr};
   }

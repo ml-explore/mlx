@@ -100,8 +100,7 @@ array::array(
     }
     allocator::move_to_device_memory(this->buffer());
   } else {
-    set_data(Data(
-        buffer, [](allocator::Buffer buffer) { allocator::release(buffer); }));
+    set_data(Data(buffer, allocator::release));
   }
 }
 

@@ -37,7 +37,7 @@ std::atomic<bool> python_exiting{false};
 
 // Keeps the source of an imported array alive. A Metal thread can drop it.
 struct ImportOwner {
-  nb::ndarray<nb::ro> ref;
+  nb::object ref;
 
   ~ImportOwner() {
     if (!ref.is_valid() || (PyGILState_Check() && !python_exiting)) {
@@ -47,9 +47,10 @@ struct ImportOwner {
     // source then.
     std::lock_guard lk(release_mutex);
     if (python_exiting) {
-      new nb::ndarray<nb::ro>(std::move(ref));
+      ref.release();
     } else {
-      auto released = std::move(ref);
+      nb::gil_scoped_acquire gil;
+      ref.reset();
     }
   }
 };
@@ -240,7 +241,7 @@ std::optional<mx::array> cpu_nd_array_to_mlx_no_copy(
   auto buf = mx::allocator::make_buffer(
       const_cast<void*>(nd_array.data()),
       storage_size * mx::size_of(dst_dtype),
-      [owner = ImportOwner{nd_array}](void*) {});
+      [owner = ImportOwner{nb::cast(nd_array)}](void*) {});
   // make_buffer returns a null buffer when the pointer cannot be wrapped, e.g.
   // when its alignment is not accepted by the platform.
   if (buf.ptr() == nullptr) {
@@ -253,8 +254,7 @@ std::optional<mx::array> cpu_nd_array_to_mlx_no_copy(
       // The buffer wraps caller-owned memory, so release the wrapper rather
       // than returning it to the allocator's reuse pool, which must only
       // recycle buffers it allocated itself.
-      mx::allocator::Data(
-          buf, [](mx::allocator::Buffer b) { mx::allocator::release(b); }),
+      mx::allocator::Data(buf, mx::allocator::release),
       storage_size,
       std::move(strides),
       flags,
@@ -283,7 +283,7 @@ mx::array metal_nd_array_to_mlx(
   out.set_data(
       mx::allocator::Data(
           mx::allocator::Buffer(data_handle),
-          [owner = ImportOwner{std::move(nd_array)}](mx::allocator::Buffer) {}),
+          [owner = ImportOwner{nb::cast(nd_array)}](mx::allocator::Buffer) {}),
       storage_size,
       std::move(strides),
       flags,
