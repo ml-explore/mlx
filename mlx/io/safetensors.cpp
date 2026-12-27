@@ -157,6 +157,8 @@ SafetensorsLoad load_safetensors(
     throw std::runtime_error(msg.str());
   }
   size_t offset = jsonHeaderLength + 8;
+  size_t data_size = file_size - offset;
+  size_t max_offset = 0;
 
   // Load the arrays using metadata
   std::unordered_map<std::string, array> res;
@@ -202,6 +204,7 @@ SafetensorsLoad load_safetensors(
           << "Perhaps an incomplete download or corrupt file?";
       throw std::runtime_error(msg.str());
     }
+    max_offset = std::max(max_offset, data_offsets[1]);
     res.insert(
         {item.key(),
          array(
@@ -210,6 +213,14 @@ SafetensorsLoad load_safetensors(
              std::make_shared<Load>(
                  stream, in_stream, offset + data_offsets.at(0), false),
              std::vector<array>{})});
+  }
+  if (max_offset < data_size) {
+    std::ostringstream msg;
+    msg << "[load_safetensors] File contains " << (data_size - max_offset)
+        << " unindexed trailing bytes (expected " << (offset + max_offset)
+        << " bytes, got " << file_size << "). "
+        << "Perhaps a corrupt file?";
+    throw std::runtime_error(msg.str());
   }
   return {res, metadata_map};
 }

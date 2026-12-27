@@ -794,6 +794,24 @@ class TestLoad(mlx_tests.MLXTestCase):
         self.assertEqual(loaded["x"].shape, (0, 3))
         self.assertTrue(mx.array_equal(loaded["y"], mx.ones((2, 2))))
 
+    def test_load_safetensors_trailing_bytes(self):
+        # Trailing bytes after the last tensor must be rejected
+        st_file = os.path.join(self.test_dir, "trailing.safetensors")
+        mx.save_safetensors(st_file, {"a": mx.ones((4,), dtype=mx.float32)})
+        with open(st_file, "ab") as f:
+            f.write(b"\x00" * 16)
+        with self.assertRaises(RuntimeError):
+            mx.load(st_file)
+
+        # Trailing bytes on an empty safetensors file must also be rejected
+        empty_file = os.path.join(self.test_dir, "empty_trailing.safetensors")
+        mx.save_safetensors(empty_file, {})
+        self.assertEqual(mx.load(empty_file), {})
+        with open(empty_file, "ab") as f:
+            f.write(b"\x00")
+        with self.assertRaises(RuntimeError):
+            mx.load(empty_file)
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()
