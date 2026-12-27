@@ -2052,7 +2052,15 @@ std::pair<std::vector<array>, std::vector<int>> Equal::vmap(
     const std::vector<array>& inputs,
     const std::vector<int>& axes) {
   auto [a, b, to_ax] = vmap_binary_op(inputs, axes, stream());
-  return {{equal(a, b, stream())}, {to_ax}};
+  auto operands = broadcast_arrays({a, b}, stream());
+  auto shape = operands[0].shape();
+  return {
+      {array(
+          std::move(shape),
+          bool_,
+          std::make_shared<Equal>(stream(), equal_nan_),
+          std::move(operands))},
+      {to_ax}};
 }
 
 bool Equal::is_equivalent(const Primitive& other) const {
@@ -6670,22 +6678,22 @@ std::vector<array> LUF::vjp(
   auto g1 = block(cotan, 0, k, 0, k);
   auto g2 = n > k ? block(cotan, 0, m, k, n) : block(cotan, k, m, 0, n);
 
-  auto phi_l = matmul(mT(l1), tril(g1, -1, s), s);
-  auto phi_u = matmul(triu(g1, 0, s), mT(u1), s);
+  auto phi_l = matmul(mT(l1), tril(g1, -1, s), false, s);
+  auto phi_u = matmul(triu(g1, 0, s), mT(u1), false, s);
   if (n > k) {
-    phi_l = subtract(phi_l, matmul(g2, mT(block(u, 0, k, k, n)), s), s);
+    phi_l = subtract(phi_l, matmul(g2, mT(block(u, 0, k, k, n)), false, s), s);
   } else if (m > k) {
-    phi_u = subtract(phi_u, matmul(mT(block(l, k, m, 0, k)), g2, s), s);
+    phi_u = subtract(phi_u, matmul(mT(block(l, k, m, 0, k)), g2, false, s), s);
   }
   auto phi = add(tril(phi_l, -1, s), triu(phi_u, 0, s), s);
 
   auto l1_inv_t = mT(linalg::tri_inv(l1, /* upper = */ false, s));
   auto u1_inv_t = mT(linalg::tri_inv(u1, /* upper = */ true, s));
-  auto grad = matmul(matmul(l1_inv_t, phi, s), u1_inv_t, s);
+  auto grad = matmul(matmul(l1_inv_t, phi, false, s), u1_inv_t, false, s);
   if (n > k) {
-    grad = concatenate({grad, matmul(l1_inv_t, g2, s)}, -1, s);
+    grad = concatenate({grad, matmul(l1_inv_t, g2, false, s)}, -1, s);
   } else if (m > k) {
-    grad = concatenate({grad, matmul(g2, u1_inv_t, s)}, -2, s);
+    grad = concatenate({grad, matmul(g2, u1_inv_t, false, s)}, -2, s);
   }
   return {take_along_axis(grad, expand_dims(outputs[2], -1, s), -2, s)};
 }

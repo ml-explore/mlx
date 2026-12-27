@@ -115,6 +115,24 @@ class TestVmap(mlx_tests.MLXTestCase):
                 out = mx.vmap(op, in_axes=(0, 1), out_axes=1)(x, y)
                 self.assertTrue(mx.array_equal(out, op(x, y.T).T))
 
+    def test_vmap_array_equal(self):
+        x = mx.array([[1.0, mx.nan], [2.0, 3.0], [1.0, 4.0]])
+        y = mx.array([[1.0, mx.nan], [2.0, 3.0], [1.0, mx.nan]])
+
+        for equal_nan in (False, True):
+
+            def compare(a, b):
+                return mx.array_equal(a, b, equal_nan=equal_nan)
+
+            expected = mx.stack([compare(a, b) for a, b in zip(x, y)])
+            self.assertTrue(mx.array_equal(mx.vmap(compare)(x, y), expected))
+
+            expected = mx.stack([compare(x[0], b) for b in y])
+            out = mx.vmap(compare, in_axes=(None, 0))(x[0], y)
+            self.assertTrue(mx.array_equal(out, expected))
+            out = mx.vmap(compare, in_axes=(0, None))(y, x[0])
+            self.assertTrue(mx.array_equal(out, expected))
+
     def test_tree(self):
         def my_fun(tree):
             return (tree["a"] + tree["b"][0]) * tree["b"][1]
