@@ -9,6 +9,7 @@
 #include <complex>
 #include <cstring>
 #include <functional>
+#include <limits>
 
 #ifdef _MSC_VER
 #include <intrin.h> // For _BitScanReverse
@@ -110,9 +111,7 @@ Simd<bool, 1> signbit(Simd<T, 1> in) {
 
 DEFAULT_UNARY(operator-, std::negate{})
 DEFAULT_UNARY(operator!, std::logical_not{})
-DEFAULT_UNARY(acos, std::acos)
 DEFAULT_UNARY(acosh, std::acosh)
-DEFAULT_UNARY(asin, std::asin)
 DEFAULT_UNARY(asinh, std::asinh)
 DEFAULT_UNARY(atan, std::atan)
 DEFAULT_UNARY(atanh, std::atanh)
@@ -134,6 +133,82 @@ Simd<T, 1> abs(Simd<T, 1> in) {
     return in;
   } else {
     return std::abs(in.value);
+  }
+}
+
+// Shared part of complex arcsin and arccos. The textbook formula
+// -i * log(i * z + sqrt(1 - z * z)) overflows for large z and cancels when
+// i * z and the square root are close to opposite. This follows Hull,
+// Fairgrieve and Tang, "Implementing the complex arcsine and arccosine
+// functions using exception handling" (1997), where every sum below has
+// only non-negative terms.
+//
+// Given x = |real(z)| and y = |imag(z)|, computes d and im such that
+//   arcsin(z) = atan2(real(z), d) + i * copysign(im, imag(z))
+//   arccos(z) = atan2(d, real(z)) - i * copysign(im, imag(z))
+template <typename T>
+void complex_arcsin_arccos(T x, T y, T& d, T& im) {
+  constexpr T inf = std::numeric_limits<T>::infinity();
+  constexpr T nan = std::numeric_limits<T>::quiet_NaN();
+  if (std::isnan(x) || std::isnan(y)) {
+    d = x == 0 ? T(1) : nan;
+    im = (std::isinf(x) || std::isinf(y)) ? inf : nan;
+    return;
+  }
+
+  T hi = std::max(x, y);
+  if (hi > T(1e4)) {
+    // 1 is negligible next to z * z, so im = log(2 * |z|).
+    bool both_inf = std::isinf(x) && std::isinf(y);
+    T ratio = both_inf ? T(1) : std::min(x, y) / hi;
+    d = y;
+    im = T(0.693147180559945309) + std::log(hi) +
+        T(0.5) * std::log1p(ratio * ratio);
+    return;
+  }
+
+  T r = std::hypot(x + 1, y);
+  T s = std::hypot(x - 1, y);
+  T a = T(0.5) * (r + s);
+  T rx = r + (x + 1);
+  if (x < 1) {
+    T sx = s + (1 - x);
+    T t = T(0.5) * (1 / rx + 1 / sx);
+    d = std::sqrt(T(0.5) * (a + x) * (y * y / rx + sx));
+    // y is kept out of the square root so that y * y can not underflow.
+    im = std::log1p(y * y * t + y * std::sqrt(t * (a + 1)));
+  } else {
+    T sx = s + (x - 1);
+    T am1 = T(0.5) * (y * y / rx + sx);
+    d = x == 1 ? std::sqrt(T(0.5) * (a + x) * (y * y / rx + s))
+               : y * std::sqrt(T(0.5) * (a + x) * (1 / rx + 1 / sx));
+    im = std::log1p(am1 + std::sqrt(am1 * (a + 1)));
+  }
+}
+
+template <typename T>
+Simd<T, 1> acos(Simd<T, 1> in) {
+  if constexpr (is_complex<T>) {
+    auto x = in.value.real();
+    auto y = in.value.imag();
+    decltype(x) d, im;
+    complex_arcsin_arccos(std::abs(x), std::abs(y), d, im);
+    return Simd<T, 1>{T{std::atan2(d, x), -std::copysign(im, y)}};
+  } else {
+    return std::acos(in.value);
+  }
+}
+
+template <typename T>
+Simd<T, 1> asin(Simd<T, 1> in) {
+  if constexpr (is_complex<T>) {
+    auto x = in.value.real();
+    auto y = in.value.imag();
+    decltype(x) d, im;
+    complex_arcsin_arccos(std::abs(x), std::abs(y), d, im);
+    return Simd<T, 1>{T{std::atan2(x, d), std::copysign(im, y)}};
+  } else {
+    return std::asin(in.value);
   }
 }
 
