@@ -6635,6 +6635,15 @@ bool NumberOfElements::is_equivalent(const Primitive& other) const {
       dtype_ == n_other.dtype_;
 }
 
+std::pair<std::vector<array>, std::vector<int>> QRF::vmap(
+    const std::vector<array>& inputs,
+    const std::vector<int>& axes) {
+  auto ax = axes[0] >= 0 ? 0 : -1;
+  auto a = axes[0] > 0 ? moveaxis(inputs[0], axes[0], 0, stream()) : inputs[0];
+  auto [q, r] = linalg::qr(a, stream());
+  return {{q, r}, {ax, ax}};
+}
+
 std::pair<std::vector<array>, std::vector<int>> SVD::vmap(
     const std::vector<array>& inputs,
     const std::vector<int>& axes) {

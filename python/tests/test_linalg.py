@@ -871,6 +871,41 @@ class TestLinalg(mlx_tests.MLXTestCase):
             mx.eval(A_plus)
             self.assertEqual(A_plus.shape, np.linalg.pinv(A_np).shape)
 
+    def test_pseudo_inverse_tall_wide(self):
+        # Shapes on both sides of the switch to QR on the CPU and the GPU.
+        mx.random.seed(0)
+        stream = mx.gpu if mx.metal.is_available() else mx.cpu
+        for m, n in [(16, 8), (96, 64), (200, 8), (200, 96), (4096, 96)]:
+            low_rank = mx.random.normal((m, 3)) @ mx.random.normal((3, n))
+            a = mx.stack([mx.random.normal((m, n)), low_rank, mx.zeros((m, n))])
+            for x in (a, a.swapaxes(-1, -2)):
+                with self.subTest(shape=x.shape):
+                    rcond = 10 * max(m, n) * np.finfo(np.float32).eps
+                    expected = np.linalg.pinv(np.asarray(x, np.float64), rcond)
+                    out = mx.linalg.pinv(x, stream=stream)
+                    assert_allclose(out, expected, atol=1e-4)
+                    out = mx.vmap(lambda y: mx.linalg.pinv(y, stream=stream))(x)
+                    assert_allclose(out, expected, atol=1e-4)
+
+    def test_pseudo_inverse_memory(self):
+        # The m x m factor U must not be formed: it alone would take 64 MB.
+        stream = mx.gpu if mx.metal.is_available() else mx.cpu
+        a = mx.random.normal((4000, 16))
+        mx.eval(a)
+        mx.synchronize()
+        mx.reset_peak_memory()
+        base = mx.get_active_memory()
+        mx.eval(mx.linalg.pinv(a, stream=stream))
+        self.assertLess(mx.get_peak_memory() - base, 16e6)
+
+    def test_qr_vmap(self):
+        a = mx.random.normal((5, 3, 4))
+        for ax in range(3):
+            q, r = mx.vmap(lambda x: mx.linalg.qr(x, stream=mx.cpu), in_axes=ax)(a)
+            q2, r2 = mx.linalg.qr(mx.moveaxis(a, ax, 0), stream=mx.cpu)
+            self.assertTrue(mx.array_equal(q, q2))
+            self.assertTrue(mx.array_equal(r, r2))
+
     @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
     def test_pseudo_inverse_metal(self):
         a = mx.array([[[1, 2, 3], [4, 5, 6]], [[1, 2, 3], [2, 4, 6]]], mx.float32)
