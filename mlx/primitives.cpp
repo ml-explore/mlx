@@ -5780,7 +5780,10 @@ std::pair<std::vector<array>, std::vector<int>> Softmax::vmap(
   } else {
     softmax_axes.push_back(-2);
   }
-  return {{softmax(inputs[0], softmax_axes, precise_, stream())}, axes};
+  return {
+      {softmax(
+          inputs[0], softmax_axes, precise_, zero_if_all_neg_inf_, stream())},
+      axes};
 }
 
 std::vector<array> Softmax::vjp(
@@ -5804,7 +5807,12 @@ std::vector<array> Softmax::jvp(
     const std::vector<int>& argnums) {
   assert(primals.size() == 1);
   assert(tangents.size() == 1);
-  auto s = softmax(primals[0], std::vector<int>{-1}, precise_, stream());
+  auto s = softmax(
+      primals[0],
+      std::vector<int>{-1},
+      precise_,
+      zero_if_all_neg_inf_,
+      stream());
   auto sv = multiply(s, tangents[0], stream());
   return {subtract(
       sv,
@@ -5814,7 +5822,8 @@ std::vector<array> Softmax::jvp(
 
 bool Softmax::is_equivalent(const Primitive& other) const {
   const Softmax& s_other = static_cast<const Softmax&>(other);
-  return precise_ == s_other.precise_;
+  return precise_ == s_other.precise_ &&
+      zero_if_all_neg_inf_ == s_other.zero_if_all_neg_inf_;
 }
 
 std::pair<std::vector<array>, std::vector<int>> SearchSorted::vmap(

@@ -28,7 +28,8 @@ inline __device__ T softmax_exp(T x) {
 }
 
 template <typename T, typename AccT, int BLOCK_DIM, int N_READS = 4>
-__global__ void softmax(const T* in, T* out, int axis_size) {
+__global__ void
+softmax(const T* in, T* out, int axis_size, bool zero_if_all_neg_inf) {
   auto grid = cg::this_grid();
   auto block = cg::this_thread_block();
   auto warp = cg::tiled_partition<WARP_SIZE>(block);
@@ -90,7 +91,10 @@ __global__ void softmax(const T* in, T* out, int axis_size) {
       ? local_normalizer[warp.thread_rank()]
       : AccT{};
   normalizer = cg::reduce(warp, normalizer, plus_op);
-  normalizer = 1 / normalizer;
+  // The normalizer is 0 only if all the inputs are -inf
+  if (normalizer != 0 || !zero_if_all_neg_inf) {
+    normalizer = 1 / normalizer;
+  }
 
   // Write output.
   for (int r = 0; r < cuda::ceil_div(axis_size, BLOCK_DIM * N_READS); r++) {
@@ -158,7 +162,8 @@ void Softmax::eval_gpu(const std::vector<array>& inputs, array& out) {
           block_dim(),
           gpu_ptr<DataType>(in),
           gpu_ptr<DataType>(out),
-          axis_size);
+          axis_size,
+          zero_if_all_neg_inf_);
     });
   });
 }

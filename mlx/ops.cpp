@@ -4432,6 +4432,15 @@ array softmax(
     const std::vector<int>& axes,
     bool precise /* = false */,
     StreamOrDevice s /* = {}*/) {
+  return softmax(a, axes, precise, /* zero_if_all_neg_inf = */ false, s);
+}
+
+array softmax(
+    const array& a,
+    const std::vector<int>& axes,
+    bool precise,
+    bool zero_if_all_neg_inf,
+    StreamOrDevice s) {
   auto dtype = at_least_float(a.dtype());
   if (a.size() == 0) {
     return astype(a, dtype, s);
@@ -4457,7 +4466,7 @@ array softmax(
     return array(
         a.shape(),
         dtype,
-        std::make_shared<Softmax>(to_stream(s), precise),
+        std::make_shared<Softmax>(to_stream(s), precise, zero_if_all_neg_inf),
         {astype(a, dtype, s)});
   } else {
     auto in = astype(a, dtype, s);
@@ -4466,8 +4475,11 @@ array softmax(
     }
     auto a_max = stop_gradient(max(in, axes, /*keepdims = */ true, s), s);
     auto ex = exp(subtract(in, a_max, s), s);
-    return astype(
-        divide(ex, sum(ex, axes, /*keepdims = */ true, s), s), dtype, s);
+    auto out = divide(ex, sum(ex, axes, /*keepdims = */ true, s), s);
+    if (zero_if_all_neg_inf) {
+      out = where(isneginf(a_max, s), array(0, out.dtype()), out, s);
+    }
+    return astype(out, dtype, s);
   }
 }
 

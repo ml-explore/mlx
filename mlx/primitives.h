@@ -2275,8 +2275,10 @@ class DynamicSliceUpdate : public UnaryPrimitive {
 
 class Softmax : public UnaryPrimitive {
  public:
-  explicit Softmax(Stream stream, bool precise)
-      : UnaryPrimitive(stream), precise_(precise) {}
+  explicit Softmax(Stream stream, bool precise, bool zero_if_all_neg_inf)
+      : UnaryPrimitive(stream),
+        precise_(precise),
+        zero_if_all_neg_inf_(zero_if_all_neg_inf) {}
 
   void eval_cpu(const std::vector<array>& inputs, array& out) override;
   void eval_gpu(const std::vector<array>& inputs, array& out) override;
@@ -2288,11 +2290,13 @@ class Softmax : public UnaryPrimitive {
 
   bool is_equivalent(const Primitive& other) const override;
   auto state() const {
-    return precise_;
+    return std::make_pair(precise_, zero_if_all_neg_inf_);
   };
 
  private:
   bool precise_;
+  // Output 0 instead of NaN when all the inputs along the axis are -inf.
+  bool zero_if_all_neg_inf_;
 };
 
 class SearchSorted : public UnaryPrimitive {
