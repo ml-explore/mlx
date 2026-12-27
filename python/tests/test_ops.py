@@ -1892,6 +1892,99 @@ class TestOps(mlx_tests.MLXTestCase):
         mx.eval(out)
         self.assertEqual(out.shape, (0, 2))
 
+    def test_take_along_axis_broadcast_indices(self):
+        if mx.default_device() != mx.cpu:
+            self.skipTest("CPU gather path")
+
+        a = np.arange(2 * 5 * 3 * 4).reshape(2, 5, 3, 4)
+        indices = np.array([[[[-1]], [[0]], [[2]]], [[[1]], [[-2]], [[1]]]])
+        for dt in [
+            mx.bool_,
+            mx.int8,
+            mx.int16,
+            mx.int32,
+            mx.int64,
+            mx.uint8,
+            mx.uint16,
+            mx.uint32,
+            mx.uint64,
+            mx.float16,
+            mx.float32,
+            mx.float64,
+            mx.bfloat16,
+            mx.complex64,
+        ]:
+            # Compare exactly representable values across payload dtypes.
+            x = mx.array(a % 23).astype(dt)
+            for index_dt in [
+                mx.int8,
+                mx.int16,
+                mx.int32,
+                mx.int64,
+                mx.uint8,
+                mx.uint16,
+                mx.uint32,
+                mx.uint64,
+            ]:
+                ix = (
+                    indices % a.shape[1]
+                    if index_dt in [mx.uint8, mx.uint16, mx.uint32, mx.uint64]
+                    else indices
+                )
+                idx = mx.array(ix).astype(index_dt)
+                expected = mx.array(np.take_along_axis(a % 23, ix, axis=1)).astype(dt)
+                self.assertTrue(
+                    mx.array_equal(mx.take_along_axis(x, idx, axis=-3), expected)
+                )
+
+        # Exercise broadcast batches, strided inputs, and fallback layouts.
+        x = mx.array(a)
+        y = mx.array(indices)
+        cases = [
+            (a, x, indices[:, ::-1], y[:, ::-1], 1),
+            (a.transpose(0, 1, 3, 2), x.transpose(0, 1, 3, 2), indices, y, 1),
+            (a[:1], x[:1], indices, y, 1),
+            (
+                a,
+                x,
+                np.broadcast_to(indices[:1], (2, 3, 1, 1)),
+                mx.broadcast_to(y[:1], (2, 3, 1, 1)),
+                1,
+            ),
+            (
+                a,
+                x,
+                (indices + np.arange(4)) % 5,
+                mx.array((indices + np.arange(4)) % 5),
+                1,
+            ),
+            (
+                a,
+                x,
+                np.broadcast_to(indices[:, :1], (2, 3, 1, 1)),
+                mx.broadcast_to(y[:, :1], (2, 3, 1, 1)),
+                1,
+            ),
+            (a, x, indices[:, :0], y[:, :0], 1),
+            (a[:, :, :0], x[:, :, :0], indices, y, 1),
+            (a, x, np.array([[[[1]]]]), mx.array([[[[1]]]]), 0),
+        ]
+        wide_axis = np.arange(2 * 200 * 8).reshape(2, 200, 8)
+        narrow_indices = np.array([[[-1], [-128]], [[-2], [5]]], dtype=np.int8)
+        cases.append(
+            (
+                wide_axis,
+                mx.array(wide_axis),
+                narrow_indices,
+                mx.array(narrow_indices),
+                1,
+            )
+        )
+        for a_np, a_mx, i_np, i_mx, axis in cases:
+            expected = np.take_along_axis(a_np, i_np, axis=axis)
+            out = mx.take_along_axis(a_mx, i_mx, axis=axis)
+            self.assertTrue(np.array_equal(expected, np.array(out)))
+
     def test_indexing_large_strided_view(self):
         # A strided view whose logical size fits int32 can still reach past
         # INT32_MAX elements through its strides; indexing ops must use 64-bit

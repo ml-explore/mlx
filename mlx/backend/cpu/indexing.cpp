@@ -235,12 +235,54 @@ void gather_axis(
   }
 }
 
+template <typename T, typename IdxT>
+void gather_axis_contiguous(
+    const array& src,
+    const array& ind,
+    array& out,
+    int axis,
+    size_t size_post) {
+  auto ind_ptr = ind.data<IdxT>();
+  auto src_ptr = src.data<T>();
+  auto dst_ptr = out.data<T>();
+  auto ind_ax_size = ind.shape(axis);
+  auto src_ax_size = src.shape(axis);
+  auto ind_ax_stride = ind.strides(axis);
+  auto src_ax_stride = src.strides(axis);
+  auto size_pre = out.size() / (size_post * ind_ax_size);
+
+  ContiguousIterator batch_it(ind.shape(), ind.strides(), axis);
+  for (size_t i = 0; i < size_pre; ++i) {
+    for (int j = 0; j < ind_ax_size; ++j) {
+      auto idx = offset_neg_idx(
+          ind_ptr[batch_it.loc + j * ind_ax_stride], src_ax_size);
+      std::copy_n(src_ptr + idx * src_ax_stride, size_post, dst_ptr);
+      dst_ptr += size_post;
+    }
+    src_ptr += src_ax_size * size_post;
+    batch_it.step();
+  }
+}
+
 template <typename IdxT>
 void dispatch_gather_axis(
     const array& src,
     const array& inds,
     array& out,
     const int axis) {
+  // Copy contiguous suffixes instead of reading each broadcast index again.
+  size_t size_post = out.strides(axis);
+  bool can_copy = size_post > 1 && out.size() > 0 && src.flags().row_contiguous;
+  for (int i = axis + 1; i < inds.ndim() && can_copy; ++i) {
+    can_copy = inds.shape(i) == 1 || inds.strides(i) == 0;
+  }
+  if (can_copy) {
+    dispatch_all_types(out.dtype(), [&](auto type_tag) {
+      using T = MLX_GET_TYPE(type_tag);
+      gather_axis_contiguous<T, IdxT>(src, inds, out, axis, size_post);
+    });
+    return;
+  }
   dispatch_all_types(out.dtype(), [&](auto type_tag) {
     using T = MLX_GET_TYPE(type_tag);
     gather_axis<T, IdxT>(src, inds, out, axis);
