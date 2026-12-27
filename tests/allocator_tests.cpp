@@ -64,6 +64,12 @@ TEST_CASE("test free can skip the cache") {
   CHECK_LT(get_cache_memory(), size);
 }
 
+TEST_CASE("test failed allocation throws") {
+  // Adding a header to this size overflows
+  auto size = std::numeric_limits<size_t>::max() - 3;
+  CHECK_THROWS_AS(allocator::allocator().malloc(size), std::runtime_error);
+}
+
 TEST_CASE("test peak memory is the largest active memory") {
   clear_cache();
   reset_peak_memory();
