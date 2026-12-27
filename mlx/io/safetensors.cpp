@@ -161,6 +161,7 @@ SafetensorsLoad load_safetensors(
   // Load the arrays using metadata
   std::unordered_map<std::string, array> res;
   std::unordered_map<std::string, std::string> metadata_map;
+  std::vector<std::pair<size_t, size_t>> spans;
   for (const auto& item : metadata.items()) {
     if (item.key() == "__metadata__") {
       for (const auto& meta_item : item.value().items()) {
@@ -194,7 +195,7 @@ SafetensorsLoad load_safetensors(
         throw std::runtime_error(msg.str());
       }
     }
-    if (offset + data_offsets[1] > file_size) {
+    if (data_offsets[1] > file_size - offset) {
       std::ostringstream msg;
       msg << "[load_safetensors] Tensor '" << item.key()
           << "' invalid data offsets (" << data_offsets[0] << ", "
@@ -202,6 +203,7 @@ SafetensorsLoad load_safetensors(
           << "Perhaps an incomplete download or corrupt file?";
       throw std::runtime_error(msg.str());
     }
+    spans.emplace_back(data_offsets[0], data_offsets[1]);
     res.insert(
         {item.key(),
          array(
@@ -210,6 +212,20 @@ SafetensorsLoad load_safetensors(
              std::make_shared<Load>(
                  stream, in_stream, offset + data_offsets.at(0), false),
              std::vector<array>{})});
+  }
+
+  // The format requires the arrays to be packed without overlaps or gaps.
+  std::sort(spans.begin(), spans.end());
+  size_t expected_start = 0;
+  for (const auto& [start, end] : spans) {
+    if (start != expected_start) {
+      std::ostringstream msg;
+      msg << "[load_safetensors] Invalid data offsets (" << start << ", " << end
+          << "). Expected an array starting at " << expected_start
+          << " since arrays must not overlap or leave gaps.";
+      throw std::runtime_error(msg.str());
+    }
+    expected_start = end;
   }
   return {res, metadata_map};
 }

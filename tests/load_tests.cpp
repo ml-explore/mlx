@@ -112,6 +112,126 @@ TEST_CASE("test safetensors file boundary validation") {
     write_raw_safetensors(file_path, json_header, data);
     CHECK_THROWS_AS(load_safetensors(file_path), std::runtime_error);
   }
+
+  SUBCASE("partially overlapping tensors") {
+    std::string file_path = get_temp_file("test_overlap.safetensors");
+    std::string json_header =
+        R"({"a":{"dtype":"F32","shape":[8],"data_offsets":[0,32]},)"
+        R"("b":{"dtype":"F32","shape":[8],"data_offsets":[16,48]}})";
+    std::vector<char> data(48, 0);
+
+    write_raw_safetensors(file_path, json_header, data);
+    CHECK_THROWS_AS(load_safetensors(file_path), std::runtime_error);
+  }
+
+  SUBCASE("identical tensor ranges") {
+    std::string file_path = get_temp_file("test_same_range.safetensors");
+    std::string json_header =
+        R"({"a":{"dtype":"F32","shape":[8],"data_offsets":[0,32]},)"
+        R"("b":{"dtype":"F32","shape":[8],"data_offsets":[0,32]}})";
+    std::vector<char> data(32, 0);
+
+    write_raw_safetensors(file_path, json_header, data);
+    CHECK_THROWS_AS(load_safetensors(file_path), std::runtime_error);
+  }
+
+  SUBCASE("nested tensor range") {
+    std::string file_path = get_temp_file("test_nested_range.safetensors");
+    std::string json_header =
+        R"({"a":{"dtype":"F32","shape":[8],"data_offsets":[0,32]},)"
+        R"("b":{"dtype":"F32","shape":[4],"data_offsets":[8,24]}})";
+    std::vector<char> data(32, 0);
+
+    write_raw_safetensors(file_path, json_header, data);
+    CHECK_THROWS_AS(load_safetensors(file_path), std::runtime_error);
+  }
+
+  SUBCASE("gap between tensors") {
+    std::string file_path = get_temp_file("test_gap.safetensors");
+    std::string json_header =
+        R"({"a":{"dtype":"F32","shape":[8],"data_offsets":[0,32]},)"
+        R"("b":{"dtype":"F32","shape":[8],"data_offsets":[48,80]}})";
+    std::vector<char> data(80, 0);
+
+    write_raw_safetensors(file_path, json_header, data);
+    CHECK_THROWS_AS(load_safetensors(file_path), std::runtime_error);
+  }
+
+  SUBCASE("first tensor not at offset 0") {
+    std::string file_path = get_temp_file("test_leading_gap.safetensors");
+    std::string json_header =
+        R"({"t":{"dtype":"F32","shape":[8],"data_offsets":[16,48]}})";
+    std::vector<char> data(48, 0);
+
+    write_raw_safetensors(file_path, json_header, data);
+    CHECK_THROWS_AS(load_safetensors(file_path), std::runtime_error);
+  }
+
+  SUBCASE("data_offsets wrap around") {
+    std::string file_path = get_temp_file("test_offset_wrap.safetensors");
+    std::string json_header =
+        R"({"t":{"dtype":"F32","shape":[8],)"
+        R"("data_offsets":[18446744073709551552,18446744073709551584]}})";
+    std::vector<char> data(32, 0);
+
+    write_raw_safetensors(file_path, json_header, data);
+    CHECK_THROWS_AS(load_safetensors(file_path), std::runtime_error);
+  }
+
+  SUBCASE("data_offsets end wraps around from offset 0") {
+    std::string file_path = get_temp_file("test_offset_end_wrap.safetensors");
+    std::string json_header =
+        R"({"t":{"dtype":"F32","shape":[16,536870911,536870913],)"
+        R"("data_offsets":[0,18446744073709551552]}})";
+    std::vector<char> data(32, 0);
+
+    write_raw_safetensors(file_path, json_header, data);
+    CHECK_THROWS_AS(load_safetensors(file_path), std::runtime_error);
+  }
+
+  SUBCASE("key order differs from storage order") {
+    std::string file_path = get_temp_file("test_key_order.safetensors");
+    std::string json_header =
+        R"({"a":{"dtype":"I32","shape":[2],"data_offsets":[8,16]},)"
+        R"("b":{"dtype":"I32","shape":[2],"data_offsets":[0,8]}})";
+    std::vector<int32_t> values = {1, 2, 3, 4};
+    auto bytes = reinterpret_cast<const char*>(values.data());
+    std::vector<char> data(bytes, bytes + 16);
+
+    write_raw_safetensors(file_path, json_header, data);
+    auto [dict, metadata] = load_safetensors(file_path);
+    CHECK(array_equal(dict.at("a"), array({3, 4})).item<bool>());
+    CHECK(array_equal(dict.at("b"), array({1, 2})).item<bool>());
+  }
+
+  SUBCASE("empty tensor with a non-empty tensor") {
+    std::string file_path = get_temp_file("test_empty_tensor.safetensors");
+    std::string json_header =
+        R"({"a":{"dtype":"I32","shape":[2],"data_offsets":[0,8]},)"
+        R"("b":{"dtype":"I32","shape":[0],"data_offsets":[0,0]}})";
+    std::vector<int32_t> values = {1, 2};
+    auto bytes = reinterpret_cast<const char*>(values.data());
+    std::vector<char> data(bytes, bytes + 8);
+
+    write_raw_safetensors(file_path, json_header, data);
+    auto [dict, metadata] = load_safetensors(file_path);
+    CHECK(array_equal(dict.at("a"), array({1, 2})).item<bool>());
+    CHECK_EQ(dict.at("b").shape(), Shape{0});
+  }
+
+  SUBCASE("scalar tensor") {
+    std::string file_path = get_temp_file("test_scalar.safetensors");
+    std::string json_header =
+        R"({"t":{"dtype":"I32","shape":[],"data_offsets":[0,4]}})";
+    int32_t value = 7;
+    auto bytes = reinterpret_cast<const char*>(&value);
+    std::vector<char> data(bytes, bytes + 4);
+
+    write_raw_safetensors(file_path, json_header, data);
+    auto [dict, metadata] = load_safetensors(file_path);
+    CHECK_EQ(dict.at("t").shape(), Shape{});
+    CHECK_EQ(dict.at("t").item<int32_t>(), 7);
+  }
 }
 
 TEST_CASE("test gguf") {
