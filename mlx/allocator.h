@@ -52,7 +52,8 @@ class MLX_API Allocator {
   /** Abstract base class for a memory allocator. */
  public:
   virtual Buffer malloc(size_t size) = 0;
-  virtual void free(Buffer buffer) = 0;
+  // |skip_cache| frees the memory instead of keeping it for reuse.
+  virtual void free(Buffer buffer, bool skip_cache = false) = 0;
   virtual size_t size(Buffer buffer) const = 0;
   virtual Buffer
   make_buffer(void* ptr, size_t size, std::function<void(void*)> deleter) {
@@ -119,11 +120,13 @@ class Data {
     return owned_;
   }
 
-  // Release the buffer at the end instead of donating or reusing it. Another
-  // framework can have GPU work on it that MLX cannot see.
+  // Do not donate or reuse the buffer. Another framework can have GPU work on
+  // it that MLX cannot see.
   void disown() {
     if (owned_.exchange(false)) {
-      deleter_ = [](Buffer buffer) { allocator().release(buffer); };
+      deleter_ = [](Buffer buffer) {
+        allocator().free(buffer, /* skip_cache = */ true);
+      };
     }
   }
 

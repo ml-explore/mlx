@@ -196,7 +196,7 @@ void MetalAllocator::clear_cache() {
   num_resources_ -= buffer_cache_.clear();
 }
 
-void MetalAllocator::free(Buffer buffer) {
+void MetalAllocator::free(Buffer buffer, bool skip_cache) {
   auto buf = static_cast<MTL::Buffer*>(buffer.ptr());
   if (buf == nullptr) {
     return;
@@ -210,7 +210,7 @@ void MetalAllocator::free(Buffer buffer) {
   assert(buf->length() <= active_memory_);
   active_memory_ -= buf->length();
   update_over_memory_limit();
-  if (buffer_cache_.cache_size() < max_pool_size_ &&
+  if (!skip_cache && buffer_cache_.cache_size() < max_pool_size_ &&
       buffer_cache_.recycle_to_cache(buf)) {
     return;
   }
@@ -264,18 +264,11 @@ void MetalAllocator::release(Buffer buffer) {
   if (buf == nullptr) {
     return;
   }
-#ifndef NDEBUG
-  untrack_allocation(buffer.raw_ptr());
-#endif
-
   std::unique_lock lk(mutex_);
   assert(buf->length() <= active_memory_);
   active_memory_ -= buf->length();
   update_over_memory_limit();
   num_resources_--;
-  if (!buf->heap()) {
-    residency_sets_.erase(buf);
-  }
   lk.unlock();
   auto pool = metal::new_scoped_memory_pool();
   buf->release();

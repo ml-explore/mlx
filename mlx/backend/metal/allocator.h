@@ -19,7 +19,7 @@ class MetalAllocator : public allocator::Allocator {
   /** Allocator for Metal GPUs. */
  public:
   virtual Buffer malloc(size_t size) override;
-  virtual void free(Buffer buffer) override;
+  virtual void free(Buffer buffer, bool skip_cache) override;
   virtual size_t size(Buffer buffer) const override;
   virtual Buffer make_buffer(
       void* ptr,
