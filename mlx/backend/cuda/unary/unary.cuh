@@ -82,8 +82,7 @@ constexpr bool supports_unary_op() {
   }
   if (std::is_same_v<Op, ArcCosh> || std::is_same_v<Op, ArcSinh> ||
       std::is_same_v<Op, ArcTanh> || std::is_same_v<Op, Erf> ||
-      std::is_same_v<Op, ErfInv> || std::is_same_v<Op, Expm1> ||
-      std::is_same_v<Op, Sigmoid>) {
+      std::is_same_v<Op, ErfInv> || std::is_same_v<Op, Sigmoid>) {
     return std::is_same_v<In, Out> && is_floating_v<In>;
   }
   if (std::is_same_v<Op, BitwiseInvert>) {
@@ -99,6 +98,7 @@ constexpr bool supports_unary_op() {
   if (std::is_same_v<Op, ArcCos> || std::is_same_v<Op, ArcSin> ||
       std::is_same_v<Op, ArcTan> || std::is_same_v<Op, Cos> ||
       std::is_same_v<Op, Cosh> || std::is_same_v<Op, Exp> ||
+      std::is_same_v<Op, Expm1> ||
       std::is_same_v<Op, Log> || std::is_same_v<Op, Log2> ||
       std::is_same_v<Op, Log10> || std::is_same_v<Op, Log1p> ||
       std::is_same_v<Op, Round> || std::is_same_v<Op, Rsqrt> ||
