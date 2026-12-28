@@ -12,6 +12,7 @@ template <typename T, typename AccT = T, int N_READS = SOFTMAX_N_READS>
     const device T* in,
     device T* out,
     constant int& axis_size,
+    constant bool& zero_if_all_neg_inf,
     uint gid [[threadgroup_position_in_grid]],
     uint _lid [[thread_position_in_threadgroup]],
     uint simd_lane_id [[thread_index_in_simdgroup]],
@@ -80,7 +81,11 @@ template <typename T, typename AccT = T, int N_READS = SOFTMAX_N_READS>
     }
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
-  normalizer = 1 / local_normalizer[0];
+  normalizer = local_normalizer[0];
+  // The normalizer is 0 only if all the inputs are -inf
+  if (normalizer != 0 || !zero_if_all_neg_inf) {
+    normalizer = 1 / normalizer;
+  }
 
   // Normalize and write to the output
   out += gid * size_t(axis_size) + lid * N_READS;
@@ -102,6 +107,7 @@ template <typename T, typename AccT = T, int N_READS = SOFTMAX_N_READS>
     const device T* in,
     device T* out,
     constant int& axis_size,
+    constant bool& zero_if_all_neg_inf,
     uint gid [[threadgroup_position_in_grid]],
     uint lid [[thread_position_in_threadgroup]],
     uint lsize [[threads_per_threadgroup]],
@@ -166,7 +172,10 @@ template <typename T, typename AccT = T, int N_READS = SOFTMAX_N_READS>
   }
   threadgroup_barrier(mem_flags::mem_threadgroup);
   normalizer = simd_sum(local_normalizer[simd_lane_id]);
-  normalizer = 1 / normalizer;
+  // The normalizer is 0 only if all the inputs are -inf
+  if (normalizer != 0 || !zero_if_all_neg_inf) {
+    normalizer = 1 / normalizer;
+  }
 
   // Finally given the normalizer and max value we can directly write the
   // softmax output

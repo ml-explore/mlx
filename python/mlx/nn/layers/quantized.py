@@ -409,9 +409,8 @@ class QQLinear(Module):
             x,
             self["weight"],
             scales=self.get("scales"),
-            group_size=self.group_size,
-            bits=self.bits,
-            mode=self.mode,
+            mode_x=self.mode,
+            mode_w=self.mode,
         )
         return x
 

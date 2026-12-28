@@ -95,7 +95,9 @@ struct Sign {
     } else if constexpr (std::is_same_v<T, complex64_t>) {
       return simd::select(x == z, x, Simd<T, N>(x / simd::abs(x)));
     } else {
-      return simd::select(x < z, m, simd::select(x > z, o, z));
+      // NaN is neither less than, greater than, nor equal to zero
+      return simd::select(
+          x < z, m, simd::select(x > z, o, simd::select(x == z, z, x)));
     }
   }
   SINGLE()

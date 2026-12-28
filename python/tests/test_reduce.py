@@ -175,6 +175,19 @@ class TestReduce(mlx_tests.MLXTestCase):
                     b = getattr(np, op)(data)
                     self.assertEqual(a.item(), b)
 
+    def test_arg_reduce_short_axis(self):
+        rng = np.random.default_rng(0)
+        data = rng.integers(-3, 4, size=(37, 16, 53)).astype(np.float32)
+        data[:, 2::5, ::3] = np.nan
+        for axis in (0, 1, 2):
+            a = np.ascontiguousarray(np.moveaxis(data, 1, axis))
+            x = mx.array(a)
+            for op in ("argmin", "argmax"):
+                with self.subTest(axis=axis, op=op):
+                    expected = getattr(np, op)(a, axis=axis)
+                    actual = getattr(mx, op)(x, axis=axis)
+                    np.testing.assert_array_equal(actual, expected)
+
     def test_edge_case(self):
         x = (mx.random.normal((100, 1, 100, 100)) * 128).astype(mx.int32)
         x = x.transpose(0, 3, 1, 2)

@@ -58,7 +58,7 @@ class CudaAllocator : public allocator::Allocator {
  public:
   Buffer malloc(size_t size) override;
   Buffer malloc_async(size_t size, int device, cudaStream_t stream);
-  void free(Buffer buffer) override;
+  void free(Buffer buffer, bool skip_cache) override;
   size_t size(Buffer buffer) const override;
 
   // Free a buffer that wraps memory of another framework.

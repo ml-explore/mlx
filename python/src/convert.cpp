@@ -5,6 +5,7 @@
 #include <nanobind/stl/tuple.h>
 
 #include <algorithm>
+#include <atomic>
 #include <limits>
 #include <mutex>
 #include <sstream>
@@ -33,6 +34,55 @@ enum PyScalarT {
 
 namespace {
 
+// Heap allocated, so Metal threads can use it during static destruction.
+std::mutex& release_mutex() {
+  static auto* mutex = new std::mutex;
+  return *mutex;
+}
+
+std::atomic<bool> python_exiting{false};
+
+void register_exit_hook() {
+  static std::atomic<bool> registered{false};
+  if (registered.exchange(true)) {
+    return;
+  }
+  auto atexit = nb::module_::import_("atexit");
+  atexit.attr("register")(nb::cpp_function([]() {
+    // Wait for the Metal thread that releases a source now.
+    nb::gil_scoped_release nogil;
+    std::lock_guard lk(release_mutex());
+    python_exiting = true;
+  }));
+}
+
+// Keeps the source of an imported array alive. A Metal thread can drop it.
+struct ImportOwner {
+  nb::object ref;
+
+  explicit ImportOwner(const nb::ndarray<nb::ro>& source)
+      : ref(nb::cast(source)) {
+    register_exit_hook();
+  }
+
+  ~ImportOwner() {
+    // With the GIL, do not wait for the lock: a Metal thread can have the lock
+    // and wait for the GIL. PyGILState_Check() is always 1 after shutdown.
+    if (!ref.is_valid() || (PyGILState_Check() && !python_exiting)) {
+      return;
+    }
+    // Python kills threads that wait for the GIL during shutdown, so leak the
+    // source then.
+    std::lock_guard lk(release_mutex());
+    if (python_exiting) {
+      ref.release();
+    } else {
+      nb::gil_scoped_acquire gil;
+      ref.reset();
+    }
+  }
+};
+
 // Sources that CUDA workers dropped. Never freed, because workers can still run
 // during static destruction.
 auto& dropped_mutex = *new std::mutex;
@@ -45,12 +95,12 @@ int free_dropped_sources(void*) {
   return 0;
 }
 
-// Keeps the source of an import alive. A worker that takes the GIL can abort
-// when Python shuts down, so a thread that has the GIL frees the source later.
-struct ImportOwner {
+// Like ImportOwner, but a CUDA worker must not wait for the GIL, because
+// mx.array() waits for the worker with the GIL. Free the source later instead.
+struct CudaImportOwner {
   nb::ndarray<nb::ro> source;
 
-  ~ImportOwner() {
+  ~CudaImportOwner() {
     if (source.is_valid() && !PyGILState_Check()) {
       std::lock_guard lock(dropped_mutex);
       dropped_sources.push_back(std::move(source));
@@ -235,7 +285,8 @@ mx::array cpu_nd_array_to_mlx(
 // memory the host pointer is GPU-addressable, so we wrap it directly via the
 // allocator instead of copying. The bytes are reinterpreted rather than
 // converted, so the source dtype must already match the destination dtype.
-// The source ndarray is kept alive for the lifetime of the returned array.
+// The source ndarray is kept alive until Metal frees the wrapping buffer, which
+// can be after the array is freed if other command buffers still use it.
 //
 // Returns std::nullopt when the buffer cannot be adopted (no Metal backend,
 // dtype mismatch, a pointer not aligned to the item size, or a pointer
@@ -256,7 +307,8 @@ std::optional<mx::array> cpu_nd_array_to_mlx_no_copy(
   auto [storage_size, strides, flags] = get_strided_layout(nd_array, shape);
   auto buf = mx::allocator::make_buffer(
       const_cast<void*>(nd_array.data()),
-      storage_size * mx::size_of(dst_dtype));
+      storage_size * mx::size_of(dst_dtype),
+      [owner = ImportOwner(nd_array)](void*) {});
   // make_buffer returns a null buffer when the pointer cannot be wrapped, e.g.
   // when its alignment is not accepted by the platform.
   if (buf.ptr() == nullptr) {
@@ -269,11 +321,7 @@ std::optional<mx::array> cpu_nd_array_to_mlx_no_copy(
       // The buffer wraps caller-owned memory, so release the wrapper rather
       // than returning it to the allocator's reuse pool, which must only
       // recycle buffers it allocated itself.
-      mx::allocator::Data(
-          buf,
-          [owner = std::move(nd_array)](mx::allocator::Buffer b) {
-            mx::allocator::release(b);
-          }),
+      mx::allocator::Data(buf, mx::allocator::release),
       storage_size,
       std::move(strides),
       flags,
@@ -302,7 +350,7 @@ mx::array metal_nd_array_to_mlx(
   out.set_data(
       mx::allocator::Data(
           mx::allocator::Buffer(data_handle),
-          [owner = std::move(nd_array)](mx::allocator::Buffer) {}),
+          [owner = ImportOwner(nd_array)](mx::allocator::Buffer) {}),
       storage_size,
       std::move(strides),
       flags,
@@ -346,9 +394,8 @@ mx::array cuda_nd_array_to_mlx(
   out.set_data(
       mx::allocator::Data(
           buffer,
-          [owner = ImportOwner{std::move(nd_array)}](mx::allocator::Buffer b) {
-            mx::allocator::release(b);
-          }),
+          [owner = CudaImportOwner{std::move(nd_array)}](
+              mx::allocator::Buffer b) { mx::allocator::release(b); }),
       storage_size,
       std::move(strides),
       flags);
@@ -516,6 +563,11 @@ nb::ndarray<NDParams...> mlx_to_nd_array(
     owner = nb::cast(arr);
   }
   byte_offset = arr.offset();
+  if (device_type == nb::device::metal::value && arr.data_shared_ptr()) {
+    // The consumer can free its tensor while its GPU work still uses the
+    // buffer, so MLX must not reuse it.
+    arr.data_shared_ptr()->disown();
+  }
 
   std::vector<size_t> shape(arr.shape().begin(), arr.shape().end());
   return nb::ndarray<NDParams...>(

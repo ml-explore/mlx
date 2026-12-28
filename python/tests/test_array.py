@@ -1,7 +1,9 @@
 # Copyright © 2023-2024 Apple Inc.
 
 import ctypes
+import gc
 import io
+import mmap
 import operator
 import pickle
 import platform
@@ -3146,6 +3148,63 @@ class TestArray(mlx_tests.MLXTestCase):
         self.assertEqual(x.tolist(), [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 6.0, 7.0])
 
     @unittest.skipUnless(has_torch_mps, "PyTorch MPS is required")
+    def test_mlx_dlpack_export_not_reused_during_torch_work(self):
+        # torch frees the tensor before its queued read runs. MLX must not
+        # reuse or donate the buffer before that read.
+        def slow_zero():
+            x = torch.randn(2048, 2048, device="mps")
+            for _ in range(20):
+                x = torch.tanh(x @ x)
+            return x[0, 0] * 0
+
+        for donate in [False, True]:
+            with self.subTest(donate=donate):
+                a = mx.full((1024,), 5.0)
+                mx.eval(a)
+                t = torch.utils.dlpack.from_dlpack(a)
+                out = t + slow_zero()
+                del t
+                if donate:
+                    b = a + 2.0
+                    del a
+                else:
+                    del a
+                    b = mx.full((1024,), -1.0)
+                mx.eval(b)
+                torch.mps.synchronize()
+                self.assertEqual(out.cpu().unique().tolist(), [5.0])
+
+    @unittest.skipUnless(has_torch_mps, "PyTorch MPS is required")
+    def test_from_dlpack_cpu_source_alive_during_torch_work(self):
+        # A host buffer exported back to torch stays alive until the queued
+        # torch work on it completes.
+        storage = mmap.mmap(-1, mmap.PAGESIZE)
+        x = np.frombuffer(storage, dtype=np.float32)
+        a = mx.from_dlpack(x)
+        x[0] = 1.0
+        if a[0].item() != 1.0:
+            self.skipTest("The host buffer was copied")
+        t = torch.utils.dlpack.from_dlpack(a)
+        self.assertEqual(t.device.type, "mps")
+
+        y = torch.randn(2048, 2048, device="mps")
+        for _ in range(20):
+            y = torch.tanh(y @ y)
+        t.copy_(torch.full((x.size,), 5.0, device="mps") + y[0, 0] * 0)
+        ref = weakref.ref(x)
+        del x, a, t
+        self.assertIsNotNone(ref())
+
+        torch.mps.synchronize()
+        for _ in range(100):
+            gc.collect()
+            if ref() is None:
+                break
+            time.sleep(0.01)
+        self.assertIsNone(ref())
+        self.assertEqual(np.frombuffer(storage, dtype=np.float32)[1], 5.0)
+
+    @unittest.skipUnless(has_torch_mps, "PyTorch MPS is required")
     def test_from_dlpack_torch_mps_copy_none_one_way_updates(self):
         assert torch is not None
         x = torch.arange(3, device="mps", dtype=torch.float32)
@@ -3489,6 +3548,30 @@ class TestArray(mlx_tests.MLXTestCase):
                 return self.sum().item()
 
         self.assertEqual(Array([1, 2, 3]).total(), 6)
+
+    def test_mlx_array_protocol_binary(self):
+        class ArrayLike:
+            def __init__(self, x):
+                self.x = x
+
+            def __mlx_array__(self):
+                return self.x
+
+        x = mx.array([1.0, 2.0], mx.float16)
+        a = ArrayLike(x)
+        y = mx.array([3.0, 4.0], mx.float16)
+
+        for args, expected in [
+            ((a, 1.0), [2.0, 3.0]),
+            ((1.0, a), [2.0, 3.0]),
+            ((a, y), [4.0, 6.0]),
+            ((y, a), [4.0, 6.0]),
+            ((a, a), [2.0, 4.0]),
+        ]:
+            out = mx.add(*args)
+            # A Python scalar must not change the dtype of the array
+            self.assertEqual(out.dtype, mx.float16)
+            self.assertEqual(out.tolist(), expected)
 
 
 if __name__ == "__main__":

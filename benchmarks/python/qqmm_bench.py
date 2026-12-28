@@ -16,7 +16,7 @@ def qqmm(x, weight, scales, global_scale_x, global_scale_w):
         x,
         weight,
         scales,
-        mode="nvfp4",
+        mode_x="nvfp4",
         global_scale_x=global_scale_x,
         global_scale_w=global_scale_w,
     )

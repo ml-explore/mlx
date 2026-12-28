@@ -140,8 +140,20 @@ struct Exp {
 
 struct Expm1 {
   template <typename T>
-  __device__ T operator()(T x) {
-    return cuda::std::expm1(x);
+  __device__ T operator()(T z) {
+    if constexpr (is_complex_v<T>) {
+      float x = z.real();
+      float y = z.imag();
+      if (y == 0) { // adding zero turns -0 into +0
+        return {expm1f(x) + 0.0f, y};
+      }
+      float s = sinf(0.5f * y);
+      float sin_y, cos_y;
+      sincosf(y, &sin_y, &cos_y);
+      return {expm1f(x) * cos_y - 2.0f * s * s, expf(x) * sin_y};
+    } else {
+      return cuda::std::expm1(z);
+    }
   }
 };
 
@@ -270,8 +282,12 @@ struct Sign {
         return x / Abs()(x);
       }
     } else if constexpr (cuda::std::is_same_v<T, __nv_bfloat16>) {
-      return static_cast<float>((x > T(0.f)) - (x < T(0.f)));
+      auto f = static_cast<float>(x);
+      return f != f ? f : static_cast<float>((f > 0) - (f < 0));
     } else {
+      if (x != x) {
+        return x; // NaN
+      }
       return (x > T(0)) - (x < T(0));
     }
   }
