@@ -1141,6 +1141,9 @@ METAL_FUNC void qmm_t_impl(
 
   constexpr int WM = 2;
   constexpr int WN = 2;
+  static_assert(
+      WM * WN * SIMD_SIZE == 128,
+      "affine_qmm_t max_total_threads_per_threadgroup assumes 128 threads.");
   constexpr int pack_factor = get_pack_factor<bits, 8>();
   constexpr int bytes_per_pack = get_bytes_per_pack<bits>();
 
@@ -1182,7 +1185,19 @@ METAL_FUNC void qmm_t_impl(
   loader_w_t loader_w(wl, scales, biases, K, Ws, simd_gid, simd_lid);
   mma_t mma_op(simd_gid, simd_lid);
 
-  if (num_els < BM) {
+  static_assert(
+      BM != 64 || loader_x_t::n_rows == 1, "BM=64 expects one row per thread.");
+  if constexpr (BM == 64) {
+    // Redirect unused rows to a valid row to keep one vectorized K loop.
+    if (loader_x.bi >= num_els) {
+      loader_x.src = x + loader_x.bj;
+    }
+  }
+  bool check_rows = false;
+  if constexpr (BM != 64) {
+    check_rows = num_els < BM;
+  }
+  if (check_rows) {
     if (!aligned_N && num_outs < BN) {
       for (int k = 0; k < K_eff; k += BK) {
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -2055,7 +2070,7 @@ template <
     int BM = 32,
     int BK = 32,
     int BN = 32>
-[[kernel]] void affine_qmm_t(
+[[kernel, max_total_threads_per_threadgroup(128)]] void affine_qmm_t(
     const device uint32_t* w [[buffer(0)]],
     const device T* scales [[buffer(1)]],
     const device T* biases [[buffer(2)]],

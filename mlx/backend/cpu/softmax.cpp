@@ -17,7 +17,11 @@ namespace {
 using namespace mlx::core::simd;
 
 template <typename T, typename AccT>
-void softmax(const array& in, array& out, Stream stream) {
+void softmax(
+    const array& in,
+    array& out,
+    bool zero_if_all_neg_inf,
+    Stream stream) {
   auto& encoder = cpu::get_command_encoder(stream);
   encoder.set_input_array(in);
   encoder.set_output_array(out);
@@ -28,7 +32,7 @@ void softmax(const array& in, array& out, Stream stream) {
   int M = in.shape().back();
   int L = in.data_size() / M;
 
-  encoder.dispatch([in_ptr, out_ptr, M, L]() mutable {
+  encoder.dispatch([in_ptr, out_ptr, M, L, zero_if_all_neg_inf]() mutable {
     constexpr bool same_t = std::is_same_v<T, AccT>;
     constexpr int N = std::min(max_size<AccT>, max_size<T>);
 
@@ -38,7 +42,7 @@ void softmax(const array& in, array& out, Stream stream) {
     for (int i = 0; i < L; i++, in_ptr += M, out_ptr += M) {
       // Find the maximum
       current_in_ptr = in_ptr;
-      Simd<AccT, N> vmaximum(-numeric_limits<AccT>::infinity());
+      Simd<AccT, N> vmaximum(numeric_limits<AccT>::lowest());
       size_t s = M;
       while (s >= N) {
         Simd<AccT, N> vals = load<T, N>(current_in_ptr);
@@ -79,7 +83,10 @@ void softmax(const array& in, array& out, Stream stream) {
         current_in_ptr++;
         current_out_ptr++;
       }
-      normalizer = 1 / normalizer;
+      // The normalizer is 0 only if all the inputs are -inf
+      if (normalizer != 0 || !zero_if_all_neg_inf) {
+        normalizer = 1 / normalizer;
+      }
 
       // Normalize
       current_out_ptr = out_ptr;
@@ -145,13 +152,13 @@ void Softmax::eval_cpu(const std::vector<array>& inputs, array& out) {
     if constexpr (
         std::is_same_v<T, float16_t> || std::is_same_v<T, bfloat16_t>) {
       if (precise_) {
-        softmax<T, float>(in, out, stream());
+        softmax<T, float>(in, out, zero_if_all_neg_inf_, stream());
       } else {
-        softmax<T, T>(in, out, stream());
+        softmax<T, T>(in, out, zero_if_all_neg_inf_, stream());
       }
     } else if constexpr (
         std::is_same_v<T, float> || std::is_same_v<T, double>) {
-      softmax<T, T>(in, out, stream());
+      softmax<T, T>(in, out, zero_if_all_neg_inf_, stream());
     } else {
       throw std::runtime_error(
           "[softmax] Only defined for floating point types.");

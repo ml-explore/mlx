@@ -163,6 +163,19 @@ class TestFFT(mlx_tests.MLXTestCase):
             self._run_ffts((n, 5), atol=atol, axis=0)
             self._run_ffts((2, n, 3), atol=atol, axis=1)
 
+    def test_fft_strided_thread_limit(self):
+        # Batching these sizes must not exceed the threadgroup thread limit
+        for n in (866, 915, 1016, 1330, 2037):
+            with self.subTest(n=n):
+                self._run_ffts((n, 7), atol=1e-3, axis=0)
+
+                # Cropping the last axis also gives a non contiguous input
+                r = np.random.rand(7, n + 10).astype(np.float32)
+                c = r + 1j * np.random.rand(7, n + 10).astype(np.float32)
+                kwargs = {"n": n, "axis": -1, "atol": 1e-3, "rtol": 1e-4}
+                self.check_mx_np(mx.fft.fft, np.fft.fft, c, **kwargs)
+                self.check_mx_np(mx.fft.rfft, np.fft.rfft, r, **kwargs)
+
     def test_fft_strided_layouts(self):
         # Transposed, strided and reversed inputs
         np.random.seed(0)
