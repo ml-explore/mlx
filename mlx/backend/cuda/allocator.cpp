@@ -252,7 +252,7 @@ Buffer CudaAllocator::malloc(size_t size) {
   return malloc_async(size, -1, nullptr);
 }
 
-void CudaAllocator::free(Buffer buffer) {
+void CudaAllocator::free(Buffer buffer, bool skip_cache) {
   auto* buf = static_cast<CudaBuffer*>(buffer.ptr());
   if (!buf) {
     return;
@@ -268,7 +268,7 @@ void CudaAllocator::free(Buffer buffer) {
 
   std::unique_lock lock(mutex_);
   active_memory_ -= buf->size;
-  if (buffer_cache_.cache_size() < max_pool_size_ &&
+  if (!skip_cache && buffer_cache_.cache_size() < max_pool_size_ &&
       buffer_cache_.recycle_to_cache(buf)) {
     return;
   }
