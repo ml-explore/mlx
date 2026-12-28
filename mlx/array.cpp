@@ -1,12 +1,15 @@
 // Copyright © 2023-2024 Apple Inc.
 #include <algorithm>
 #include <functional>
+#include <limits>
+#include <sstream>
 
 #include "mlx/array.h"
 #include "mlx/ops.h"
 #include "mlx/primitives.h"
 #include "mlx/transforms.h"
 #include "mlx/transforms_impl.h"
+#include "mlx/utils.h"
 
 namespace mlx::core {
 
@@ -240,8 +243,16 @@ void array::release(std::shared_ptr<ArrayDesc> desc) {
 void array::ArrayDesc::init() {
   strides.resize(shape.size());
   size = 1;
+  const size_t max_size = std::numeric_limits<int64_t>::max() / size_of(dtype);
   for (int i = shape.size() - 1; i >= 0; --i) {
     strides[i] = size;
+    if (shape[i] > 0 && size > max_size / shape[i] &&
+        std::ranges::find(shape, 0) == shape.end()) {
+      std::ostringstream msg;
+      msg << "[array] Shape " << shape << " with dtype " << dtype
+          << " is too large. The size in bytes must fit in int64.";
+      throw std::overflow_error(msg.str());
+    }
     size *= shape[i];
   }
   for (const auto& in : inputs) {

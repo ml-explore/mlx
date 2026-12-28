@@ -174,6 +174,14 @@ class TestOps(mlx_tests.MLXTestCase):
         self.assertEqual(mx.ones([2, 3]).shape, (2, 3))
         self.assertEqual(mx.full((2, 3), 1.5).tolist(), [[1.5] * 3] * 2)
 
+    def test_size_overflow_error(self):
+        with self.assertRaises(OverflowError):
+            mx.zeros([2**16] * 4)
+        with self.assertRaises(OverflowError):
+            mx.zeros([2**16, 2**16, 2**16, 2**14])
+        with self.assertRaises(OverflowError):
+            mx.broadcast_to(mx.zeros(1), [2**16] * 4)
+
     def test_integer_index_protocol(self):
         a = mx.arange(4)
 
