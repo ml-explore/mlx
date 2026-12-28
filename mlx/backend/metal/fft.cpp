@@ -793,7 +793,9 @@ void fft_op(
   int step = -1;
   std::string base_name;
   std::string template_def;
-  auto make_kernel = [&](int threadgroup_mem_size) {
+  auto make_kernel = [&]() {
+    int threadgroup_mem_size =
+        next_power_of_2(threadgroup_batch_size * fft_size);
     // The plan keeps every step within the threadgroup memory limit
     assert(threadgroup_mem_size <= MAX_STOCKHAM_FFT_SIZE);
     std::ostringstream kname;
@@ -829,46 +831,45 @@ void fft_op(
     }
 
     std::string hash_name = kname.str();
-    template_def = func_name == "four_step_fft" ? get_template_definition(
-                                                      base_name,
-                                                      func_name,
-                                                      threadgroup_mem_size,
-                                                      in_type_str,
-                                                      out_type_str,
-                                                      step,
-                                                      real)
-                                                : get_template_definition(
-                                                      base_name,
-                                                      func_name,
-                                                      threadgroup_mem_size,
-                                                      in_type_str,
-                                                      out_type_str);
-    return get_fft_kernel(d, base_name, hash_name, func_consts, template_def);
+    if (func_name == "four_step_fft") {
+      template_def = get_template_definition(
+          base_name,
+          func_name,
+          threadgroup_mem_size,
+          in_type_str,
+          out_type_str,
+          step,
+          real);
+    } else {
+      template_def = get_template_definition(
+          base_name,
+          func_name,
+          threadgroup_mem_size,
+          in_type_str,
+          out_type_str);
+    }
+    auto kernel =
+        get_fft_kernel(d, base_name, hash_name, func_consts, template_def);
+    int max_threads = kernel->maxTotalThreadsPerThreadgroup();
+    return std::make_tuple(kernel, max_threads);
   };
 
-  auto kernel = make_kernel(next_power_of_2(threadgroup_batch_size * fft_size));
+  auto [kernel, max_threads] = make_kernel();
 
   // Batching must also respect the thread limit of the pipeline. Exceeding it
   // is undefined behavior and silently gives wrong results.
   while (threadgroup_batch_size > 1 &&
-         threadgroup_batch_size * threads_per_fft >
-             static_cast<int>(kernel->maxTotalThreadsPerThreadgroup())) {
+         threadgroup_batch_size * threads_per_fft > max_threads) {
     if (four_step_params.required) {
-      // The coalesced width has to divide the power of 2 stride
+      // The coalesced width has to divide the power of 2 stride.
       threadgroup_batch_size /= 2;
     } else {
-      threadgroup_batch_size = std::max(
-          static_cast<int>(kernel->maxTotalThreadsPerThreadgroup()) /
-              threads_per_fft,
-          1);
+      threadgroup_batch_size = std::max(max_threads / threads_per_fft, 1);
     }
-    kernel = make_kernel(next_power_of_2(threadgroup_batch_size * fft_size));
+    std::tie(kernel, max_threads) = make_kernel();
   }
 
-  // ceil divide
-  int batch_size =
-      (total_batch_size + threadgroup_batch_size - 1) / threadgroup_batch_size;
-
+  int batch_size = ceildiv(total_batch_size, threadgroup_batch_size);
   if (real && !four_step_params.required) {
     // We can perform 2 RFFTs at once so the batch size is halved.
     batch_size = (batch_size + 2 - 1) / 2;
