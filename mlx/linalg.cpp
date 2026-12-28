@@ -328,8 +328,10 @@ svd(const array& a, bool compute_uv, StreamOrDevice s /* = {} */) {
       {a});
 }
 
+std::vector<array> lu_helper(const array& a, StreamOrDevice s);
+
 array inv_impl(const array& a, bool tri, bool upper, StreamOrDevice s) {
-  if (!tri || !metal::is_available()) {
+  if (!metal::is_available()) {
     check_cpu_stream(s, "[linalg::inv]");
   }
   check_float(a.dtype(), "[linalg::inv]");
@@ -346,11 +348,20 @@ array inv_impl(const array& a, bool tri, bool upper, StreamOrDevice s) {
         "[linalg::inv] Inverses are only defined for square matrices.");
   }
 
-  return array(
-      a.shape(),
-      a.dtype(),
-      std::make_shared<Inverse>(to_stream(s), tri, upper),
-      {a});
+  auto stream = to_stream(s);
+  auto inverse = std::make_shared<Inverse>(stream, tri, upper);
+  if (!tri && stream.device == Device::gpu) {
+    // Match the CPU's column-major factorization of A^T = P L U.
+    auto at =
+        contiguous(swapaxes(a, -1, -2, s), /* allow_col_major = */ false, s);
+    auto factors = lu_helper(at, s);
+    array x(a.shape(), a.dtype(), inverse, {factors[0]});
+    // X L = U^-1, so A^-1 = P X^T.
+    return take_along_axis(
+        swapaxes(x, -1, -2, s), expand_dims(factors[2], -1, s), -2, s);
+  }
+
+  return array(a.shape(), a.dtype(), inverse, {a});
 }
 
 array inv(const array& a, StreamOrDevice s /* = {} */) {
