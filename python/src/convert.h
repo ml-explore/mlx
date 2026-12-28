@@ -47,7 +47,9 @@ mx::array nd_array_to_mlx(
     nb::ndarray<nb::ro> nd_array,
     std::optional<mx::Dtype> mx_dtype,
     std::optional<nb::dlpack::dtype> src_dlpack_dtype_override = std::nullopt,
-    std::optional<bool> copy = std::nullopt);
+    std::optional<bool> copy = std::nullopt,
+    // Copy arrays with negative strides instead of rejecting them
+    bool copy_negative_strides = false);
 
 nb::ndarray<nb::numpy> mlx_to_np_array(const mx::array& a);
 nb::ndarray<> mlx_to_dlpack(

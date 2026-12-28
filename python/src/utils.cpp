@@ -45,7 +45,12 @@ mx::array to_array(
   } else if (auto pv = std::get_if<mx::array>(&v); pv) {
     return *pv;
   } else if (auto pv = std::get_if<nb::ndarray<nb::ro>>(&v); pv) {
-    return nd_array_to_mlx(*pv, dtype);
+    return nd_array_to_mlx(
+        *pv,
+        dtype,
+        std::nullopt,
+        std::nullopt,
+        /* copy_negative_strides = */ true);
   } else {
     return to_array_with_accessor(std::get<ArrayLike>(v).obj);
   }
