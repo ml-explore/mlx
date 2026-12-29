@@ -9,6 +9,7 @@
 #include <vector>
 
 #include "jaccl/rdma.h"
+#include "jaccl/reduction_ops.h"
 
 constexpr int MESH_MAX_PEERS = 8;
 constexpr int MESH_PIPELINE = 2;
@@ -353,28 +354,13 @@ class MeshImpl {
       return;
     }
 
-    // Track whether each chunk has been seeded with our_chunk (fused into the
-    // first arriving peer's reduction to avoid an upfront copy pass).
-    int64_t total_chunks = (total + N - 1) / N;
-    uint8_t seeded_stack[512];
-    std::vector<uint8_t> seeded_heap;
-    uint8_t* seeded = seeded_stack;
-    if (our_chunk != out) {
-      if (total_chunks <= 512) {
-        std::memset(seeded_stack, 0, total_chunks);
-      } else {
-        seeded_heap.assign(total_chunks, 0);
-        seeded = seeded_heap.data();
-      }
-    }
-    bool inplace = (our_chunk == out);
-
     // Counters to maintain the state of transfers (independent send pacing per
-    // peer)
+    // peer, fused deterministic reduction in fixed 0..size_-1 rank order).
+    int64_t total_chunks = (total + N - 1) / N;
     int in_flight = 0;
     int64_t send_offset[MESH_MAX_PEERS] = {0};
-    int64_t write_offset[MESH_MAX_PEERS] = {0};
-    int64_t recv_chunk_idx[MESH_MAX_PEERS] = {0};
+    int64_t recv_end[MESH_MAX_PEERS] = {0};
+    int64_t reduce_chunk = 0;
 
     // Prefill the pipeline
     int buff = 0;
@@ -382,8 +368,6 @@ class MeshImpl {
     while (prefill_offset < total && buff < PIPELINE) {
       int64_t elems = std::min(N, total - prefill_offset);
       scatter_post_recv_all(sz, buff, elems * sizeof(T));
-      // Stage the chunk destined for each peer p (our input chunk p) into that
-      // peer's send buffer.
       for (int p = 0; p < size_; p++) {
         if (p == rank_) {
           continue;
@@ -400,72 +384,82 @@ class MeshImpl {
       prefill_offset += N;
     }
 
-    // Main loop
-    //
-    // Keep going until we have no longer data in flight.
-    while (in_flight > 0) {
-      ibv_wc wc[WC_NUM];
-      int n = poll(connections_, WC_NUM, wc);
-      for (int i = 0; i < n; i++) {
-        int work_type = wc[i].wr_id >> 16;
-        int buff = (wc[i].wr_id >> 8) & 0xff;
-        int rank = wc[i].wr_id & 0xff;
+    // Main loop: keep going until all chunks are reduced and all WRs drained.
+    while (reduce_chunk < total_chunks || in_flight > 0) {
+      if (in_flight > 0) {
+        ibv_wc wc[WC_NUM];
+        int n = poll(connections_, WC_NUM, wc);
+        for (int i = 0; i < n; i++) {
+          int work_type = wc[i].wr_id >> 16;
+          int b = (wc[i].wr_id >> 8) & 0xff;
+          int peer = wc[i].wr_id & 0xff;
 
-        in_flight--;
+          in_flight--;
 
-        // Send completed for peer `rank`. Refill that peer's send buffer
-        // immediately without waiting on other peers.
-        if (work_type == SEND_WR && send_offset[rank] < total) {
-          int64_t off = send_offset[rank];
-          int64_t elems = std::min(N, total - off);
-          const T* src = in + static_cast<int64_t>(rank) * stride + off;
-          std::copy(
-              src, src + elems, scatter_send_buffer(sz, buff, rank).begin<T>());
-          scatter_send_to(sz, rank, buff, elems * sizeof(T));
-          send_offset[rank] = off + N;
-          in_flight++;
-        }
-
-        // Recv completed. Reduce the peer's contribution into our chunk and, if
-        // there is more data to fetch from that peer, post another recv.
-        else if (work_type == RECV_WR) {
-          int64_t off = write_offset[rank];
-          int64_t elems = std::min(N, total - off);
-          int64_t cidx = recv_chunk_idx[rank]++;
-          if (!inplace && !seeded[cidx]) {
-            seeded[cidx] = 1;
-            reduce_op(
-                our_chunk + off,
-                scatter_recv_buffer(sz, buff, rank).begin<T>(),
-                out + off,
-                elems);
-          } else {
-            reduce_op(
-                scatter_recv_buffer(sz, buff, rank).begin<T>(),
-                out + off,
-                elems);
-          }
-          write_offset[rank] = off + N;
-          int64_t next_off = write_offset[rank] + N * (PIPELINE - 1);
-          if (next_off < total) {
-            int64_t next_elems = std::min(N, total - next_off);
-            scatter_recv_from(sz, rank, buff, next_elems * sizeof(T));
+          // Send completed for `peer`. Refill that peer's send buffer
+          // immediately without waiting on other peers.
+          if (work_type == SEND_WR && send_offset[peer] < total) {
+            int64_t off = send_offset[peer];
+            int64_t elems = std::min(N, total - off);
+            const T* src = in + static_cast<int64_t>(peer) * stride + off;
+            std::copy(
+                src, src + elems, scatter_send_buffer(sz, b, peer).begin<T>());
+            scatter_send_to(sz, peer, b, elems * sizeof(T));
+            send_offset[peer] = off + N;
             in_flight++;
+          } else if (work_type == RECV_WR) {
+            recv_end[peer]++;
           }
         }
+      }
+
+      // Fused deterministic K-way reduction in fixed 0..size_-1 rank order.
+      while (reduce_chunk < total_chunks) {
+        bool ready = true;
+        for (int p = 0; p < size_; p++) {
+          if (p != rank_ && recv_end[p] <= reduce_chunk) {
+            ready = false;
+            break;
+          }
+        }
+        if (!ready) {
+          break;
+        }
+
+        int b = static_cast<int>(reduce_chunk % PIPELINE);
+        int64_t w = reduce_chunk * N;
+        int64_t elems = std::min(N, total - w);
+        const T* ptrs[MESH_MAX_PEERS];
+        for (int p = 0; p < size_; p++) {
+          ptrs[p] = (p == rank_)
+              ? (our_chunk + w)
+              : scatter_recv_buffer(sz, b, p).begin<T>();
+        }
+        reduce_n(reduce_op, ptrs, size_, out + w, elems);
+
+        int64_t next_chunk = reduce_chunk + PIPELINE;
+        if (next_chunk < total_chunks) {
+          int64_t next_elems = std::min(N, total - next_chunk * N);
+          scatter_post_recv_all(sz, b, next_elems * sizeof(T));
+          in_flight += num_peers;
+        }
+        reduce_chunk++;
       }
     }
   }
 
-  // Per-chunk synchronization for multi-threaded per-peer sum_scatter.
+  // Lock-free per-chunk synchronization for deterministic multi-threaded
+  // per-peer sum_scatter. Each peer thread owns reducing chunks where
+  // (rc % num_peers == my_pidx) once all peers have arrived, spreading
+  // fused deterministic K-way reductions evenly across all peer CPU cores.
   struct ScatterReduceSync {
     static constexpr int64_t INLINE_CAP = 512;
-    std::atomic<uint8_t> inline_locks[INLINE_CAP];
-    uint8_t inline_seeded[INLINE_CAP];
-    std::unique_ptr<std::atomic<uint8_t>[]> heap_locks;
-    std::vector<uint8_t> heap_seeded;
-    std::atomic<uint8_t>* locks{nullptr};
-    uint8_t* seeded{nullptr};
+    std::atomic<uint8_t> inline_arrived[INLINE_CAP];
+    std::atomic<uint8_t> inline_done[INLINE_CAP];
+    std::unique_ptr<std::atomic<uint8_t>[]> heap_arrived;
+    std::unique_ptr<std::atomic<uint8_t>[]> heap_done;
+    std::atomic<uint8_t>* arrived{nullptr};
+    std::atomic<uint8_t>* done{nullptr};
     std::atomic<int> phase_done{0};
 
     void init(size_t n_bytes, size_t elem_size) {
@@ -474,17 +468,17 @@ class MeshImpl {
       int64_t total = static_cast<int64_t>(n_bytes / elem_size);
       int64_t total_chunks = (total + N - 1) / N;
       if (total_chunks <= INLINE_CAP) {
-        locks = inline_locks;
-        seeded = inline_seeded;
+        arrived = inline_arrived;
+        done = inline_done;
       } else {
-        heap_locks = std::make_unique<std::atomic<uint8_t>[]>(total_chunks);
-        heap_seeded.resize(total_chunks);
-        locks = heap_locks.get();
-        seeded = heap_seeded.data();
+        heap_arrived = std::make_unique<std::atomic<uint8_t>[]>(total_chunks);
+        heap_done = std::make_unique<std::atomic<uint8_t>[]>(total_chunks);
+        arrived = heap_arrived.get();
+        done = heap_done.get();
       }
       for (int64_t i = 0; i < total_chunks; i++) {
-        locks[i].store(0, std::memory_order_relaxed);
-        seeded[i] = 0;
+        arrived[i].store(0, std::memory_order_relaxed);
+        done[i].store(0, std::memory_order_relaxed);
       }
       phase_done.store(0, std::memory_order_relaxed);
     }
@@ -619,8 +613,8 @@ class MeshImpl {
     }
   }
 
-  // Single-peer slice of sum_scatter using staggered chunk order so all peer
-  // threads reduce into disjoint regions of `out` concurrently.
+  // Single-peer slice of sum_scatter with lock-free round-robin deterministic
+  // K-way reduction across all peer CPU threads.
   template <typename T, typename ReduceOp>
   void sum_scatter_peer(
       const T* in,
@@ -636,7 +630,6 @@ class MeshImpl {
     }
     const T* our_chunk = in + static_cast<int64_t>(rank_) * stride;
     const T* send_chunk = in + static_cast<int64_t>(peer) * stride;
-    bool inplace = (our_chunk == out);
 
     auto [sz, buffer_size] = peer_buffer_size(count * sizeof(T));
     int64_t N = buffer_size / sizeof(T);
@@ -645,30 +638,22 @@ class MeshImpl {
     constexpr int WC_NUM = SEND_PIPE + RECV_PIPE;
     int64_t total = count;
     int64_t total_chunks = (total + N - 1) / N;
+    int num_peers = size_ - 1;
+    int my_pidx = (peer < rank_) ? peer : (peer - 1);
 
     if (ag) {
       ag->N_bytes = buffer_size;
     }
 
-    auto peer_slot = [](int src, int dst) -> int64_t {
-      return (src < dst) ? src : (src - 1);
-    };
-    int num_peers = size_ - 1;
-    int64_t send_start = (peer_slot(rank_, peer) * total_chunks) / num_peers;
-    int64_t recv_start = (peer_slot(peer, rank_) * total_chunks) / num_peers;
-
-    auto chunk_of = [&](int64_t start, int64_t step) -> int64_t {
-      int64_t c = start + step;
-      return (c < total_chunks) ? c : (c - total_chunks);
-    };
-
     int in_flight = 0;
     int64_t send_step = 0;
     int64_t recv_post_step = 0;
     int64_t recv_done_step = 0;
+    int64_t repost_step = 0;
+    int64_t my_reduce_rc = my_pidx;
 
     auto post_send_chunk = [&](int sb) {
-      int64_t sc = chunk_of(send_start, send_step++);
+      int64_t sc = send_step++;
       int64_t soff = sc * N;
       int64_t selems = std::min(N, total - soff);
       std::copy(
@@ -680,7 +665,7 @@ class MeshImpl {
     };
 
     for (int rb = 0; rb < RECV_PIPE && rb < total_chunks; rb++) {
-      int64_t rc = chunk_of(recv_start, recv_post_step++);
+      int64_t rc = recv_post_step++;
       peer_recv_from(sz, peer, rb, std::min(N, total - rc * N) * sizeof(T));
       in_flight++;
     }
@@ -693,47 +678,64 @@ class MeshImpl {
       post_send_chunk(sb);
     }
 
-    while (in_flight > 0) {
-      ibv_wc wc[WC_NUM];
-      int n = connections_[peer].poll(WC_NUM, wc);
-      for (int i = 0; i < n; i++) {
-        int work_type = wc[i].wr_id >> 16;
-        int raw_b = (wc[i].wr_id >> 8) & 0xff;
-        if (work_type == RECV_WR && (raw_b & 0x80)) {
-          complete_ag_recv(sz, peer, raw_b & 0x7f, *ag, 0x80);
-          continue;
+    auto drain_owned_and_repost = [&]() {
+      // Reduce any chunks assigned to this peer thread whose peers all arrived.
+      while (my_reduce_rc < total_chunks &&
+             sync.arrived[my_reduce_rc].load(std::memory_order_acquire) ==
+                 num_peers) {
+        int rb = static_cast<int>(my_reduce_rc % RECV_PIPE);
+        int64_t roff = my_reduce_rc * N;
+        int64_t relems = std::min(N, total - roff);
+        const T* ptrs[MESH_MAX_PEERS];
+        for (int p = 0; p < size_; p++) {
+          ptrs[p] = (p == rank_)
+              ? (our_chunk + roff)
+              : peer_recv_buffer(sz, rb, p).begin<T>();
         }
-        int b = raw_b;
-        in_flight--;
+        reduce_n(reduce_op, ptrs, size_, out + roff, relems);
+        sync.done[my_reduce_rc].store(1, std::memory_order_release);
+        my_reduce_rc += num_peers;
+      }
+      // Re-post any recv slots whose chunks have been reduced.
+      while (repost_step < recv_done_step &&
+             sync.done[repost_step].load(std::memory_order_acquire) != 0) {
+        int rb = static_cast<int>(repost_step % RECV_PIPE);
+        if (recv_post_step < total_chunks) {
+          int64_t next_rc = recv_post_step++;
+          peer_recv_from(
+              sz, peer, rb, std::min(N, total - next_rc * N) * sizeof(T));
+          in_flight++;
+        } else if (ag) {
+          post_ag_recv(sz, peer, rb, *ag, 0x80);
+        }
+        repost_step++;
+      }
+    };
 
-        if (work_type == SEND_WR && send_step < total_chunks) {
-          post_send_chunk(b);
-        } else if (work_type == RECV_WR) {
-          int64_t rc = chunk_of(recv_start, recv_done_step++);
-          int64_t roff = rc * N;
-          int64_t relems = std::min(N, total - roff);
-          const T* rbuf = peer_recv_buffer(sz, b, peer).begin<T>();
-
-          while (sync.locks[rc].exchange(1, std::memory_order_acquire) != 0) {
+    while (in_flight > 0 || repost_step < total_chunks ||
+           my_reduce_rc < total_chunks) {
+      if (in_flight > 0) {
+        ibv_wc wc[WC_NUM];
+        int n = connections_[peer].poll(WC_NUM, wc);
+        for (int i = 0; i < n; i++) {
+          int work_type = wc[i].wr_id >> 16;
+          int raw_b = (wc[i].wr_id >> 8) & 0xff;
+          if (work_type == RECV_WR && (raw_b & 0x80)) {
+            complete_ag_recv(sz, peer, raw_b & 0x7f, *ag, 0x80);
+            continue;
           }
-          if (!inplace && !sync.seeded[rc]) {
-            sync.seeded[rc] = 1;
-            reduce_op(our_chunk + roff, rbuf, out + roff, relems);
-          } else {
-            reduce_op(rbuf, out + roff, relems);
-          }
-          sync.locks[rc].store(0, std::memory_order_release);
+          int b = raw_b;
+          in_flight--;
 
-          if (recv_post_step < total_chunks) {
-            int64_t next_rc = chunk_of(recv_start, recv_post_step++);
-            peer_recv_from(
-                sz, peer, b, std::min(N, total - next_rc * N) * sizeof(T));
-            in_flight++;
-          } else if (ag) {
-            post_ag_recv(sz, peer, b, *ag, 0x80);
+          if (work_type == SEND_WR && send_step < total_chunks) {
+            post_send_chunk(b);
+          } else if (work_type == RECV_WR) {
+            int64_t rc = recv_done_step++;
+            sync.arrived[rc].fetch_add(1, std::memory_order_release);
           }
         }
       }
+      drain_owned_and_repost();
     }
   }
 
