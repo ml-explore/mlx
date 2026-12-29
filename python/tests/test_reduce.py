@@ -256,6 +256,20 @@ class TestReduce(mlx_tests.MLXTestCase):
         a = mx.zeros((1, 2**16, 2**16, 0))
         self.assertEqual(mx.sum(a, axis=(1, 2, 3)).item(), 0)
 
+        for shape, axis in [((0, 3), 1), ((2, 0, 3), -1)]:
+            a_np = np.zeros(shape, dtype=np.float32)
+            a_mx = mx.array(a_np)
+            for op in ["argmax", "argmin"]:
+                out = getattr(mx, op)(a_mx, axis=axis)
+                mx.eval(out)
+                self.assertEqual(out.shape, getattr(np, op)(a_np, axis=axis).shape)
+
+        for shape, axis in [((3, 0), 1), ((2, 0), -1), ((0, 2, 3), 0)]:
+            a_mx = mx.zeros(shape)
+            for op in ["argmax", "argmin"]:
+                with self.assertRaises(ValueError):
+                    getattr(mx, op)(a_mx, axis=axis)
+
     def test_sum_bool(self):
         x = np.random.uniform(0, 1, size=(10, 10, 10)) > 0.5
         y = mx.array(x)

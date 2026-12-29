@@ -1449,8 +1449,33 @@ class TestConv(mlx_tests.MLXTestCase):
             ( 1,  14,  14,  40,  5,      2,       2),
             ( 2,   9,   9,   8,  3,      1,       1),
             ( 1,  12,  12,  56,  7,      1,       3),
+            ( 1,  13,  17,  96,  7,      2,       3),
         )
         # fmt: on
+
+        # Cover unaligned input, partial strips and rectangular filters.
+        x = (mx.arange(2 * 9 * 11 * 24 + 1) % 5 - 2).astype(mx.bfloat16)[1:]
+        x = x.reshape(2, 9, 11, 24)
+        for kh, kw, stride in [
+            (1, 1, (1, 1)),
+            (3, 3, (2, 2)),
+            (2, 7, (1, 2)),
+            (7, 1, (2, 1)),
+            (4, 6, (1, 2)),
+            (5, 5, (2, 2)),
+            (7, 5, (1, 2)),
+        ]:
+            w = (mx.arange(24 * kh * kw) % 7 - 3).astype(mx.bfloat16)
+            for flip in (False, True):
+                self.__assert_gpu_matches_cpu(
+                    mx.conv_general,
+                    x,
+                    w.reshape(24, kh, kw, 1),
+                    stride=stride,
+                    padding=(kh // 2, kw // 2),
+                    groups=24,
+                    flip=flip,
+                )
 
         for dtype in (mx.float32, mx.float16):
             for N, H, W, C, k, stride, padding in shapes:
@@ -1833,6 +1858,104 @@ class TestConv(mlx_tests.MLXTestCase):
         y = mx.conv2d(x, w, stream=mx.cpu)
         self.assertEqual(y.dtype, mx.float64)
         self.assertEqual(y.item(), value)
+
+    def test_conv_transpose1d_input_dilation(self):
+        rng = np.random.default_rng(42)
+        fp32_tol = 1e-3 if mx.cuda.is_available() else 1e-4
+        for dtype, tol in (
+            (mx.float32, fp32_tol),
+            (mx.float16, 1e-3),
+            (mx.bfloat16, 1e-2),
+        ):
+            # Batch, length, channels, outputs, kernel, stride, padding,
+            # dilation, output padding, groups.
+            for n, t, c, o, k, s, p, d, op, g in (
+                (1, 1, 1, 3, 1, 2, 0, 1, 1, 1),
+                (1, 7, 16, 16, 4, 2, 1, 1, 1, 1),
+                (2, 31, 16, 16, 4, 2, 1, 1, 1, 1),
+                (2, 31, 64, 16, 7, 3, 2, 1, 0, 1),
+                (1, 128, 16, 16, 1, 3, 0, 1, 2, 1),
+                (1, 31, 16, 16, 7, 3, 2, 2, 1, 1),
+                (1, 128, 16, 64, 11, 5, 3, 1, 2, 1),
+                (1, 128, 128, 64, 16, 8, 4, 1, 0, 1),
+                (2, 128, 16, 16, 3, 8, 0, 1, 5, 1),
+                (2, 31, 13, 17, 7, 5, 2, 1, 0, 1),
+                (2, 128, 16, 16, 3, 3, 1, 1, 0, 16),
+                (64, 2, 16, 16, 16, 32, 16, 1, 0, 1),
+                (1, 33, 16, 16, 3, 512, 0, 1, 0, 1),
+                (1, 33, 16, 16, 3, 513, 0, 1, 0, 1),
+            ):
+                with self.subTest(dtype=dtype, n=n, t=t, k=k, s=s, groups=g):
+                    x = rng.uniform(-0.125, 0.125, (n, 2 * t, c))
+                    w = rng.uniform(-0.125, 0.125, (o, k, 2 * c // g))
+                    x = mx.array(x, dtype=dtype)[:, ::2]
+                    w = mx.array(w, dtype=dtype)[..., ::2]
+                    y = mx.conv_transpose1d(x, w, s, p, d, op, g)
+                    with mx.stream(mx.cpu):
+                        ref = mx.conv_transpose1d(
+                            x.astype(mx.float32), w.astype(mx.float32), s, p, d, op, g
+                        ).astype(dtype)
+                    y2 = mx.conv_transpose2d(
+                        x[:, :, None], w[:, :, None], (s, 1), (p, 0), (d, 1), (op, 0), g
+                    )
+                    self.assertEqualArray(y, ref, atol=tol, rtol=tol)
+                    self.assertEqualArray(y, y2[:, :, 0], atol=tol, rtol=tol)
+                    if s > k and p == 0:
+                        gaps = np.arange(y.shape[1]) % s >= k
+                        self.assertFalse(
+                            np.any(np.array(y.astype(mx.float32))[:, gaps])
+                        )
+
+        # Exercise the bm=64, bn=64 implicit GEMM tile (adj_implicit_m >= 8192).
+        x = mx.array(rng.uniform(-0.125, 0.125, (2, 4096, 64)), dtype=mx.float16)
+        w = mx.array(rng.uniform(-0.125, 0.125, (64, 2, 64)), dtype=mx.float16)
+        y = mx.conv_transpose1d(x, w, stride=2, padding=0)
+        with mx.stream(mx.cpu):
+            ref = mx.conv_transpose1d(
+                x.astype(mx.float32), w.astype(mx.float32), stride=2, padding=0
+            ).astype(mx.float16)
+        self.assertEqualArray(y, ref, atol=1e-3, rtol=1e-3)
+
+    def test_conv_general_1d_input_dilation(self):
+        rng = np.random.default_rng(43)
+        x = mx.array(rng.uniform(-0.125, 0.125, (2, 128, 64)), dtype=mx.float32)
+        w = mx.array(rng.uniform(-0.125, 0.125, (16, 3, 64)), dtype=mx.float32)
+        tol = 1e-3 if mx.cuda.is_available() else 1e-4
+        for stride, dilation in ((1, 1), (2, 2)):
+            kwargs = dict(
+                stride=stride,
+                padding=([2], [1]),
+                kernel_dilation=dilation,
+                input_dilation=3,
+                flip=False,
+            )
+            y = mx.conv_general(x, w, **kwargs)
+            ref = mx.conv_general(x, w, stream=mx.cpu, **kwargs)
+            self.assertEqualArray(y, ref, atol=tol, rtol=tol)
+
+    @unittest.skipIf(mx.cuda.is_available(), "CUDA conv backward temporary array bug")
+    def test_conv1d_input_dilation_gradients(self):
+        rng = np.random.default_rng(44)
+        tol = 1e-4
+
+        def rand(shape):
+            return mx.array(rng.uniform(-0.125, 0.125, shape), dtype=mx.float32)
+
+        for conv, t in ((mx.conv1d, 257), (mx.conv_transpose1d, 33)):
+            x = rand((1, t, 64))
+            w = rand((64, 16, 16)).swapaxes(0, 2)
+            shape = conv(x, w, stride=8, padding=4).shape
+            cotangent = rand(shape)
+
+            def loss(x, w):
+                return mx.sum(conv(x, w, stride=8, padding=4) * cotangent)
+
+            grad = mx.grad(loss, argnums=(0, 1))
+            dx, dw = grad(x, w)
+            with mx.stream(mx.cpu):
+                ref_dx, ref_dw = grad(x, w)
+                self.assertEqualArray(dx, ref_dx, atol=tol, rtol=tol)
+                self.assertEqualArray(dw, ref_dw, atol=tol, rtol=tol)
 
 
 if __name__ == "__main__":

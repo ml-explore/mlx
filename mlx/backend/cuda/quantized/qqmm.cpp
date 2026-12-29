@@ -22,10 +22,10 @@ std::tuple<array, array> quantize_input(
     QuantizationMode mode,
     int bits,
     int group_size,
-    std::optional<array> global_scale) {
+    std::optional<array> global_scale,
+    bool swizzled_scales = false) {
   const array x = ensure_contiguous(input, encoder, s);
 
-  // Compute output shapes
   auto xq_shape = x.shape();
   xq_shape.back() = x.shape(-1) * bits / 32;
 
@@ -34,22 +34,33 @@ std::tuple<array, array> quantize_input(
       get_padded_scale_dims(x.shape(-2), scales_inner);
 
   auto sshape = x.shape();
-  sshape[x.ndim() - 2] = pad_outer;
-  sshape[x.ndim() - 1] = pad_inner;
-  sshape.back() = scales_inner;
+  if (swizzled_scales) {
+    sshape[x.ndim() - 2] = pad_outer;
+    sshape[x.ndim() - 1] = pad_inner;
+  } else {
+    sshape.back() = scales_inner;
+  }
 
-  // Allocate outputs
   const int64_t xq_bytes = x.size() * bits / 8;
   const int64_t batch = x.size() / (x.shape(-2) * x.shape(-1));
-  const int64_t scales_bytes = batch * (pad_outer * pad_inner);
+  const int64_t scales_bytes =
+      swizzled_scales ? batch * (pad_outer * pad_inner) : x.size() / group_size;
 
   array x_q(cu::malloc_async(xq_bytes, encoder), std::move(xq_shape), uint32);
   array scales_x(
       cu::malloc_async(scales_bytes, encoder), std::move(sshape), uint8);
   encoder.add_temporary(x_q);
   encoder.add_temporary(scales_x);
-  // global_scale is not nullopt only for NVFP4
-  fp_quantize(x, x_q, scales_x, group_size, bits, global_scale, encoder, s);
+  fp_quantize(
+      x,
+      x_q,
+      scales_x,
+      group_size,
+      bits,
+      global_scale,
+      encoder,
+      s,
+      swizzled_scales);
   return {std::move(x_q), std::move(scales_x)};
 }
 
@@ -120,16 +131,8 @@ void QQMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     global_scale_w = inputs[idx++];
   }
 
-  // Quantize weights.
-  auto [w_q, scales_w] = !w_quantized
-      ? quantize_input(
-            w_pre, encoder, s, mode_w_, bits_w, group_size_w, global_scale_w)
-      : std::make_tuple(
-            ensure_contiguous(w_pre, encoder, s),
-            ensure_contiguous(inputs[base_size - 1], encoder, s));
-
   int M = x_pre.shape(-2);
-  int N = w_q.shape(-2); // transposed
+  int N = w_pre.shape(-2); // transposed
   int K = x_pre.shape(-1);
 
   // Reroute to qmm when: unaligned, no support in cuBLAS, or doing GEMV.
@@ -139,6 +142,21 @@ void QQMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
        mode_x_ == QuantizationMode::Mxfp8) &&
       (device.compute_capability_major() >= 10);
   bool use_qmm = (!can_use_cublas) || (M == 1);
+
+  // Quantize weights.
+  auto [w_q, scales_w] = !w_quantized
+      ? quantize_input(
+            w_pre,
+            encoder,
+            s,
+            mode_w_,
+            bits_w,
+            group_size_w,
+            global_scale_w,
+            /*swizzled_scales=*/!use_qmm)
+      : std::make_tuple(
+            ensure_contiguous(w_pre, encoder, s),
+            ensure_contiguous(inputs[base_size - 1], encoder, s));
 
   if (use_qmm) {
     array x = quantize_dequantize_input(
@@ -173,18 +191,26 @@ void QQMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     return;
   }
 
-  // Quantize activation.
+  // Quantize activation (with fused GEMM scale swizzling).
   auto [x_q, scales_x] = quantize_input(
-      x_pre, encoder, s, mode_x_, bits_x, group_size_x, global_scale_x);
+      x_pre,
+      encoder,
+      s,
+      mode_x_,
+      bits_x,
+      group_size_x,
+      global_scale_x,
+      /*swizzled_scales=*/true);
 
   bool x_transposed = false;
   bool w_transposed = true; // always transposed
   int64_t lda = K;
   int64_t ldb = K;
 
-  // Repack scales to tiled layout for tensor cores
-  scales_x = pad_and_swizzle_scales(scales_x, encoder, s);
-  scales_w = pad_and_swizzle_scales(scales_w, encoder, s);
+  // Pre-quantized weights arrive with linear scales.
+  if (w_quantized) {
+    scales_w = pad_and_swizzle_scales(scales_w, encoder, s);
+  }
 
   GemmScalars scalars;
   if (has_global_scale_x_ || has_global_scale_w_) {

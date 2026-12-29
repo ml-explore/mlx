@@ -101,6 +101,7 @@ void sdpa_blocked_softmax(const Stream& s, metal::Device& d, array& scores) {
   compute_encoder.set_input_array(scores, 0);
   compute_encoder.set_output_array(scores, 1);
   compute_encoder.set_bytes(axis_size, 2);
+  compute_encoder.set_bytes(/* zero_if_all_neg_inf = */ true, 3);
   compute_encoder.dispatch_threads(
       MTL::Size(n_rows * threadgroup_size, 1, 1),
       MTL::Size(threadgroup_size, 1, 1));

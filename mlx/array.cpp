@@ -1,12 +1,15 @@
 // Copyright © 2023-2024 Apple Inc.
 #include <algorithm>
 #include <functional>
+#include <limits>
+#include <sstream>
 
 #include "mlx/array.h"
 #include "mlx/ops.h"
 #include "mlx/primitives.h"
 #include "mlx/transforms.h"
 #include "mlx/transforms_impl.h"
+#include "mlx/utils.h"
 
 namespace mlx::core {
 
@@ -90,7 +93,7 @@ array::array(
     Dtype dtype,
     const std::function<void(void*)>& deleter)
     : array_desc_(std::make_shared<ArrayDesc>(std::move(shape), dtype)) {
-  auto buffer = allocator::make_buffer(data, nbytes());
+  auto buffer = allocator::make_buffer(data, nbytes(), deleter);
   if (buffer.ptr() == nullptr) { // require copying to managed buffer
     set_data(allocator::malloc(nbytes()));
     auto ptr = static_cast<char*>(data);
@@ -100,12 +103,7 @@ array::array(
     }
     allocator::move_to_device_memory(this->buffer());
   } else {
-    auto wrapped_deleter = [deleter](allocator::Buffer buffer) {
-      auto ptr = buffer.raw_ptr();
-      allocator::release(buffer);
-      return deleter(ptr);
-    };
-    set_data(Data(buffer, std::move(wrapped_deleter)));
+    set_data(Data(buffer, allocator::release));
   }
 }
 
@@ -245,8 +243,16 @@ void array::release(std::shared_ptr<ArrayDesc> desc) {
 void array::ArrayDesc::init() {
   strides.resize(shape.size());
   size = 1;
+  const size_t max_size = std::numeric_limits<int64_t>::max() / size_of(dtype);
   for (int i = shape.size() - 1; i >= 0; --i) {
     strides[i] = size;
+    if (shape[i] > 0 && size > max_size / shape[i] &&
+        std::ranges::find(shape, 0) == shape.end()) {
+      std::ostringstream msg;
+      msg << "[array] Shape " << shape << " with dtype " << dtype
+          << " is too large. The size in bytes must fit in int64.";
+      throw std::overflow_error(msg.str());
+    }
     size *= shape[i];
   }
   for (const auto& in : inputs) {

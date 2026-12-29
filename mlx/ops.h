@@ -1008,6 +1008,9 @@ MLX_API array sign(const array& a, StreamOrDevice s = {});
 /** Test whether the sign bit is set for each element of a non-complex array. */
 MLX_API array signbit(const array& a, StreamOrDevice s = {});
 
+/** Return the magnitude of a with the sign of b. */
+MLX_API array copysign(const array& a, const array& b, StreamOrDevice s = {});
+
 /** Logical not of an array */
 MLX_API array logical_not(const array& a, StreamOrDevice s = {});
 

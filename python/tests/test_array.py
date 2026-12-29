@@ -1,11 +1,14 @@
 # Copyright © 2023-2024 Apple Inc.
 
 import ctypes
+import gc
 import io
+import mmap
 import operator
 import pickle
 import platform
 import sys
+import time
 import unittest
 import warnings
 import weakref
@@ -16,14 +19,6 @@ from itertools import permutations
 import mlx.core as mx
 import mlx_tests
 import numpy as np
-
-try:
-    import tensorflow as tf
-
-    has_tf = True
-except ImportError:
-    has_tf = False
-
 
 try:
     import torch
@@ -2439,69 +2434,6 @@ class TestArray(mlx_tests.MLXTestCase):
         self.assertEqual(x.dtype, mx.uint8)
         self.assertEqual(x.tolist(), [1, 2, 3])
 
-    @unittest.skipIf(not has_tf, "requires TensorFlow")
-    def test_buffer_protocol_tf(self):
-        dtypes_list = [
-            (
-                mx.bool_,
-                tf.bool,
-                np.bool_,
-            ),
-            (
-                mx.uint8,
-                tf.uint8,
-                np.uint8,
-            ),
-            (
-                mx.uint16,
-                tf.uint16,
-                np.uint16,
-            ),
-            (
-                mx.uint32,
-                tf.uint32,
-                np.uint32,
-            ),
-            (mx.uint64, tf.uint64, np.uint64),
-            (mx.int8, tf.int8, np.int8),
-            (mx.int16, tf.int16, np.int16),
-            (mx.int32, tf.int32, np.int32),
-            (mx.int64, tf.int64, np.int64),
-            (mx.float16, tf.float16, np.float16),
-            (mx.float32, tf.float32, np.float32),
-            (
-                mx.complex64,
-                tf.complex64,
-                np.complex64,
-            ),
-        ]
-
-        for mlx_dtype, tf_dtype, np_dtype in dtypes_list:
-            a_np = np.random.uniform(low=0, high=100, size=(3, 4)).astype(np_dtype)
-            a_tf = tf.constant(a_np, dtype=tf_dtype)
-            a_mx = mx.array(np.array(a_tf))
-            for f in [
-                lambda x: x,
-                lambda x: tf.transpose(x) if isinstance(x, tf.Tensor) else x.T,
-            ]:
-                mv_mx = memoryview(f(a_mx))
-                mv_tf = memoryview(f(a_tf))
-                if (mv_mx.c_contiguous and mv_tf.c_contiguous) or (
-                    mv_mx.f_contiguous and mv_tf.f_contiguous
-                ):
-                    self.assertEqual(
-                        mv_mx.strides, mv_tf.strides, f"{mlx_dtype}{tf_dtype}"
-                    )
-                self.assertEqual(mv_mx.shape, mv_tf.shape, f"{mlx_dtype}{tf_dtype}")
-                self.assertFalse(mv_mx.readonly)
-                back_to_npy = np.array(mv_mx)
-                self.assertEqualArray(
-                    back_to_npy,
-                    f(a_tf),
-                    atol=0,
-                    rtol=0,
-                )
-
     def test_logical_overloads(self):
         with self.assertRaises(ValueError):
             mx.array(1.0) & mx.array(1)
@@ -2979,6 +2911,63 @@ class TestArray(mlx_tests.MLXTestCase):
         torch.mps.synchronize()
         self.assertEqual(y.tolist(), [0.0, 0.0, 0.0, 0.0])
         self.assertEqual(x.tolist(), [0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 6.0, 7.0])
+
+    @unittest.skipUnless(has_torch_mps, "PyTorch MPS is required")
+    def test_mlx_dlpack_export_not_reused_during_torch_work(self):
+        # torch frees the tensor before its queued read runs. MLX must not
+        # reuse or donate the buffer before that read.
+        def slow_zero():
+            x = torch.randn(2048, 2048, device="mps")
+            for _ in range(20):
+                x = torch.tanh(x @ x)
+            return x[0, 0] * 0
+
+        for donate in [False, True]:
+            with self.subTest(donate=donate):
+                a = mx.full((1024,), 5.0)
+                mx.eval(a)
+                t = torch.utils.dlpack.from_dlpack(a)
+                out = t + slow_zero()
+                del t
+                if donate:
+                    b = a + 2.0
+                    del a
+                else:
+                    del a
+                    b = mx.full((1024,), -1.0)
+                mx.eval(b)
+                torch.mps.synchronize()
+                self.assertEqual(out.cpu().unique().tolist(), [5.0])
+
+    @unittest.skipUnless(has_torch_mps, "PyTorch MPS is required")
+    def test_from_dlpack_cpu_source_alive_during_torch_work(self):
+        # A host buffer exported back to torch stays alive until the queued
+        # torch work on it completes.
+        storage = mmap.mmap(-1, mmap.PAGESIZE)
+        x = np.frombuffer(storage, dtype=np.float32)
+        a = mx.from_dlpack(x)
+        x[0] = 1.0
+        if a[0].item() != 1.0:
+            self.skipTest("The host buffer was copied")
+        t = torch.utils.dlpack.from_dlpack(a)
+        self.assertEqual(t.device.type, "mps")
+
+        y = torch.randn(2048, 2048, device="mps")
+        for _ in range(20):
+            y = torch.tanh(y @ y)
+        t.copy_(torch.full((x.size,), 5.0, device="mps") + y[0, 0] * 0)
+        ref = weakref.ref(x)
+        del x, a, t
+        self.assertIsNotNone(ref())
+
+        torch.mps.synchronize()
+        for _ in range(100):
+            gc.collect()
+            if ref() is None:
+                break
+            time.sleep(0.01)
+        self.assertIsNone(ref())
+        self.assertEqual(np.frombuffer(storage, dtype=np.float32)[1], 5.0)
 
     @unittest.skipUnless(has_torch_mps, "PyTorch MPS is required")
     def test_from_dlpack_torch_mps_copy_none_one_way_updates(self):

@@ -33,7 +33,8 @@ void fp_quantize(
     int bits,
     const std::optional<array>& global_scale,
     cu::CommandEncoder& enc,
-    const Stream& s);
+    const Stream& s,
+    bool swizzled_scales = false);
 
 void fp_dequantize(
     const array& wq,

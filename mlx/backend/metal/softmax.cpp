@@ -76,6 +76,7 @@ void Softmax::eval_gpu(const std::vector<array>& inputs, array& out) {
 
     compute_encoder.set_compute_pipeline_state(kernel);
     compute_encoder.set_bytes(axis_size, 2);
+    compute_encoder.set_bytes(zero_if_all_neg_inf_, 3);
     const int64_t row_bytes = int64_t(axis_size) * out.itemsize();
     dispatch_threadgroups_in_slices(
         compute_encoder, n_rows, threadgroup_size, [&](int64_t row) {

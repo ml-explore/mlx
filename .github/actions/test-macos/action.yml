@@ -12,7 +12,7 @@ runs:
   steps:
     - name: Install tests dependencies
       shell: bash
-      run: uv pip install pytest pytest-xdist tensorflow
+      run: uv pip install numpy pytest pytest-xdist
 
     - name: Run tests
       shell: bash

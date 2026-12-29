@@ -196,7 +196,7 @@ void MetalAllocator::clear_cache() {
   num_resources_ -= buffer_cache_.clear();
 }
 
-void MetalAllocator::free(Buffer buffer) {
+void MetalAllocator::free(Buffer buffer, bool skip_cache) {
   auto buf = static_cast<MTL::Buffer*>(buffer.ptr());
   if (buf == nullptr) {
     return;
@@ -210,7 +210,7 @@ void MetalAllocator::free(Buffer buffer) {
   assert(buf->length() <= active_memory_);
   active_memory_ -= buf->length();
   update_over_memory_limit();
-  if (buffer_cache_.cache_size() < max_pool_size_ &&
+  if (!skip_cache && buffer_cache_.cache_size() < max_pool_size_ &&
       buffer_cache_.recycle_to_cache(buf)) {
     return;
   }
@@ -230,8 +230,21 @@ size_t MetalAllocator::size(Buffer buffer) const {
   return 0;
 }
 
-Buffer MetalAllocator::make_buffer(void* ptr, size_t size) {
-  auto buf = device_->newBuffer(ptr, size, resource_options, nullptr);
+Buffer MetalAllocator::make_buffer(
+    void* ptr,
+    size_t size,
+    std::function<void(void*)> deleter) {
+  // Metal calls the block when it frees the buffer, after all command buffers
+  // that retain it complete.
+  MTL::Buffer* buf;
+  if (deleter) {
+    buf = device_->newBuffer(
+        ptr, size, resource_options, ^(void* p, NS::UInteger) {
+          deleter(p);
+        });
+  } else {
+    buf = device_->newBuffer(ptr, size, resource_options, nullptr);
+  }
   if (!buf) {
     return Buffer{nullptr};
   }
