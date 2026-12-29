@@ -170,6 +170,11 @@ struct EigWork<std::complex<float>> {
         &lwork,
         static_cast<R*>(buffers[1].buffer().raw_ptr()),
         &info);
+    if (vectors) {
+      for (size_t i = 0; i < static_cast<size_t>(N) * N; ++i) {
+        vectors[i] = std::conj(vectors[i]);
+      }
+    }
   }
 };
 
