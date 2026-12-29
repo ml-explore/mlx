@@ -37,11 +37,15 @@ void eval(array& arr, bool needs_fence) {
   // cannot fail with bad_alloc after the kernel is encoded.
   encoder.reserve_retained(arr, needs_fence);
   {
-    // If the array is a tracer hold a reference
-    // to its inputs so they don't get donated
+    encoder.start_op(arr);
+    // Hold a reference to the inputs that must not be donated: the inputs of a
+    // tracer, and inputs that independent work still reads.
     std::vector<array> inputs;
-    if (arr.is_tracer()) {
-      inputs = arr.inputs();
+    for (const auto& in : arr.inputs()) {
+      if (arr.is_tracer() ||
+          (in.is_donatable() && !encoder.can_overwrite(in.buffer()))) {
+        inputs.push_back(in);
+      }
     }
 
     debug_set_primitive_buffer_label(command_buffer, arr.primitive());

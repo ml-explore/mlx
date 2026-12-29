@@ -403,7 +403,13 @@ void CommandEncoder::set_input_array(
     const array& a,
     int idx,
     int64_t offset /* = 0 */) {
-  if (all_inputs_.insert(a.buffer().ptr()).second) {
+  if (const void* ptr = a.buffer().ptr(); !all_inputs_.contains(ptr)) {
+    // Hold only the buffer of this eval's arrays, so that the arrays can be
+    // donated and their buffers reused before the command buffer completes.
+    if (auto allocation = buffer_pool_->find(a)) {
+      allocations_.try_emplace(ptr, std::move(allocation));
+    }
+    all_inputs_.insert(ptr);
     buffer_sizes_ += a.data_size();
   }
 #ifndef NDEBUG
@@ -424,10 +430,7 @@ void CommandEncoder::set_output_array(
     array& a,
     int idx,
     int64_t offset /* = 0 */) {
-  // A donated buffer joins this command buffer.
-  if (auto allocation = buffer_pool_->adopt(a)) {
-    allocations_.emplace(a.buffer().ptr(), std::move(allocation));
-  }
+  buffer_pool_->adopt(a);
   // Add barriers before adding the output to the output set
   set_input_array(a, idx, offset);
   register_output_array(a);
@@ -443,12 +446,9 @@ void CommandEncoder::register_output_array(const array& a) {
 
   auto buf = static_cast<MTL::Resource*>(const_cast<void*>(a.buffer().ptr()));
   if (concurrent_) {
-    auto [it, inserted] = concurrent_outputs_.try_emplace(buf);
-    const auto& data = a.data_shared_ptr();
-    if (inserted || it->second.owner_before(data) ||
-        data.owner_before(it->second)) {
+    // A reused buffer needs a barrier before its first write.
+    if (concurrent_outputs_.insert(buf).second) {
       needs_barrier_ = needs_barrier_ | prev_inputs_.contains(buf);
-      it->second = data;
     }
   } else {
     next_outputs_.insert(buf);
@@ -461,11 +461,10 @@ allocator::Data CommandEncoder::malloc(size_t size) {
   if (size == 0) {
     return allocator::malloc(0);
   }
-  std::shared_ptr<BufferPool::Allocation> allocation;
-  // Skip the pool on overflow.
-  if (size_t aligned_size = align_buffer_size(size); aligned_size >= size) {
-    allocation = buffer_pool_->reuse(aligned_size, vm_page_size);
-  }
+  auto allocation = buffer_pool_->reuse(
+      align_buffer_size(size), vm_page_size, [this](allocator::Buffer buffer) {
+        return can_overwrite(buffer);
+      });
   if (!allocation) {
     allocation = buffer_pool_->add(allocator::malloc(size));
   }
@@ -475,6 +474,49 @@ allocator::Data CommandEncoder::malloc(size_t size) {
 
 void CommandEncoder::share_array(const array& a) {
   buffer_pool_->share(a);
+}
+
+void CommandEncoder::start_op(const array& arr) {
+  op_after_ = 0;
+  op_needs_barrier_ = false;
+  std::lock_guard lk(outputs_mtx_);
+  for (const auto& in : arr.inputs()) {
+    if (!in.data_shared_ptr()) {
+      continue;
+    }
+    const void* ptr = in.buffer().ptr();
+    op_needs_barrier_ = op_needs_barrier_ ||
+        prev_outputs_.contains(
+            static_cast<MTL::Resource*>(const_cast<void*>(ptr)));
+    if (auto it = prev_ce_accesses_.find(ptr);
+        it != prev_ce_accesses_.end() && it->second.writer.fence) {
+      op_after_ |= after_bits(encoder_id_, it->second.writer);
+    }
+  }
+}
+
+bool CommandEncoder::can_overwrite(allocator::Buffer buffer) {
+  auto* buf = static_cast<MTL::Resource*>(buffer.ptr());
+  // The next dispatch uses the buffer, so a barrier before it does not help.
+  if (next_inputs_.contains(buf)) {
+    return false;
+  }
+  if (!needs_barrier_ && !op_needs_barrier_ &&
+      (prev_inputs_.contains(buf) || prev_outputs_.contains(buf))) {
+    return false;
+  }
+  std::lock_guard lk(outputs_mtx_);
+  auto it = prev_ce_accesses_.find(buffer.ptr());
+  if (it == prev_ce_accesses_.end()) {
+    return true;
+  }
+  auto runs_after = [&](const EncoderFence& prev) {
+    const uint64_t distance = encoder_id_ - prev.id;
+    return distance <= 64 && (((after_ | op_after_) >> (distance - 1)) & 1);
+  };
+  const auto& [writer, readers] = it->second;
+  return (!writer.fence || runs_after(writer)) &&
+      std::all_of(readers.begin(), readers.end(), runs_after);
 }
 
 void CommandEncoder::add_temporary(array arr) {
@@ -491,13 +533,6 @@ void CommandEncoder::add_temporaries(std::vector<array> arrays) {
 }
 
 void CommandEncoder::reserve_retained(const array& arr, bool needs_fence) {
-  // Hold only the buffers of this eval's arrays, so that the arrays can be
-  // donated and their buffers reused before the command buffer completes.
-  for (const auto& in : arr.inputs()) {
-    if (auto allocation = buffer_pool_->find(in)) {
-      allocations_.emplace(in.buffer().ptr(), std::move(allocation));
-    }
-  }
   // std::vector::reserve() allocates exact capacity in libc++, so grow
   // geometrically to avoid O(N^2) reallocations past the initial capacity.
   auto reserve_for = [](auto& vec, size_t extra, size_t min_cap) {
@@ -518,8 +553,9 @@ void CommandEncoder::reserve_retained(const array& arr, bool needs_fence) {
 void CommandEncoder::retain_inputs(const array& arr) {
   const void* out_data = arr.data_shared_ptr().get();
   auto retain = [&](const array& a) {
-    if (const auto& p = a.data_shared_ptr();
-        p && p.get() != out_data && !buffer_pool_->find(a)) {
+    // The command buffer may hold the buffer already, see set_input_array().
+    if (const auto& p = a.data_shared_ptr(); p && p.get() != out_data &&
+        !(buffer_pool_->find(a) && allocations_.contains(a.buffer().ptr()))) {
       pending_retained_.push_back(p);
     }
   };
@@ -551,6 +587,8 @@ void CommandEncoder::maybeInsertBarrier() {
   }
   next_inputs_.clear();
   next_outputs_.clear();
+  after_ |= op_after_;
+  op_needs_barrier_ = false;
 }
 
 void CommandEncoder::dispatch_threadgroups(
@@ -580,6 +618,7 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
   // - The command encoder records its inputs and outputs.
   // - Wait on the writer of each input and output. Also wait on the readers of
   //   each output, as malloc() can reuse a buffer that an encoder still reads.
+  //   The inputs give this order already, see can_overwrite().
   // - Update the map to include this command encoder's inputs and outputs.
   // - Always signal this command encoders fence.
   // - Add a completion handler for this command encoder that removes its fence
@@ -615,11 +654,13 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
         continue;
       }
       auto& [writer, readers] = it->second;
-      if (writer == done->fence) {
-        writer.reset();
+      if (writer.fence == done->fence) {
+        writer = {};
       }
-      std::erase(readers, done->fence);
-      if (!writer && readers.empty()) {
+      std::erase_if(readers, [&](const EncoderFence& reader) {
+        return reader.fence == done->fence;
+      });
+      if (!writer.fence && readers.empty()) {
         prev_ce_accesses_.erase(it);
       }
     }
@@ -628,12 +669,17 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
   accesses.insert(all_outputs_.begin(), all_outputs_.end());
   {
     std::lock_guard lk(outputs_mtx_);
+    EncoderFence current{fence_, encoder_id_};
+    auto wait_fence = [&](const EncoderFence& prev) {
+      done->waiting_on.insert(prev.fence);
+      current.after |= after_bits(current.id, prev);
+    };
     auto wait = [&](const BufferAccess& access, bool wait_readers) {
-      if (access.writer) {
-        done->waiting_on.insert(access.writer);
+      if (access.writer.fence) {
+        wait_fence(access.writer);
       }
       if (wait_readers) {
-        done->waiting_on.insert(access.readers.begin(), access.readers.end());
+        std::for_each(access.readers.begin(), access.readers.end(), wait_fence);
       }
     };
     for (auto* buffer : accesses) {
@@ -662,11 +708,11 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
     for (auto* buffer : accesses) {
       if (all_outputs_.contains(buffer)) {
         auto& access = prev_ce_accesses_[buffer];
-        access.writer = fence_;
+        access.writer = current;
         access.readers.clear();
       } else if (allocations_.contains(buffer)) {
         // Only a buffer from malloc() can be written after this read.
-        prev_ce_accesses_[buffer].readers.push_back(fence_);
+        prev_ce_accesses_[buffer].readers.push_back(current);
       }
     }
   }
@@ -681,6 +727,10 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
 
   encoder_->endEncoding();
   encoder_.reset();
+  encoder_id_++;
+  after_ = 0;
+  op_after_ = 0;
+  op_needs_barrier_ = false;
   wait_in_flight_ = false;
   needs_barrier_ = false;
   concurrent_ = false;

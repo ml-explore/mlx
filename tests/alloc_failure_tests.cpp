@@ -91,7 +91,8 @@ array decode_step(array& cache, const array& w, int pos) {
 
 namespace {
 
-// Record fences each compute encoder waits on, without allocating.
+// Record fences each compute encoder waits on, without allocating. Also count
+// all fence waits and barriers.
 struct FenceWait {
   id encoder;
   id fence;
@@ -100,11 +101,14 @@ constinit thread_local std::array<FenceWait, 256> fence_waits{};
 constinit thread_local std::size_t n_fence_waits = 0;
 constinit thread_local int n_fence_updates = 0;
 constinit thread_local int n_waits_on_own_fence = 0;
+constinit thread_local int n_waits_and_barriers = 0;
 constinit IMP original_wait = nullptr;
 constinit IMP original_update = nullptr;
 constinit IMP original_end = nullptr;
+constinit IMP original_barrier = nullptr;
 
 void recording_wait(id self, SEL sel, id fence) {
+  ++n_waits_and_barriers;
   if (n_fence_waits < fence_waits.size()) {
     fence_waits[n_fence_waits++] = {self, fence};
   }
@@ -130,10 +134,17 @@ void recording_end(id self, SEL sel) {
   reinterpret_cast<void (*)(id, SEL)>(original_end)(self, sel);
 }
 
+void recording_barrier(id self, SEL sel, MTL::BarrierScope scope) {
+  ++n_waits_and_barriers;
+  reinterpret_cast<void (*)(id, SEL, MTL::BarrierScope)>(original_barrier)(
+      self, sel, scope);
+}
+
 struct RecordingFences {
   Method wait;
   Method update;
   Method end;
+  Method barrier;
   RecordingFences() {
     auto queue = NS::TransferPtr(
         metal::device(Device::gpu).mtl_device()->newCommandQueue());
@@ -145,17 +156,21 @@ struct RecordingFences {
     wait = find(cls, "waitForFence:");
     update = find(cls, "updateFence:");
     end = find(cls, "endEncoding");
+    barrier = find(cls, "memoryBarrierWithScope:");
     original_wait =
         method_setImplementation(wait, reinterpret_cast<IMP>(&recording_wait));
     original_update = method_setImplementation(
         update, reinterpret_cast<IMP>(&recording_update));
     original_end =
         method_setImplementation(end, reinterpret_cast<IMP>(&recording_end));
+    original_barrier = method_setImplementation(
+        barrier, reinterpret_cast<IMP>(&recording_barrier));
   }
   ~RecordingFences() {
     method_setImplementation(wait, original_wait);
     method_setImplementation(update, original_update);
     method_setImplementation(end, original_end);
+    method_setImplementation(barrier, original_barrier);
   }
   static Method find(Class cls, const char* name) {
     auto method = class_getInstanceMethod(cls, sel_registerName(name));
@@ -197,6 +212,39 @@ TEST_CASE("an allocation failure in async_eval leaves the stream usable") {
   CHECK_GT(n_fence_updates, 0);
   // A retry must not wait on the fence it is about to update.
   CHECK_EQ(n_waits_on_own_fence, 0);
+}
+
+TEST_CASE("buffer reuse does not make independent work wait") {
+  auto x = ones({1024, 1024});
+  auto w = eye(1024);
+  eval(x, w);
+  RecordingFences recording;
+  auto count = [](auto make_outputs) {
+    std::vector<array> outputs = make_outputs();
+    synchronize();
+    n_waits_and_barriers = 0;
+    eval(outputs);
+    return n_waits_and_barriers;
+  };
+  // The last op must not reuse the temporary that the other branch reads.
+  auto branches = [&] {
+    return std::vector{matmul(matmul(x, w), w), matmul(matmul(w, x), w)};
+  };
+  // The last reader of `t` must not write to it while the other reads it.
+  auto readers = [&] {
+    auto t = matmul(x, w);
+    return std::vector{exp(t), sin(t)};
+  };
+  // Encode the ops in one encoder, then each op in its own encoder.
+  for (int max_ops : {1024, 0}) {
+    CAPTURE(max_ops);
+    auto config = config::scoped_update(
+        {{"MLX_MAX_OPS_PER_BUFFER", max_ops}, {"MLX_MAX_MB_PER_BUFFER", 1024}});
+    // Each graph needs one barrier, or two fence waits.
+    const int expected = max_ops > 0 ? 1 : 2;
+    CHECK_LE(count(branches), expected);
+    CHECK_LE(count(readers), expected);
+  }
 }
 
 namespace {

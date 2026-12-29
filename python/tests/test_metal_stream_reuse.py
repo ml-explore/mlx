@@ -23,11 +23,11 @@ class TestMetalStreamReuse(mlx_tests.MLXTestCase):
     def test_matmul_chain_peak_memory(self):
         weight = mx.eye(256)
         mx.eval(weight)
-        with mx.config.scoped_update(
-            MLX_MAX_OPS_PER_BUFFER=1024, MLX_MAX_MB_PER_BUFFER=1024
-        ):
-            for depth in (24, 96):
-                with self.subTest(depth=depth):
+        for max_ops, depth in ((1024, 24), (1024, 96), (1, 24), (1, 96)):
+            with mx.config.scoped_update(
+                MLX_MAX_OPS_PER_BUFFER=max_ops, MLX_MAX_MB_PER_BUFFER=1024
+            ):
+                with self.subTest(max_ops=max_ops, depth=depth):
                     hidden = mx.ones((256, 256))
                     hidden = mx.contiguous(hidden)
                     mx.eval(hidden)

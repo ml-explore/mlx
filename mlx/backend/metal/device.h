@@ -39,9 +39,8 @@ class MLX_API CommandEncoder {
     }
     ~ConcurrentContext() {
       enc.concurrent_ = false;
-      for (const auto& [buffer, _] : enc.concurrent_outputs_) {
-        enc.prev_outputs_.insert(buffer);
-      }
+      enc.prev_outputs_.insert(
+          enc.concurrent_outputs_.begin(), enc.concurrent_outputs_.end());
       enc.concurrent_outputs_.clear();
     }
 
@@ -55,6 +54,12 @@ class MLX_API CommandEncoder {
   void register_output_array(const array& a);
   // Let another stream use the array.
   void share_array(const array& a);
+  // Record the barrier and the fence waits that the inputs of `arr` need. Call
+  // it before `arr` is encoded.
+  void start_op(const array& arr);
+  // Check that a write to the buffer needs no other barrier or fence wait, so
+  // that independent work can still run in parallel.
+  bool can_overwrite(allocator::Buffer buffer);
   allocator::Data malloc(size_t size);
 
   void add_temporary(array arr);
@@ -165,13 +170,17 @@ class MLX_API CommandEncoder {
   bool needs_barrier_{false};
   bool concurrent_{false};
   bool wait_in_flight_{false};
+  // The `after` bits from the dispatches so far. The inputs of the current op
+  // add `op_after_`, and a barrier if `op_needs_barrier_` is set.
+  uint64_t after_{0};
+  uint64_t op_after_{0};
+  bool op_needs_barrier_{false};
   std::vector<array> temporaries_;
   SmallUnorderedSet<MTL::Resource*> prev_inputs_;
   SmallUnorderedSet<MTL::Resource*> prev_outputs_;
   SmallUnorderedSet<MTL::Resource*> next_inputs_;
   SmallUnorderedSet<MTL::Resource*> next_outputs_;
-  std::unordered_map<MTL::Resource*, std::weak_ptr<array::Data>>
-      concurrent_outputs_;
+  SmallUnorderedSet<MTL::Resource*> concurrent_outputs_;
   SmallUnorderedSet<const void*> all_inputs_;
   SmallUnorderedSet<const void*> all_outputs_;
 #ifndef NDEBUG
@@ -184,9 +193,23 @@ class MLX_API CommandEncoder {
   std::vector<std::shared_ptr<array::Data>> pending_retained_;
   std::vector<NS::SharedPtr<MTL::Buffer>> pending_retained_buffers_;
 
+  // An ended encoder. Bit i of `after` is set if it runs after the encoder
+  // `id - 1 - i`. Encoders that are too old for a bit count as unordered.
+  struct EncoderFence {
+    NS::SharedPtr<MTL::Fence> fence;
+    uint64_t id{0};
+    uint64_t after{0};
+  };
+  // The `after` bits of an encoder that waits for `prev`.
+  static uint64_t after_bits(uint64_t id, const EncoderFence& prev) {
+    const uint64_t distance = id - prev.id;
+    return distance <= 64 ? ((prev.after << 1) | 1) << (distance - 1) : 0;
+  }
+  uint64_t encoder_id_{1};
+
   struct BufferAccess {
-    NS::SharedPtr<MTL::Fence> writer;
-    std::vector<NS::SharedPtr<MTL::Fence>> readers;
+    EncoderFence writer;
+    std::vector<EncoderFence> readers;
   };
   // Fences of prior command encoders that use each buffer. A new writer waits
   // for the readers too, as malloc() can reuse a buffer that they still read.

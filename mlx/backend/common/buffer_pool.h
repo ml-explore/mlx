@@ -30,13 +30,20 @@ class BufferPool : public std::enable_shared_from_this<BufferPool> {
     Entries::node_type entry;
   };
 
-  // Get a freed buffer, or null if none fits.
-  std::shared_ptr<Allocation> reuse(size_t size, size_t page_size) {
+  // Get a freed buffer that fits and that `can_overwrite` accepts, or null.
+  template <typename F>
+  std::shared_ptr<Allocation>
+  reuse(size_t size, size_t page_size, F&& can_overwrite) {
     std::lock_guard lock(mutex_);
     auto it = available_.lower_bound(size);
     while (it != available_.end() && buffer_fits(it->first, size, page_size)) {
+      auto allocation = it->second.lock();
+      if (allocation && !can_overwrite(allocation->data.buffer())) {
+        ++it;
+        continue;
+      }
       auto entry = available_.extract(it++);
-      if (auto allocation = entry.mapped().lock()) {
+      if (allocation) {
         allocation->eval_id = eval_id_;
         allocation->entry = std::move(entry);
         return allocation;
@@ -72,17 +79,12 @@ class BufferPool : public std::enable_shared_from_this<BufferPool> {
   }
 
   // Take over the buffer of an array that this stream will write to.
-  std::shared_ptr<Allocation> adopt(const array& a) {
-    auto* deleter = get_deleter(a);
-    if (!deleter) {
-      return nullptr;
+  void adopt(const array& a) {
+    if (auto* deleter = get_deleter(a);
+        deleter && deleter->allocation->eval_id != eval_id_) {
+      deleter->allocation->pool = weak_from_this();
+      deleter->allocation->eval_id = eval_id_;
     }
-    auto allocation = deleter->allocation;
-    if (allocation->eval_id != eval_id_) {
-      allocation->pool = weak_from_this();
-      allocation->eval_id = eval_id_;
-    }
-    return allocation;
   }
 
   // Let another stream use the array.
