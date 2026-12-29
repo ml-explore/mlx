@@ -691,6 +691,10 @@ inline bool use_qmv_mma(
     }
   } else { // fp quantization
     if (nax) {
+      // qmv_nax does not have a blockwise fp8 kernel.
+      if (mode == QuantizationMode::Fp8) {
+        return false;
+      }
       // Below 2048, nvfp4 with few rows is faster on qmv_wide, which runs for
       // M < 8 or M * N < 16384.
       bool nvfp4_wide = (mode == QuantizationMode::Nvfp4) &&
