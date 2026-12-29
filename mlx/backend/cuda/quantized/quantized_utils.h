@@ -17,6 +17,20 @@ inline array ensure_row_contiguous(
   }
 }
 
+// The quantized matmul kernels read x with loads of up to 16 bytes.
+inline array ensure_row_contiguous_aligned(
+    const array& x,
+    cu::CommandEncoder& enc,
+    const Stream& s) {
+  bool aligned = reinterpret_cast<uintptr_t>(gpu_ptr<void>(x)) % 16 == 0;
+  if (x.flags().row_contiguous && aligned) {
+    return x;
+  }
+  array x_copy = contiguous_copy_gpu(x, s);
+  enc.add_temporary(x_copy);
+  return x_copy;
+}
+
 inline array ensure_row_contiguous_matrix(
     const array& x,
     cu::CommandEncoder& enc,

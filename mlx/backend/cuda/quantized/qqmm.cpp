@@ -61,7 +61,7 @@ array quantize_dequantize_input(
     cu::CommandEncoder& encoder,
     Stream s) {
   bool donate_x = x_pre.is_donatable();
-  array x = ensure_row_contiguous(x_pre, encoder, s);
+  array x = ensure_row_contiguous_aligned(x_pre, encoder, s);
   // If x is a copy it should be donatable
   donate_x |= x.is_donatable();
   auto xhat = donate_x

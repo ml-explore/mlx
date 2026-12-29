@@ -150,12 +150,14 @@ void qmm_sm80(
     int group_size,
     QuantizationMode mode,
     cu::CommandEncoder& encoder) {
-  auto [m, n, k, l, broadcast_b] = make_problem_shape(x, w, out);
-  bool large_tiles = !lhs_indices && !rhs_indices &&
-      use_128_row_tiles(m, n, k, l, encoder.device());
+  bool is_gather = lhs_indices || rhs_indices;
+  auto [m, n, k, l, broadcast_b] =
+      make_problem_shape(x, w, out, /* fold_batch = */ !is_gather);
+  bool large_tiles =
+      !is_gather && use_128_row_tiles(m, n, k, l, encoder.device());
   auto cta_tiler = make_cta_tiler(m, group_size, large_tiles ? 128 : 64);
   int tile_m = cute::size<0>(cta_tiler);
-  bool grouped_tiles = !lhs_indices && !rhs_indices && tile_m >= 64;
+  bool grouped_tiles = !is_gather && tile_m >= 64;
 
   std::string module_name = fmt::format(
       "qmm_sm80_tn_{}_m{}_b{}_g{}_{}",

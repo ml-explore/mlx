@@ -35,7 +35,7 @@ void QuantizedMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
     throw std::runtime_error("[quantized_matmul] fp8 is not supported");
   }
 
-  array x = ensure_row_contiguous(inputs[0], encoder, s);
+  array x = ensure_row_contiguous_aligned(inputs[0], encoder, s);
   const array& w = inputs[1];
   const array& scales = inputs[2];
   std::optional<array> biases;
@@ -196,7 +196,7 @@ void GatherQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
     throw std::runtime_error("[quantized_matmul] fp8 is not supported");
   }
 
-  array x = ensure_row_contiguous(inputs[0], encoder, s);
+  array x = ensure_row_contiguous_aligned(inputs[0], encoder, s);
   const array& w = inputs[1];
   const array& scales = inputs[2];
   // Affine gets biases at index 3, nvfp4 an optional global scale.

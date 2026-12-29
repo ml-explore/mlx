@@ -14,6 +14,19 @@ namespace cu {
 
 namespace cg = cooperative_groups;
 
+// Read N elements with 16-byte loads. A copy of cutlass::Array is one load for
+// each element, because its alignment is the alignment of T.
+template <int N, typename T>
+__device__ __forceinline__ cutlass::Array<T, N> load_vec(const T* ptr) {
+  static_assert(N * sizeof(T) % sizeof(uint4) == 0);
+  alignas(uint4) cutlass::Array<T, N> out;
+#pragma unroll
+  for (int i = 0; i < N * sizeof(T) / sizeof(uint4); ++i) {
+    reinterpret_cast<uint4*>(&out)[i] = reinterpret_cast<const uint4*>(ptr)[i];
+  }
+  return out;
+}
+
 // Fused vectorized dequantize and multiply-add:
 // w_dq = w * scale + bias
 // out = fma(x, w_dq, out)
@@ -21,7 +34,7 @@ template <int N, bool has_bias, typename T, typename Q, typename S>
 __device__ __forceinline__ void
 dequant_fma(const T* x, const Q* w, S scale, T bias, T* out) {
   // Read x/w into registers.
-  auto x_vec = *(reinterpret_cast<const cutlass::Array<T, N>*>(x));
+  auto x_vec = load_vec<N>(x);
   auto w_vec = *(reinterpret_cast<const cutlass::Array<Q, N>*>(w));
   // Output is assumed to be registers.
   auto* out_vec = reinterpret_cast<cutlass::Array<T, N>*>(out);
@@ -57,7 +70,7 @@ template <
 __device__ __forceinline__ void
 dequant_fma(const T* x, const Q* w, S scale, T bias, float* out) {
   // Read x/w into registers.
-  auto x_vec = *(reinterpret_cast<const cutlass::Array<T, N>*>(x));
+  auto x_vec = load_vec<N>(x);
   auto w_vec = *(reinterpret_cast<const cutlass::Array<Q, N>*>(w));
   // Output is assumed to be registers.
   auto* out_vec = reinterpret_cast<cutlass::Array<float, N>*>(out);

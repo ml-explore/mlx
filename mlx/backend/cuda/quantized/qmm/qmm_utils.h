@@ -2,15 +2,28 @@
 
 #include "mlx/dtype_utils.h"
 
+#include <algorithm>
+#include <cstdint>
+
 namespace mlx::core {
 
-inline auto
-make_problem_shape(const array& x, const array& w, const array& out) {
+inline auto make_problem_shape(
+    const array& x,
+    const array& w,
+    const array& out,
+    bool fold_batch = false) {
   int m = out.ndim() > 1 ? out.shape(-2) : 1;
   int n = out.shape(-1);
   int k = x.shape(-1);
   int l = out.size() / (m * n);
   bool broadcast_b = (w.ndim() <= 2) || (w.size() != w.data_size());
+  // Batches with the same w are one problem with more rows, so each block
+  // dequantizes w one time for many rows. Row offsets must fit signed int.
+  if (fold_batch && broadcast_b &&
+      int64_t(m) * l * std::max(n, k) <= INT32_MAX) {
+    m *= l;
+    l = 1;
+  }
   return std::make_tuple(m, n, k, l, broadcast_b);
 }
 

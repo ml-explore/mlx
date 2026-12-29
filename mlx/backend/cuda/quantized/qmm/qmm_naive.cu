@@ -38,7 +38,9 @@ void qmm_naive(
     int group_size,
     QuantizationMode mode,
     cu::CommandEncoder& encoder) {
-  auto [m, n, k, l, broadcast_b] = make_problem_shape(x, w, out);
+  bool is_gather = lhs_indices || rhs_indices;
+  auto [m, n, k, l, broadcast_b] =
+      make_problem_shape(x, w, out, /* fold_batch = */ !is_gather);
   bool sm80 = encoder.device().compute_capability_major() >= 8;
   auto cta_tiler = make_cta_tiler(x.itemsize(), m, group_size, sm80);
   bool has_k_residue = (k % cute::size<2>(cta_tiler)) != 0;
@@ -80,7 +82,12 @@ void qmm_naive(
       x.itemsize() * (cute::cosize(sA_layout) + cute::cosize(sB_layout));
 
   constexpr int max_grid_z = 65535;
-  auto kernel = mod.get_kernel(kernel_name);
+  auto kernel = mod.get_kernel(kernel_name, [&](CUfunction kernel) {
+    if (smem_bytes > 48000) {
+      cuFuncSetAttribute(
+          kernel, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem_bytes);
+    }
+  });
   for (int batch_offset = 0; batch_offset < l;) {
     int batch_size = std::min(l - batch_offset, max_grid_z);
     num_blocks.z = batch_size;
