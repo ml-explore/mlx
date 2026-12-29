@@ -102,7 +102,7 @@ void Scheduler::wait_for_capacity(const std::set<Stream>& open_streams) {
   // Commit any open streams
   for (auto& s : open_streams) {
     if (s.device == Device::gpu) {
-      gpu::finalize(s);
+      gpu::commit(s);
     }
   }
   // Wait for one task to finish, repeat while memory is above the limit

@@ -5,7 +5,6 @@
 #include "mlx/backend/metal/resident.h"
 #include "mlx/memory.h"
 
-#include <mach/vm_page_size.h>
 #include <unistd.h>
 #include <cassert>
 #include <cstdlib>
@@ -125,10 +124,7 @@ Buffer MetalAllocator::malloc(size_t size) {
     throw std::runtime_error(msg.str());
   }
 
-  // Align up memory
-  if (size > vm_page_size) {
-    size = vm_page_size * ((size + vm_page_size - 1) / vm_page_size);
-  }
+  size = align_buffer_size(size);
 
   // Try the cache
   std::unique_lock lk(mutex_);

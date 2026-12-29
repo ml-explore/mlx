@@ -17,6 +17,7 @@
 #define MTL_PRIVATE_IMPLEMENTATION
 
 #include "mlx/backend/common/utils.h"
+#include "mlx/backend/metal/allocator.h"
 #include "mlx/backend/metal/device.h"
 #include "mlx/backend/metal/event.h"
 #include "mlx/backend/metal/metal.h"
@@ -352,7 +353,9 @@ CommandEncoder::CommandEncoder(
     Device& d,
     int index,
     ResidencySets& residency_sets)
-    : device_(d), residency_sets_(residency_sets) {
+    : device_(d),
+      buffer_pool_(std::make_shared<BufferPool>()),
+      residency_sets_(residency_sets) {
   auto pool = new_scoped_memory_pool();
   queue_ = NS::TransferPtr(device_.mtl_device()->newCommandQueue());
   if (!queue_) {
@@ -400,7 +403,13 @@ void CommandEncoder::set_input_array(
     const array& a,
     int idx,
     int64_t offset /* = 0 */) {
-  if (all_inputs_.insert(a.buffer().ptr()).second) {
+  if (const void* ptr = a.buffer().ptr(); !all_inputs_.contains(ptr)) {
+    // Hold only the buffer of this eval's arrays, so that the arrays can be
+    // donated and their buffers reused before the command buffer completes.
+    if (auto allocation = buffer_pool_->find(a)) {
+      allocations_.try_emplace(ptr, std::move(allocation));
+    }
+    all_inputs_.insert(ptr);
     buffer_sizes_ += a.data_size();
   }
 #ifndef NDEBUG
@@ -421,6 +430,7 @@ void CommandEncoder::set_output_array(
     array& a,
     int idx,
     int64_t offset /* = 0 */) {
+  buffer_pool_->adopt(a);
   // Add barriers before adding the output to the output set
   set_input_array(a, idx, offset);
   register_output_array(a);
@@ -436,7 +446,10 @@ void CommandEncoder::register_output_array(const array& a) {
 
   auto buf = static_cast<MTL::Resource*>(const_cast<void*>(a.buffer().ptr()));
   if (concurrent_) {
-    concurrent_outputs_.insert(buf);
+    // A reused buffer needs a barrier before its first write.
+    if (concurrent_outputs_.insert(buf).second) {
+      needs_barrier_ = needs_barrier_ | prev_inputs_.contains(buf);
+    }
   } else {
     next_outputs_.insert(buf);
     needs_barrier_ =
@@ -445,18 +458,78 @@ void CommandEncoder::register_output_array(const array& a) {
 }
 
 allocator::Data CommandEncoder::malloc(size_t size) {
-  return allocator::malloc(size);
+  if (size == 0) {
+    return allocator::malloc(0);
+  }
+  auto allocation = buffer_pool_->reuse(
+      align_buffer_size(size), vm_page_size, [this](allocator::Buffer buffer) {
+        return can_overwrite(buffer);
+      });
+  if (!allocation) {
+    allocation = buffer_pool_->add(allocator::malloc(size));
+  }
+  allocations_.emplace(allocation->data.buffer().ptr(), allocation);
+  return BufferPool::make_data(std::move(allocation));
+}
+
+void CommandEncoder::share_array(const array& a) {
+  buffer_pool_->share(a);
+}
+
+void CommandEncoder::start_op(const array& arr) {
+  op_after_ = 0;
+  op_needs_barrier_ = false;
+  std::lock_guard lk(outputs_mtx_);
+  for (const auto& in : arr.inputs()) {
+    if (!in.data_shared_ptr()) {
+      continue;
+    }
+    const void* ptr = in.buffer().ptr();
+    op_needs_barrier_ = op_needs_barrier_ ||
+        prev_outputs_.contains(
+            static_cast<MTL::Resource*>(const_cast<void*>(ptr)));
+    if (auto it = prev_ce_accesses_.find(ptr);
+        it != prev_ce_accesses_.end() && it->second.writer.fence) {
+      op_after_ |= after_bits(encoder_id_, it->second.writer);
+    }
+  }
+}
+
+bool CommandEncoder::can_overwrite(allocator::Buffer buffer) {
+  auto* buf = static_cast<MTL::Resource*>(buffer.ptr());
+  // The next dispatch uses the buffer, so a barrier before it does not help.
+  if (next_inputs_.contains(buf)) {
+    return false;
+  }
+  if (!needs_barrier_ && !op_needs_barrier_ &&
+      (prev_inputs_.contains(buf) || prev_outputs_.contains(buf))) {
+    return false;
+  }
+  std::lock_guard lk(outputs_mtx_);
+  auto it = prev_ce_accesses_.find(buffer.ptr());
+  if (it == prev_ce_accesses_.end()) {
+    return true;
+  }
+  auto runs_after = [&](const EncoderFence& prev) {
+    const uint64_t distance = encoder_id_ - prev.id;
+    return distance <= 64 && (((after_ | op_after_) >> (distance - 1)) & 1);
+  };
+  const auto& [writer, readers] = it->second;
+  return (!writer.fence || runs_after(writer)) &&
+      std::all_of(readers.begin(), readers.end(), runs_after);
 }
 
 void CommandEncoder::add_temporary(array arr) {
-  temporaries_.push_back(std::move(arr));
+  // The command buffer holds a buffer from malloc() already.
+  if (!buffer_pool_->find(arr)) {
+    temporaries_.push_back(std::move(arr));
+  }
 }
 
 void CommandEncoder::add_temporaries(std::vector<array> arrays) {
-  temporaries_.insert(
-      temporaries_.end(),
-      std::make_move_iterator(arrays.begin()),
-      std::make_move_iterator(arrays.end()));
+  for (auto& arr : arrays) {
+    add_temporary(std::move(arr));
+  }
 }
 
 void CommandEncoder::reserve_retained(const array& arr, bool needs_fence) {
@@ -479,15 +552,18 @@ void CommandEncoder::reserve_retained(const array& arr, bool needs_fence) {
 
 void CommandEncoder::retain_inputs(const array& arr) {
   const void* out_data = arr.data_shared_ptr().get();
-  for (const auto& in : arr.inputs()) {
-    if (const auto& p = in.data_shared_ptr(); p && p.get() != out_data) {
+  auto retain = [&](const array& a) {
+    // The command buffer may hold the buffer already, see set_input_array().
+    if (const auto& p = a.data_shared_ptr(); p && p.get() != out_data &&
+        !(buffer_pool_->find(a) && allocations_.contains(a.buffer().ptr()))) {
       pending_retained_.push_back(p);
     }
+  };
+  for (const auto& in : arr.inputs()) {
+    retain(in);
   }
   for (const auto& s : arr.siblings()) {
-    if (const auto& p = s.data_shared_ptr(); p && p.get() != out_data) {
-      pending_retained_.push_back(p);
-    }
+    retain(s);
   }
 }
 
@@ -511,6 +587,8 @@ void CommandEncoder::maybeInsertBarrier() {
   }
   next_inputs_.clear();
   next_outputs_.clear();
+  after_ |= op_after_;
+  op_needs_barrier_ = false;
 }
 
 void CommandEncoder::dispatch_threadgroups(
@@ -534,18 +612,20 @@ void CommandEncoder::barrier() {
 }
 
 void CommandEncoder::end_encoding(bool wait_in_flight) {
-  // Each command encoder has a unique fence. We also store a map of
-  // all previous outputs of command encoders to their corresponding fence.
+  // Each command encoder has a unique fence. We also store a map of buffers to
+  // the fences of the last encoder that writes them and the encoders that read
+  // them after that.
   // - The command encoder records its inputs and outputs.
-  // - Wait on a fence if any inputs in the encoder are outputs of a previous
-  //   encoder.
-  // - Update the map of outputs to include this command encoder's outputs.
+  // - Wait on the writer of each input and output. Also wait on the readers of
+  //   each output, as malloc() can reuse a buffer that an encoder still reads.
+  //   The inputs give this order already, see can_overwrite().
+  // - Update the map to include this command encoder's inputs and outputs.
   // - Always signal this command encoders fence.
-  // - Add a completion handler for this command encoder that removes outputs
+  // - Add a completion handler for this command encoder that removes its fence
   //   from the map to limit the growth of the map and avoid unnecessary waits
-  // - Temporaries are a special case as they do not cross command encoder
-  //   boundaries. These can be removed early from the encoders inputs and
-  //   outputs since they don't need synchronization.
+  // - Temporaries not from malloc() are a special case as they do not cross
+  //   command encoder boundaries. These can be removed early from the encoders
+  //   inputs and outputs since they don't need synchronization.
   if (!encoder_) {
     return;
   }
@@ -560,7 +640,7 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
   struct Done {
     NS::SharedPtr<MTL::Fence> fence;
     std::vector<array> temporaries;
-    SmallUnorderedSet<const void*> all_outputs;
+    SmallUnorderedSet<const void*> accesses;
     // Fences waited on, kept until completion so they are not released early.
     SmallUnorderedSet<NS::SharedPtr<MTL::Fence>, 0> waiting_on;
   };
@@ -568,35 +648,72 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
   auto done = std::make_shared<Done>();
   buffer_->addCompletedHandler([this, done](MTL::CommandBuffer*) {
     std::lock_guard lk(outputs_mtx_);
-    for (auto& o : done->all_outputs) {
-      if (auto it = prev_ce_outputs_.find(o); it != prev_ce_outputs_.end()) {
-        if (it->second == done->fence) {
-          prev_ce_outputs_.erase(it);
-        }
+    for (auto* buffer : done->accesses) {
+      auto it = prev_ce_accesses_.find(buffer);
+      if (it == prev_ce_accesses_.end()) {
+        continue;
+      }
+      auto& [writer, readers] = it->second;
+      if (writer.fence == done->fence) {
+        writer = {};
+      }
+      std::erase_if(readers, [&](const EncoderFence& reader) {
+        return reader.fence == done->fence;
+      });
+      if (!writer.fence && readers.empty()) {
+        prev_ce_accesses_.erase(it);
       }
     }
   });
+  auto accesses = all_inputs_;
+  accesses.insert(all_outputs_.begin(), all_outputs_.end());
   {
     std::lock_guard lk(outputs_mtx_);
-    // A failed earlier attempt may have mapped outputs to fence_ already.
-    for (auto& in : all_inputs_) {
-      if (auto it = prev_ce_outputs_.find(in);
-          it != prev_ce_outputs_.end() && it->second != fence_) {
-        done->waiting_on.insert(it->second);
+    EncoderFence current{fence_, encoder_id_};
+    auto wait_fence = [&](const EncoderFence& prev) {
+      done->waiting_on.insert(prev.fence);
+      current.after |= after_bits(current.id, prev);
+    };
+    auto wait = [&](const BufferAccess& access, bool wait_readers) {
+      if (access.writer.fence) {
+        wait_fence(access.writer);
+      }
+      if (wait_readers) {
+        std::for_each(access.readers.begin(), access.readers.end(), wait_fence);
+      }
+    };
+    for (auto* buffer : accesses) {
+      if (auto it = prev_ce_accesses_.find(buffer);
+          it != prev_ce_accesses_.end()) {
+        wait(it->second, all_outputs_.contains(buffer));
       }
     }
     // A spin wait must start after all earlier encoders, as it might block
     // earlier operations to be finished.
     // See https://github.com/ml-explore/mlx/pull/4689
     if (wait_in_flight_) {
-      for (auto& [_, fence] : prev_ce_outputs_) {
-        if (fence != fence_) {
-          done->waiting_on.insert(fence);
+      for (const auto& [_, access] : prev_ce_accesses_) {
+        wait(access, true);
+      }
+    }
+    // Allocate first, so a failure leaves the records unchanged.
+    for (auto* buffer : accesses) {
+      if (all_outputs_.contains(buffer) || allocations_.contains(buffer)) {
+        auto& readers = prev_ce_accesses_[buffer].readers;
+        if (readers.size() == readers.capacity()) {
+          readers.reserve(2 * readers.size() + 1);
         }
       }
     }
-    for (auto& out : all_outputs_) {
-      prev_ce_outputs_[out] = fence_;
+    for (auto* buffer : accesses) {
+      if (all_outputs_.contains(buffer)) {
+        auto& access = prev_ce_accesses_[buffer];
+        access.writer = current;
+        access.readers.clear();
+      } else if (allocations_.contains(buffer)) {
+        // Only a buffer from malloc() can be written after this read.
+        prev_ce_accesses_[buffer].readers.push_back(current);
+      }
     }
   }
 
@@ -606,10 +723,14 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
   encoder_->updateFence(fence_.get());
   done->fence = std::move(fence_);
   done->temporaries = std::move(temporaries_);
-  done->all_outputs = std::move(all_outputs_);
+  done->accesses = std::move(accesses);
 
   encoder_->endEncoding();
   encoder_.reset();
+  encoder_id_++;
+  after_ = 0;
+  op_after_ = 0;
+  op_needs_barrier_ = false;
   wait_in_flight_ = false;
   needs_barrier_ = false;
   concurrent_ = false;
@@ -619,6 +740,7 @@ void CommandEncoder::end_encoding(bool wait_in_flight) {
   next_outputs_.clear();
   concurrent_outputs_.clear();
   all_inputs_.clear();
+  all_outputs_.clear();
 #ifndef NDEBUG
   registered_data_ptrs_.clear();
 #endif
@@ -656,8 +778,10 @@ void CommandEncoder::commit(std::function<void()> completion) {
     throw std::runtime_error(
         "[metal::CommandEncoder] Unable to make a command buffer.");
   }
+  buffer_pool_->remove_expired();
   struct Done {
     Error* error;
+    decltype(allocations_) allocations;
     std::vector<std::shared_ptr<array::Data>> retained;
     std::vector<NS::SharedPtr<MTL::Buffer>> retained_buffers;
     std::vector<Event> wait_events;
@@ -668,13 +792,14 @@ void CommandEncoder::commit(std::function<void()> completion) {
   // alive. With only done captured, std::function keeps the handler inline.
   auto done = std::make_shared<Done>(&error_);
   buffer_->addCompletedHandler([done](MTL::CommandBuffer* cbuf) {
-    auto& [error, retained, retained_buffers, wait_events, signal_events, completion] =
+    auto& [error, allocations, retained, retained_buffers, wait_events, signal_events, completion] =
         *done;
     auto& error_ = *error;
     // Release MLX-owned buffers before completion() wakes wait_for_capacity(),
     // so active_memory and buffer_cache reflect the finished command buffer.
     // Unowned external deleters and raw cross-stream MTL::Buffer retains are
     // released by ~Done() after completion() and event signaling.
+    allocations.clear();
     for (auto& data : retained) {
       if (data->is_owned()) {
         data.reset();
@@ -713,6 +838,7 @@ void CommandEncoder::commit(std::function<void()> completion) {
       }
     }
   });
+  done->allocations.swap(allocations_);
   done->retained.swap(pending_retained_);
   done->retained_buffers.swap(pending_retained_buffers_);
   done->wait_events = std::move(wait_events_);
@@ -722,6 +848,13 @@ void CommandEncoder::commit(std::function<void()> completion) {
   buffer_ = std::move(next);
   buffer_ops_ = 0;
   buffer_sizes_ = 0;
+}
+
+void CommandEncoder::finalize() {
+  // Do this first, as the rest can throw.
+  buffer_pool_->start_new_eval();
+  end_encoding();
+  commit();
 }
 
 void CommandEncoder::synchronize() {

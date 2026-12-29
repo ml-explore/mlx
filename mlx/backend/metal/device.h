@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "mlx/array.h"
+#include "mlx/backend/common/buffer_pool.h"
 #include "mlx/backend/common/custom_kernel.h"
 #include "mlx/backend/metal/metal.h"
 #include "mlx/backend/metal/resident.h"
@@ -51,6 +52,14 @@ class MLX_API CommandEncoder {
   void set_input_array(const array& a, int idx, int64_t offset = 0);
   void set_output_array(array& a, int idx, int64_t offset = 0);
   void register_output_array(const array& a);
+  // Let another stream use the array.
+  void share_array(const array& a);
+  // Record the barrier and the fence waits that the inputs of `arr` need. Call
+  // it before `arr` is encoded.
+  void start_op(const array& arr);
+  // Check that a write to the buffer needs no other barrier or fence wait, so
+  // that independent work can still run in parallel.
+  bool can_overwrite(allocator::Buffer buffer);
   allocator::Data malloc(size_t size);
 
   void add_temporary(array arr);
@@ -114,6 +123,8 @@ class MLX_API CommandEncoder {
   void signal_event(Event event, uint64_t value);
   bool needs_commit() const;
   void commit(std::function<void()> completion = nullptr);
+  // Commit at the end of an eval.
+  void finalize();
   void synchronize();
 #ifndef NDEBUG
   void verify_graph(
@@ -138,6 +149,8 @@ class MLX_API CommandEncoder {
   int buffer_ops_{0};
   size_t buffer_sizes_{0};
 
+  std::shared_ptr<BufferPool> buffer_pool_;
+
   // The residency set and how many of its sets this queue has attached.
   ResidencySets& residency_sets_;
   uint64_t sets_attached_{0};
@@ -157,6 +170,11 @@ class MLX_API CommandEncoder {
   bool needs_barrier_{false};
   bool concurrent_{false};
   bool wait_in_flight_{false};
+  // The `after` bits from the dispatches so far. The inputs of the current op
+  // add `op_after_`, and a barrier if `op_needs_barrier_` is set.
+  uint64_t after_{0};
+  uint64_t op_after_{0};
+  bool op_needs_barrier_{false};
   std::vector<array> temporaries_;
   SmallUnorderedSet<MTL::Resource*> prev_inputs_;
   SmallUnorderedSet<MTL::Resource*> prev_outputs_;
@@ -169,12 +187,33 @@ class MLX_API CommandEncoder {
   std::vector<void*> registered_data_ptrs_;
 #endif
 
-  // Array storage and raw buffers retained until the next commit().
+  // Allocations, array storage and raw buffers retained until commit().
+  std::unordered_map<const void*, std::shared_ptr<BufferPool::Allocation>>
+      allocations_;
   std::vector<std::shared_ptr<array::Data>> pending_retained_;
   std::vector<NS::SharedPtr<MTL::Buffer>> pending_retained_buffers_;
 
-  // A map of prior command encoder outputs to their corresponding fence.
-  std::unordered_map<const void*, NS::SharedPtr<MTL::Fence>> prev_ce_outputs_;
+  // An ended encoder. Bit i of `after` is set if it runs after the encoder
+  // `id - 1 - i`. Encoders that are too old for a bit count as unordered.
+  struct EncoderFence {
+    NS::SharedPtr<MTL::Fence> fence;
+    uint64_t id{0};
+    uint64_t after{0};
+  };
+  // The `after` bits of an encoder that waits for `prev`.
+  static uint64_t after_bits(uint64_t id, const EncoderFence& prev) {
+    const uint64_t distance = id - prev.id;
+    return distance <= 64 ? ((prev.after << 1) | 1) << (distance - 1) : 0;
+  }
+  uint64_t encoder_id_{1};
+
+  struct BufferAccess {
+    EncoderFence writer;
+    std::vector<EncoderFence> readers;
+  };
+  // Fences of prior command encoders that use each buffer. A new writer waits
+  // for the readers too, as malloc() can reuse a buffer that they still read.
+  std::unordered_map<const void*, BufferAccess> prev_ce_accesses_;
   std::mutex outputs_mtx_;
 };
 

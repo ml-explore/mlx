@@ -88,6 +88,10 @@ void eval(array& arr, bool needs_fence) {
   }
 }
 
+void commit(Stream s) {
+  finalize(s);
+}
+
 void finalize(Stream s) {
   nvtx3::scoped_range r("gpu::finalize");
   cu::get_command_encoder(s).commit();

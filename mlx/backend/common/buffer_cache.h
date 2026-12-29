@@ -10,6 +10,10 @@
 
 namespace mlx::core {
 
+inline bool buffer_fits(size_t capacity, size_t size, size_t page_size) {
+  return capacity >= size && capacity - size < std::min(size, 2 * page_size);
+}
+
 template <typename T>
 class BufferCache {
  public:
@@ -31,8 +35,7 @@ class BufferCache {
   T* reuse_from_cache(size_t size) {
     // Find the closest buffer in pool.
     auto it = buffer_pool_.lower_bound(size);
-    if (it == buffer_pool_.end() ||
-        it->first >= std::min(2 * size, size + 2 * page_size_)) {
+    if (it == buffer_pool_.end() || !buffer_fits(it->first, size, page_size_)) {
       return nullptr;
     }
 
