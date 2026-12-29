@@ -2523,6 +2523,9 @@ class View : public UnaryPrimitive {
   DEFINE_VMAP()
   const char* name() const override;
   bool is_equivalent(const Primitive& other) const override;
+  std::vector<Shape> output_shapes(const std::vector<array>& inputs) override;
+
+  static Shape output_shape(const array& input, Dtype dtype);
   auto state() const {
     return dtype_;
   }

@@ -304,6 +304,23 @@ class TestExportImport(mlx_tests.MLXTestCase):
         with self.assertRaises(ValueError):
             imported(mx.arange(3))
 
+    def test_export_view_shapeless(self):
+        path = os.path.join(self.test_dir, "view.mlxfn")
+
+        def fun(x):
+            return mx.view(x, mx.int32)
+
+        mx.export_function(path, fun, mx.zeros((2, 8), mx.uint8), shapeless=True)
+        imported = mx.import_function(path)
+        for shape in ((2, 8), (3, 4), (1, 12)):
+            x = mx.arange(shape[0] * shape[1]).reshape(shape).astype(mx.uint8)
+            actual = imported(x)[0]
+            expected = fun(x)
+            self.assertEqual(actual.shape, expected.shape)
+            self.assertTrue(mx.array_equal(actual, expected))
+        with self.assertRaises(ValueError):
+            imported(mx.zeros((2, 6), mx.uint8))
+
     def test_export_scatter_gather(self):
         path = os.path.join(self.test_dir, "fn.mlxfn")
 
