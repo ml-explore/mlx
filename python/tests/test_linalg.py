@@ -724,6 +724,37 @@ class TestLinalg(mlx_tests.MLXTestCase):
                 mx.allclose(M @ M_inv, mx.eye(M.shape[0]), rtol=0, atol=1e-5)
             )
 
+    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
+    def test_inverse_metal(self):
+        with mx.stream(mx.gpu), mx.config.scoped_update(MLX_ENABLE_TF32=1):
+            with self.assertRaises(ValueError):
+                mx.linalg.inv(mx.ones((2, 3)))
+
+            # A cyclic row shift distinguishes the permutation from its inverse.
+            a = mx.eye(64) + 0.02 * mx.random.normal((64, 64), key=mx.random.key(0))
+            a = mx.roll(a, 1, axis=0)
+            batch = mx.broadcast_to(mx.stack([a, a.T]), (3, 2, 64, 64))
+            for x in (a, a.T, batch, mx.zeros((2, 0, 0)), mx.zeros((0, 3, 3))):
+                expected = np.linalg.inv(np.asarray(x).astype(np.float64))
+                assert_allclose(mx.linalg.inv(x), expected, atol=1e-6)
+
+            # Modified Wilkinson matrix with large pivot growth when factoring A.
+            for n in (32, 33):
+                a = np.eye(n) - np.tri(n, k=-1)
+                a[:, -1] = 1
+                a[-1, -2] = -0.5
+                out = mx.linalg.inv(mx.array(a, dtype=mx.float32))
+                assert_allclose(a @ np.asarray(out), np.eye(n), atol=1e-6)
+
+            # Small corrections to the diagonal can round away during the solve.
+            a = np.eye(64) - np.tri(64, k=-1)
+            a[:, -1] = 1
+            out = mx.linalg.inv(mx.array(a.T, dtype=mx.float32))
+            assert_allclose(a.T @ np.asarray(out), np.eye(64), atol=1e-6)
+
+            singular = mx.array([[1.0, 2.0], [2.0, 4.0]])
+            self.assertFalse(mx.all(mx.isfinite(mx.linalg.inv(singular))))
+
     def test_tri_inverse(self):
         for upper in (False, True):
             A = mx.array([[1, 0, 0], [6, -5, 0], [-9, 8, 7]], dtype=mx.float32)
@@ -775,9 +806,6 @@ class TestLinalg(mlx_tests.MLXTestCase):
         np.testing.assert_array_equal(
             a.astype(np.float64) @ np.asarray(out), np.eye(128)
         )
-
-        with self.assertRaises(ValueError):
-            mx.linalg.inv(mx.eye(2), stream=mx.gpu)
 
     @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
     def test_tri_inverse_metal_underflow(self):
