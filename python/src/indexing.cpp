@@ -954,7 +954,7 @@ std::optional<mx::array> extract_boolean_mask(const nb::object& obj) {
       return mask;
     }
   } else if (nb::isinstance<NDArray>(obj)) {
-    auto mask = nb::cast<NDArray>(obj);
+    auto mask = to_nd_array(obj);
     if (mask.dtype() == nb::dtype<bool>()) {
       return nd_array_to_mlx(mask, mx::bool_);
     }

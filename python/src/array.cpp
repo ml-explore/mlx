@@ -543,29 +543,18 @@ void init_array(nb::module_& m) {
       .def(
           "__dlpack__",
           [](const mx::array& a,
-             nb::object,
+             nb::object stream,
              nb::object,
              std::optional<std::tuple<int, int>> dl_device,
              std::optional<bool> copy) {
-            return mlx_to_dlpack(a, copy.value_or(false), dl_device);
+            return mlx_to_dlpack(a, copy.value_or(false), dl_device, stream);
           },
           nb::kw_only(),
           "stream"_a = nb::none(),
           "max_version"_a = nb::none(),
           "dl_device"_a = nb::none(),
           "copy"_a = nb::none())
-      .def(
-          "__dlpack_device__",
-          [](const mx::array& a) {
-            // See
-            // https://github.com/dmlc/dlpack/blob/5c210da409e7f1e51ddf445134a4376fdbd70d7d/include/dlpack/dlpack.h#L74
-            if (mx::metal::is_available()) {
-              return nb::make_tuple(8, 0);
-            } else {
-              // CPU device
-              return nb::make_tuple(1, 0);
-            }
-          })
+      .def("__dlpack_device__", &mlx_dlpack_device)
       .def(
           "__array__",
           [](const mx::array& self, nb::object dtype, nb::object copy) {

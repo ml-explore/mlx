@@ -132,6 +132,18 @@ converted array.
   mx.eval(a)
   b = torch.as_tensor(a) # zero-copy DLPack import on Metal
 
+CUDA tensors are shared without a copy in both directions. Unlike on Metal, the
+conversion waits for pending work on the MLX array or on the current PyTorch
+stream. Synchronize other PyTorch streams first. Do not write to a shared tensor
+while MLX uses it. A host read such as ``c.tolist()`` can move the array to MLX
+memory, and the array then no longer sees updates to the tensor.
+
+.. code-block:: python
+
+  b = torch.arange(3, device="cuda", dtype=torch.float32)
+  c = mx.asarray(b) # zero-copy
+  d = torch.as_tensor(c + 1) # zero-copy, on the CUDA device
+
 JAX
 ---
 JAX fully supports the buffer protocol.
