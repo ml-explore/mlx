@@ -1432,6 +1432,29 @@ class TestCompile(mlx_tests.MLXTestCase):
         with self.assertRaises(ValueError):
             compiled_fun(x)
 
+    def test_shapeless_compile_view(self):
+        for in_dtype, out_dtype in (
+            (mx.float32, mx.int32),
+            (mx.float32, mx.uint8),
+            (mx.uint8, mx.int32),
+        ):
+            with self.subTest(in_dtype=in_dtype, out_dtype=out_dtype):
+                trace_count = 0
+
+                def fun(x):
+                    nonlocal trace_count
+                    trace_count += 1
+                    return mx.view(x, out_dtype)
+
+                cfun = mx.compile(fun, shapeless=True)
+                for shape in ((2, 4), (3, 8), (2, 0)):
+                    x = mx.arange(math.prod(shape)).reshape(shape).astype(in_dtype)
+                    expected = mx.view(x, out_dtype)
+                    actual = cfun(x)
+                    self.assertEqual(actual.shape, expected.shape)
+                    self.assertTrue(mx.array_equal(actual, expected))
+                self.assertEqual(trace_count, 1)
+
     def test_compile_shapeless_with_broadcast(self):
         a = mx.array(0.0)
         b = mx.ones((2, 2))

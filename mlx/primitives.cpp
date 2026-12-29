@@ -6735,6 +6735,34 @@ bool View::is_equivalent(const Primitive& other) const {
   return (dtype_ == a_other.dtype_);
 }
 
+Shape View::output_shape(const array& input, Dtype dtype) {
+  auto out_shape = input.shape();
+  auto ibytes = size_of(input.dtype());
+  auto obytes = size_of(dtype);
+  if (input.ndim() == 0 && ibytes != obytes) {
+    throw std::invalid_argument(
+        "[view] Changing the type of a scalar is only allowed"
+        " for types with the same size.");
+  } else {
+    if (ibytes < obytes) {
+      if (out_shape.back() % (obytes / ibytes) != 0) {
+        throw std::invalid_argument(
+            "[view] When viewing as a larger dtype, the size in bytes of the last"
+            " axis must be a multiple of the requested type size.");
+      }
+      out_shape.back() /= (obytes / ibytes);
+    } else if (ibytes > obytes) {
+      // Type size ratios are always integers
+      out_shape.back() *= (ibytes / obytes);
+    }
+  }
+  return out_shape;
+}
+
+std::vector<Shape> View::output_shapes(const std::vector<array>& inputs) {
+  return {View::output_shape(inputs[0], dtype_)};
+}
+
 std::pair<std::vector<array>, std::vector<int>> Hadamard::vmap(
     const std::vector<array>& inputs,
     const std::vector<int>& axes) {
