@@ -1809,16 +1809,17 @@ class TestLinalg(mlx_tests.MLXTestCase):
                         self.assertEqual(out_mx.shape, out_np.shape)
                         self.assertTrue(np.allclose(out_np, out_mx, atol=tol, rtol=tol))
 
-        # Negative powers use inv, which runs on the CPU only
-        for shape in shapes:
-            x_np = near_identity(shape)
-            for n in [-1, -2, -3]:
+        # Check both signs with TF32 enabled. CUDA does not support inv.
+        device = mx.cpu if mx.cuda.is_available() else mx.default_device()
+        with mx.stream(device), mx.config.scoped_update(MLX_ENABLE_TF32=1):
+            for shape, n in itertools.product(shapes, [-3, -2, -1, 2, 3]):
                 with self.subTest(shape=shape, n=n):
-                    out_mx = mx.linalg.matrix_power(mx.array(x_np), n, stream=mx.cpu)
+                    x_np = near_identity(shape)
+                    out_mx = mx.linalg.matrix_power(mx.array(x_np), n)
                     out_np = np.linalg.matrix_power(x_np, n)
                     self.assertEqual(out_mx.dtype, mx.float32)
                     self.assertEqual(out_mx.shape, out_np.shape)
-                    self.assertTrue(np.allclose(out_np, out_mx, atol=1e-5, rtol=1e-5))
+                    assert_allclose(out_mx, out_np, atol=1e-5, rtol=1e-5)
 
         # bfloat16 check, compared in float32
         for shape in shapes:
@@ -1852,14 +1853,14 @@ class TestLinalg(mlx_tests.MLXTestCase):
             with self.assertRaises(ValueError):
                 mx.linalg.matrix_power(mx.array([[1, 0], [0, 1]]), n)
 
-        # Error: negative powers on the GPU
-        if mx.is_available(mx.gpu):
+        # Error: negative powers on CUDA
+        if mx.cuda.is_available():
             with self.assertRaises(ValueError):
                 mx.linalg.matrix_power(a, -1, stream=mx.gpu)
 
         # Error: negative powers need float32 or float64
         with self.assertRaises(ValueError):
-            mx.linalg.matrix_power(a.astype(mx.complex64), -1, stream=mx.cpu)
+            mx.linalg.matrix_power(a.astype(mx.complex64), -1, stream=device)
 
         # Error: a and n are positional-only
         with self.assertRaises(TypeError):
