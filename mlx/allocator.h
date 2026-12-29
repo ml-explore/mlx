@@ -126,13 +126,7 @@ class Data {
 
   // Do not donate or reuse the buffer. Another framework can have GPU work on
   // it that MLX cannot see.
-  void disown() {
-    if (owned_.exchange(false)) {
-      deleter_ = [](Buffer buffer) {
-        allocator().free(buffer, /* skip_cache = */ true);
-      };
-    }
-  }
+  MLX_API void disown();
 
  private:
   Buffer buffer_;

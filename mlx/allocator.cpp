@@ -4,8 +4,17 @@
 #include <mutex>
 
 #include "mlx/allocator.h"
+#include "mlx/backend/common/buffer_pool.h"
 
 namespace mlx::core::allocator {
+
+void Data::disown() {
+  if (owned_.exchange(false) && !BufferPool::disown(deleter_)) {
+    deleter_ = [](Buffer buffer) {
+      allocator().free(buffer, /* skip_cache = */ true);
+    };
+  }
+}
 
 #ifndef NDEBUG
 

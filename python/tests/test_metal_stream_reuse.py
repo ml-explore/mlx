@@ -352,6 +352,20 @@ class TestMetalStreamReuse(mlx_tests.MLXTestCase):
         np.testing.assert_array_equal(np.array(result), expected)
         self.assertTrue(mx.all(replacement == 99))
 
+    def test_exported_buffer_is_not_reused(self):
+        weight = mx.eye(256)
+        source = mx.ones((256, 256)) @ weight
+        mx.eval(source)
+        mx.synchronize()
+        before = mx.get_active_memory()
+        capsule = source.__dlpack__()
+        replacement = mx.full((256, 256), 99.0) @ weight
+        mx.eval(replacement)
+        self.assertTrue(mx.all(source == 1))
+        del capsule, replacement, source
+        mx.synchronize()
+        self.assertLess(mx.get_active_memory(), before)
+
     def test_async_outputs_survive_cache_clear(self):
         previous = mx.set_cache_limit(0)
         try:

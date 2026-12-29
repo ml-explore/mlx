@@ -94,6 +94,18 @@ class BufferPool : public std::enable_shared_from_this<BufferPool> {
     }
   }
 
+  // Keep the buffer out of the pool. Return false if the deleter is not from
+  // make_data().
+  static bool disown(allocator::Deleter& deleter) {
+    auto* pool_deleter = deleter.target<Deleter>();
+    if (!pool_deleter) {
+      return false;
+    }
+    pool_deleter->allocation->pool.reset();
+    pool_deleter->allocation->data.disown();
+    return true;
+  }
+
   void start_new_eval() {
     eval_id_ = new_eval_id();
   }
