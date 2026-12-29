@@ -585,7 +585,7 @@ template <
     uint3 elem [[thread_position_in_grid]],
     uint3 grid [[threads_per_grid]]) {
   using scalar_T = typename FFTIOTypeTraits<in_T, out_T>::scalar_T;
-  // Fast four step FFT implementation for powers of 2.
+  // Fast four step FFT implementation
   int overall_n = n1 * n2;
   int n = step == 0 ? n1 : n2;
   int stride = step == 0 ? n2 : n1;

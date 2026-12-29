@@ -83,6 +83,7 @@ struct ReadWriter {
   // Used for strided access
   int strided_device_idx = 0;
   int strided_shared_idx = 0;
+  int strided_elems = 0;
 
   METAL_FUNC ReadWriter(
       const device in_T* in_,
@@ -263,8 +264,10 @@ struct ReadWriter {
     strided_device_idx = strided_batch_idx +
         tg_idx / coalesce_width * elems_per_thread * stride +
         tg_idx % coalesce_width;
-    strided_shared_idx = (tg_idx % coalesce_width) * n +
-        tg_idx / coalesce_width * elems_per_thread;
+    int first_elem = tg_idx / coalesce_width * elems_per_thread;
+    strided_shared_idx = (tg_idx % coalesce_width) * n + first_elem;
+    // The last thread can have fewer elements
+    strided_elems = metal::clamp(n - first_elem, 0, elems_per_thread);
   }
 
   // Four-step FFT I/O
@@ -289,7 +292,7 @@ struct ReadWriter {
       inv = default_inv;
     } else {
       compute_strided_indices(stride, overall_n);
-      for (int e = 0; e < elems_per_thread; e++) {
+      for (int e = 0; e < strided_elems; e++) {
         complex_T input = post_in(in[strided_device_idx + e * stride]);
         if constexpr (!metal::is_same_v<scalar_T, float>) {
           if (step == 0 && !four_step_real && inv) {
@@ -304,7 +307,7 @@ struct ReadWriter {
   METAL_FUNC void write_strided(int stride, int overall_n) thread {
     if constexpr (step == 1 && !four_step_real) {
       compute_strided_indices(stride, overall_n);
-      for (int e = 0; e < elems_per_thread; e++) {
+      for (int e = 0; e < strided_elems; e++) {
         if constexpr (!metal::is_same_v<scalar_T, float>) {
           // Inverse C2C passes were normalized on input, so only the
           // conjugation of the inverse transform remains here.
@@ -317,7 +320,7 @@ struct ReadWriter {
         }
       }
     } else {
-      for (int e = 0; e < elems_per_thread; e++) {
+      for (int e = 0; e < strided_elems; e++) {
         complex_T output = buf[strided_shared_idx + e];
         int combined_idx = (strided_device_idx + e * stride) % overall_n;
         int ij = (combined_idx / stride) * (combined_idx % stride);
@@ -655,26 +658,16 @@ METAL_FUNC void
 ReadWriter<float2, float2, /*step=*/1, /*real=*/true>::write_strided(
     int stride,
     int overall_n) thread {
+  // Write the first overall_n / 2 + 1 outputs of each transform
   int overall_n_over_2 = overall_n / 2 + 1;
-  int coalesce_width = grid.y;
-  int tg_idx = elem.y * grid.z + elem.z;
-  int outer_batch_size = stride / coalesce_width;
-
-  int strided_batch_idx = (elem.x % outer_batch_size) * coalesce_width +
-      overall_n_over_2 * (elem.x / outer_batch_size);
-  strided_device_idx = strided_batch_idx +
-      tg_idx / coalesce_width * elems_per_thread / 2 * stride +
-      tg_idx % coalesce_width;
-  strided_shared_idx = (tg_idx % coalesce_width) * n +
-      tg_idx / coalesce_width * elems_per_thread / 2;
-  for (int e = 0; e < elems_per_thread / 2; e++) {
-    float2 output = buf[strided_shared_idx + e];
-    out[strided_device_idx + e * stride] = output;
-  }
-
-  // Add on n/2 + 1 element
-  if (tg_idx == 0 && elem.x % outer_batch_size == 0) {
-    out[strided_batch_idx + overall_n / 2] = buf[n / 2];
+  compute_strided_indices(stride, overall_n);
+  int batch = strided_device_idx / overall_n;
+  int index = strided_device_idx % overall_n;
+  size_t offset = size_t(batch) * overall_n_over_2;
+  for (int e = 0; e < strided_elems; e++, index += stride) {
+    if (index < overall_n_over_2) {
+      out[offset + index] = buf[strided_shared_idx + e];
+    }
   }
 }
 
@@ -689,7 +682,7 @@ ReadWriter<float2, float2, /*step=*/0, /*real=*/true>::load_strided(
 
   compute_strided_indices(stride, overall_n);
   // Translate indices in terms of N - k
-  for (int e = 0; e < elems_per_thread; e++) {
+  for (int e = 0; e < strided_elems; e++) {
     int device_idx = strided_device_idx + e * stride;
     int overall_batch = device_idx / overall_n;
     int overall_index = device_idx % overall_n;
@@ -725,7 +718,7 @@ ReadWriter<float2, float, /*step=*/1, /*real=*/true>::write_strided(
     int overall_n) thread {
   compute_strided_indices(stride, overall_n);
 
-  for (int e = 0; e < elems_per_thread; e++) {
+  for (int e = 0; e < strided_elems; e++) {
     out[strided_device_idx + e * stride] =
         pre_out(buf[strided_shared_idx + e], overall_n).x;
   }

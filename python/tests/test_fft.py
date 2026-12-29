@@ -906,6 +906,29 @@ class TestFFT(mlx_tests.MLXTestCase):
         y = mx.fft.istft(z, hop_length=128, window=win_mx, norm="forward", length=16000)
         np.testing.assert_allclose(np.array(y)[1000:-1000], x[1000:-1000], atol=1e-4)
 
+    def test_fft_long_composite(self):
+        # Products of supported radices use the four step FFT
+        r = np.random.RandomState(0)
+        for n in (4116, 4375, 8190, 15015, 22050, 44100, 48000, 177147, 1000000):
+            x = (r.randn(3, n) + 1j * r.randn(3, n)).astype(np.complex64)
+            half = x[:, : n // 2 + 1]
+            for name, a, args in (
+                ("fft", x, ()),
+                ("ifft", x, ()),
+                ("rfft", x.real, ()),
+                ("irfft", half, (n,)),
+            ):
+                with self.subTest(n=n, name=name):
+                    out = getattr(mx.fft, name)(mx.array(a), *args)
+                    expected = getattr(np.fft, name)(
+                        a.astype(np.result_type(a, "d")), *args
+                    )
+                    scale = np.abs(expected).max()
+                    np.testing.assert_allclose(out, expected, rtol=0, atol=5e-6 * scale)
+        out = mx.fft.fft(mx.array(x[:, :6000].T), axis=0)
+        expected = np.fft.fft(x[:, :6000]).T
+        np.testing.assert_allclose(out, expected, rtol=0, atol=1e-3)
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()
