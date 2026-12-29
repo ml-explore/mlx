@@ -1,6 +1,7 @@
 // Copyright © 2024-2026 Apple Inc.
 #include <algorithm>
 #include <cassert>
+#include <cmath>
 #include <complex>
 #include <map>
 #include <numeric>
@@ -150,8 +151,24 @@ FFTPlan plan_fft(int n) {
     }
     return plan;
   } else if (n > MAX_STOCKHAM_FFT_SIZE) {
-    // Otherwise we use a multi-upload Bluestein's
     plan.four_step = true;
+    // The same four step kernels work for a product of supported radices. Use
+    // the two factors that are closest to each other.
+    bool supported = std::all_of(factors.begin(), factors.end(), [&](int f) {
+      return radices_set.contains(f);
+    });
+    if (supported && n <= MAX_STOCKHAM_FFT_SIZE * MAX_STOCKHAM_FFT_SIZE) {
+      int n2 = std::sqrt(n);
+      while (n % n2 != 0) {
+        n2--;
+      }
+      if (n / n2 <= MAX_STOCKHAM_FFT_SIZE) {
+        plan.n1 = n / n2;
+        plan.n2 = n2;
+        return plan;
+      }
+    }
+    // Otherwise we use a multi-upload Bluestein's
     plan.bluestein_n = next_fast_n(2 * n - 1);
     return plan;
   }
@@ -506,7 +523,7 @@ void four_step_fft(
     const Stream& s,
     bool in_place) {
   if (plan.bluestein_n == -1) {
-    // Fast no transpose implementation for powers of 2.
+    // Fast no transpose implementation
     FourStepParams four_step_params = {
         /* required= */ true, /* first_step= */ true, plan.n1, plan.n2};
     auto temp_shape = (real && inverse) ? out.shape() : in.shape();
@@ -772,12 +789,19 @@ void fft_op(
 
   // We batch among threadgroups for improved efficiency when n is small
   int threadgroup_batch_size = std::max(MIN_THREADGROUP_MEM_SIZE / fft_size, 1);
+  // The transforms of one threadgroup are next to each other in a stride, so
+  // their number has to divide it.
+  const int four_step_stride =
+      four_step_params.first_step ? four_step_params.n2 : four_step_params.n1;
   if (four_step_params.required) {
     // Batch the four step FFT so we can coalesce the memory accesses, but
     // never past what fits in threadgroup memory.
     threadgroup_batch_size = std::max(
         threadgroup_batch_size,
         std::min(MIN_COALESCE_WIDTH, MAX_STOCKHAM_FFT_SIZE / fft_size));
+    while (four_step_stride % threadgroup_batch_size != 0) {
+      threadgroup_batch_size--;
+    }
   }
 
   // Batching for strided as well
@@ -794,8 +818,10 @@ void fft_op(
   std::string base_name;
   std::string template_def;
   auto make_kernel = [&]() {
-    int threadgroup_mem_size =
-        next_power_of_2(threadgroup_batch_size * fft_size);
+    // The kernels exist from MIN_THREADGROUP_MEM_SIZE up
+    int threadgroup_mem_size = std::max(
+        next_power_of_2(threadgroup_batch_size * fft_size),
+        MIN_THREADGROUP_MEM_SIZE);
     // The plan keeps every step within the threadgroup memory limit
     assert(threadgroup_mem_size <= MAX_STOCKHAM_FFT_SIZE);
     std::ostringstream kname;
@@ -861,8 +887,9 @@ void fft_op(
   while (threadgroup_batch_size > 1 &&
          threadgroup_batch_size * threads_per_fft > max_threads) {
     if (four_step_params.required) {
-      // The coalesced width has to divide the power of 2 stride.
-      threadgroup_batch_size /= 2;
+      do {
+        threadgroup_batch_size--;
+      } while (four_step_stride % threadgroup_batch_size != 0);
     } else {
       threadgroup_batch_size = std::max(max_threads / threads_per_fft, 1);
     }
