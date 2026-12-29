@@ -131,6 +131,37 @@ auto wrap_export_function(nb::callable fun) {
       };
 }
 
+static nb::object callback_input_to_dict(const mx::ExportCallbackInput& input) {
+  auto name = input.find("name");
+  if (name == input.end() ||
+      std::get<std::string>(name->second) != "CustomKernel") {
+    return nb::cast(input);
+  }
+
+  nb::dict node;
+  for (const auto& [key, value] : input) {
+    if (key != "arguments") {
+      node[nb::cast(key)] = nb::cast(value);
+      continue;
+    }
+    nb::list args;
+    for (const auto& arg : std::get<std::vector<mx::StateT>>(value)) {
+      // Packed structs can contain arbitrary bytes, including invalid UTF-8.
+      if (auto structs = std::get_if<std::vector<std::string>>(&arg)) {
+        nb::list buffers;
+        for (const auto& data : *structs) {
+          buffers.append(nb::bytes(data.data(), data.size()));
+        }
+        args.append(buffers);
+      } else {
+        args.append(nb::cast(arg));
+      }
+    }
+    node["arguments"] = args;
+  }
+  return node;
+}
+
 void init_export(nb::module_& m) {
   m.def(
       "export_function",
@@ -159,10 +190,14 @@ void init_export(nb::module_& m) {
           auto callback = nb::cast<nb::callable>(file_or_callback);
           auto wrapped_callback =
               [callback](const mx::ExportCallbackInput& input) {
-                return callback(input);
+                callback(callback_input_to_dict(input));
               };
           mx::export_function(
-              callback, wrap_export_function(fun), args_, kwargs_, shapeless);
+              wrapped_callback,
+              wrap_export_function(fun),
+              args_,
+              kwargs_,
+              shapeless);
         }
       },
       nb::arg(),
