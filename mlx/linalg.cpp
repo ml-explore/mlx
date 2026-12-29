@@ -403,7 +403,7 @@ array matrix_power(const array& a, int n, StreamOrDevice s /* = {} */) {
   int64_t e = n;
   array base = a;
   if (e < 0) {
-    if (to_stream(s).device == Device::gpu) {
+    if (!metal::is_available() && to_stream(s).device == Device::gpu) {
       throw std::invalid_argument(
           "[linalg::matrix_power] Negative powers are not yet supported on "
           "the GPU. Explicitly pass a CPU stream to run it.");
@@ -421,13 +421,14 @@ array matrix_power(const array& a, int n, StreamOrDevice s /* = {} */) {
   std::optional<array> result;
   while (true) {
     if (e & 1) {
-      result = result ? matmul(*result, base, s) : base;
+      result =
+          result ? matmul(*result, base, /* allow_tf32 = */ false, s) : base;
     }
     e >>= 1;
     if (e == 0) {
       break;
     }
-    base = matmul(base, base, s);
+    base = matmul(base, base, /* allow_tf32 = */ false, s);
   }
   return *result;
 }
