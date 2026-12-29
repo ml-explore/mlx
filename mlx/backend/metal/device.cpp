@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <cstdlib>
 #include <functional>
+#include <limits>
 #include <sstream>
 
 #include <fmt/format.h>
@@ -400,7 +401,9 @@ void CommandEncoder::set_input_array(
     const array& a,
     int idx,
     int64_t offset /* = 0 */) {
-  all_inputs_.insert(a.buffer().ptr());
+  if (all_inputs_.insert(a.buffer().ptr()).second) {
+    buffer_sizes_ += a.data_size();
+  }
 #ifndef NDEBUG
   if (a.data_shared_ptr()->is_owned()) {
     registered_data_ptrs_.push_back(a.buffer().raw_ptr());
@@ -459,6 +462,18 @@ void CommandEncoder::add_temporaries(std::vector<array> arrays) {
       temporaries_.end(),
       std::make_move_iterator(arrays.begin()),
       std::make_move_iterator(arrays.end()));
+}
+
+void CommandEncoder::count_output_bytes(
+    const array& out,
+    const std::vector<array>& inputs) {
+  auto shares_data = [&out](const array& a) {
+    return a.data_shared_ptr() == out.data_shared_ptr();
+  };
+  if (std::none_of(inputs.begin(), inputs.end(), shares_data) &&
+      std::none_of(temporaries_.begin(), temporaries_.end(), shares_data)) {
+    count_allocation_bytes(out);
+  }
 }
 
 void CommandEncoder::reserve_retained(const array& arr, bool needs_fence) {
@@ -642,10 +657,20 @@ void CommandEncoder::wait_event(Event event, uint64_t value) {
 }
 
 bool CommandEncoder::needs_commit() const {
-  auto [max_ops, max_mb] = device_.get_default_max_ops_mb_per_buffer();
-  max_ops = env::max_ops_per_buffer(max_ops);
-  max_mb = env::max_mb_per_buffer(max_mb);
-  return (buffer_ops_ > max_ops) || ((buffer_sizes_ >> 20) > max_mb);
+  auto [max_ops, default_size] = device_.get_default_max_ops_mb_per_buffer();
+  if (buffer_ops_ > env::max_ops_per_buffer(max_ops)) {
+    return true;
+  }
+  int max_size = env::max_size_per_buffer(-1);
+  if (max_size < 0) {
+    // MLX_MAX_MB_PER_BUFFER counts inputs, so keep that when only it is set.
+    constexpr int unset = std::numeric_limits<int>::min();
+    if (int max_mb = env::max_mb_per_buffer(unset); max_mb != unset) {
+      return (buffer_sizes_ >> 20) > max_mb;
+    }
+    max_size = default_size;
+  }
+  return (allocated_bytes_ >> 20) > max_size;
 }
 
 void CommandEncoder::commit(std::function<void()> completion) {
@@ -724,6 +749,7 @@ void CommandEncoder::commit(std::function<void()> completion) {
   buffer_ = std::move(next);
   buffer_ops_ = 0;
   buffer_sizes_ = 0;
+  allocated_bytes_ = 0;
 }
 
 void CommandEncoder::synchronize() {

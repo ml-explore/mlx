@@ -70,9 +70,11 @@ class MLX_API CommandEncoder {
   // Count new memory toward the commit limit.
   void count_allocation_bytes(const array& a) {
     if (a.data_shared_ptr()) {
-      buffer_sizes_ += a.buffer_size();
+      allocated_bytes_ += a.buffer_size();
     }
   }
+  // Skips an output that shares its data with an input or a temporary.
+  void count_output_bytes(const array& out, const std::vector<array>& inputs);
 
   void dispatch_threadgroups(MTL::Size grid_dims, MTL::Size group_dims);
   void dispatch_threads(MTL::Size grid_dims, MTL::Size group_dims);
@@ -144,6 +146,7 @@ class MLX_API CommandEncoder {
   NS::SharedPtr<MTL::CommandBuffer> buffer_;
   int buffer_ops_{0};
   size_t buffer_sizes_{0};
+  size_t allocated_bytes_{0};
 
   // The residency set and how many of its sets this queue has attached.
   ResidencySets& residency_sets_;

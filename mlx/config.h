@@ -37,6 +37,7 @@ MLX_API void register_config_handler(ConfigHandler handler);
 enum CachedConfig {
   MLX_MAX_OPS_PER_BUFFER,
   MLX_MAX_MB_PER_BUFFER,
+  MLX_MAX_SIZE_PER_BUFFER,
   MLX_ENABLE_TF32,
   NUM_CACHED_CONFIGS,
 };
