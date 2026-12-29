@@ -996,21 +996,33 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
     def test_sdpa_split_multi_token(self):
         key = mx.random.key(0)
         cases = [
-            (64, 16, 8, 8, 128, None, mx.bfloat16),
-            (128, 16, 8, 8, 1985, "causal", mx.bfloat16),
-            (128, 32, 8, 4, 1985, "causal", mx.float16),
-            (128, 32, 8, 8, 128, None, mx.float32),
-            (192, 16, 8, 8, 1985, "causal", mx.bfloat16),
-            (192, 32, 8, 8, 128, "causal", mx.float16),
-            (256, 16, 8, 8, 8192, "causal", mx.bfloat16),
-            (256, 32, 8, 8, 8192, "causal", mx.bfloat16),
+            (1, 64, 16, 8, 8, 128, None, mx.bfloat16),
+            (1, 128, 16, 8, 8, 1985, "causal", mx.bfloat16),
+            (1, 128, 32, 8, 4, 1985, "causal", mx.float16),
+            (1, 128, 32, 8, 8, 128, None, mx.float32),
+            (1, 192, 16, 8, 8, 1985, "causal", mx.bfloat16),
+            (1, 192, 32, 8, 8, 128, "causal", mx.float16),
+            (1, 256, 16, 8, 8, 8192, "causal", mx.bfloat16),
+            (1, 256, 32, 8, 8, 8192, "causal", mx.bfloat16),
+            (1, 64, 16, 4, 9, 1024, "causal", mx.bfloat16),
+            (1, 72, 16, 4, 12, 1025, "causal", mx.float16),
+            (1, 80, 16, 4, 16, 1025, None, mx.bfloat16),
+            (1, 96, 16, 4, 12, 1024, "causal", mx.float32),
+            (1, 128, 32, 8, 9, 512, "causal", mx.bfloat16),
+            (1, 128, 32, 4, 16, 1024, "causal", mx.float16),
+            (2, 128, 16, 4, 12, 512, "causal", mx.bfloat16),
+            (1, 128, 8, 1, 12, 4097, "causal", mx.bfloat16),
+            (1, 192, 16, 4, 16, 1025, "causal", mx.float32),
+            (2, 256, 16, 4, 12, 1024, None, mx.bfloat16),
         ]
         f32_tol = 5e-3 if mx.config.get("MLX_ENABLE_TF32", 0) else 1e-4
-        for D, qH, kH, qL, kL, mask, dtype in cases:
-            with self.subTest(D=D, qH=qH, kH=kH, qL=qL, kL=kL, mask=mask, dtype=dtype):
+        for B, D, qH, kH, qL, kL, mask, dtype in cases:
+            with self.subTest(
+                B=B, D=D, qH=qH, kH=kH, qL=qL, kL=kL, mask=mask, dtype=dtype
+            ):
                 key, k1, k2 = mx.random.split(key, 3)
-                q = mx.random.normal((1, qL, qH, D), dtype, key=k1).swapaxes(1, 2)
-                cache = mx.random.normal((2, 1, kH, kL + 64, D), dtype, key=k2)
+                q = mx.random.normal((B, qL, qH, D), dtype, key=k1).swapaxes(1, 2)
+                cache = mx.random.normal((2, B, kH, kL + 64, D), dtype, key=k2)
                 k, v = cache[0, :, :, :kL], cache[1, :, :, :kL]
                 scale = D**-0.5
                 with mx.config.scoped_update(MLX_ENABLE_TF32=0):

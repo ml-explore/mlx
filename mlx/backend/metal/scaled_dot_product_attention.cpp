@@ -40,8 +40,6 @@ bool use_nax_split(const array& q) {
       (env::enable_tf32() || q.dtype() != float32);
 }
 
-// Short queries (qL <= 8) routed to sdpa_split: above max_vector_rows, or
-// multi-token queries with 16-32 rows and at least 1024 total KV tokens.
 bool use_split(
     const array& q,
     const array& k,
@@ -59,14 +57,21 @@ bool use_split(
       (D == 64 || D == 72 || D == 80 || D == 96 || D == 128 || D == 192 ||
        D == 256);
   const int qL = q.shape(2);
-  const int rows = qL * (q.shape(1) / k.shape(1));
+  const int kL = k.shape(2);
+  const int gqa_factor = q.shape(1) / k.shape(1);
+  const int rows = qL * gqa_factor;
   const int max_vector_rows =
       (metal::device(s.device).get_architecture_gen() < 15) ? 8 : 32;
-  const int64_t kv_tokens = int64_t(k.shape(0)) * k.shape(1) * k.shape(2);
-  const bool enough_rows =
-      rows > max_vector_rows || (rows >= 16 && qL > 1 && kv_tokens >= 1024);
-  return supported_head_dim && qL <= 8 && enough_rows && rows <= 128 &&
-      (use_nax_split(q) || k.shape(1) > 1) && k.shape(2) >= 128 &&
+  const int64_t kv_tokens = int64_t(k.shape(0)) * k.shape(1) * kL;
+  // Short queries above max_vector_rows, or multi-token queries with 16-32
+  // rows and at least 1024 KV tokens.
+  const bool short_query = qL <= 8 && kL >= 128 &&
+      (rows > max_vector_rows || (rows >= 16 && qL > 1 && kv_tokens >= 1024)) &&
+      (use_nax_split(q) || k.shape(1) > 1);
+  // Mid-length GQA queries with enough KV work to amortize split reduction.
+  const bool mid_query =
+      qL > 8 && qL <= 16 && gqa_factor > 1 && kL >= 512 && kv_tokens >= 4096;
+  return supported_head_dim && (short_query || mid_query) && rows <= 128 &&
       !has_arr_mask && !has_sinks && window_size <= 0 && !output_logsumexp;
 }
 
@@ -1899,16 +1904,16 @@ bool ScaledDotProductAttention::use_fallback(
     }
   }
 
+  // Split attention:
+  if (use_split(
+          q, k, v, has_arr_mask, has_sinks, window_size, output_logsumexp, s)) {
+    return false;
+  }
   // Unfused path is faster for following shapes.
   // Full attention:
   if (query_sequence_length > 8) {
     return query_head_dim == 192 || query_head_dim == 256 ||
         query_head_dim == 512;
-  }
-  // Split attention:
-  if (use_split(
-          q, k, v, has_arr_mask, has_sinks, window_size, output_logsumexp, s)) {
-    return false;
   }
   // Vector attention:
   return query_head_dim == value_head_dim && query_head_dim == 192;
