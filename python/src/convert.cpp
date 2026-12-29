@@ -53,29 +53,28 @@ void register_exit_hook() {
   }));
 }
 
-// Keeps the source of an imported array alive. A Metal thread can drop it.
+// Keeps the data of an imported array alive. A Metal thread can drop it.
 struct ImportOwner {
-  nb::object ref;
+  nb::ndarray<nb::ro> source;
 
-  explicit ImportOwner(const nb::ndarray<nb::ro>& source)
-      : ref(nb::cast(source)) {
+  explicit ImportOwner(const nb::ndarray<nb::ro>& nd_array) : source(nd_array) {
     register_exit_hook();
   }
 
   ~ImportOwner() {
     // With the GIL, do not wait for the lock: a Metal thread can have the lock
     // and wait for the GIL. PyGILState_Check() is always 1 after shutdown.
-    if (!ref.is_valid() || (PyGILState_Check() && !python_exiting)) {
+    if (!source.is_valid() || (PyGILState_Check() && !python_exiting)) {
       return;
     }
     // Python kills threads that wait for the GIL during shutdown, so leak the
     // source then.
     std::lock_guard lk(release_mutex());
     if (python_exiting) {
-      ref.release();
+      new nb::ndarray<nb::ro>(std::move(source));
     } else {
       nb::gil_scoped_acquire gil;
-      ref.reset();
+      source = {};
     }
   }
 };
