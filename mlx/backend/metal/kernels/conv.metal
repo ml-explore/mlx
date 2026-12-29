@@ -337,6 +337,58 @@ instantiate_depthconv1d(float32, float);
 instantiate_depthconv1d(float16, half);
 instantiate_depthconv1d(bfloat16, bfloat16_t);
 
+template <typename T>
+[[kernel]] void depthwise_conv_1d_dilated_4(
+    const device T* in [[buffer(0)]],
+    const device T* w [[buffer(1)]],
+    device T* out [[buffer(2)]],
+    constant const uint& rows,
+    constant const uint& dilation,
+    uint3 tid [[thread_position_in_grid]],
+    uint3 grid_dim [[threads_per_grid]]) {
+  // Four outputs a dilation apart share seven input samples.
+  size_t t = tid.y + 3ul * (tid.y / dilation) * dilation;
+  if (t >= rows) {
+    return;
+  }
+  size_t channels = grid_dim.x;
+  size_t step = dilation;
+  size_t length = rows + 3 * step;
+  in += (tid.z * length + t) * channels + tid.x;
+  out += (size_t(tid.z) * rows + t) * channels + tid.x;
+  w += size_t(tid.x) * 4;
+  float acc[4] = {};
+#pragma unroll
+  for (int i = 0; i < 7; ++i) {
+    float v = t + i * step < length ? float(in[i * step * channels]) : 0.0f;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      if (i >= j && i < j + 4) {
+        acc[j] += v * float(w[i - j]);
+      }
+    }
+  }
+#pragma unroll
+  for (int j = 0; j < 4; ++j) {
+    if (t + j * step < rows) {
+      out[j * step * channels] = T(acc[j]);
+    }
+  }
+}
+
+instantiate_kernel(
+    "depthwise_conv_1d_dilated_4_float32",
+    depthwise_conv_1d_dilated_4,
+    float);
+instantiate_kernel(
+    "depthwise_conv_1d_dilated_4_float16",
+    depthwise_conv_1d_dilated_4,
+    half);
+instantiate_kernel(
+    "depthwise_conv_1d_dilated_4_bfloat16",
+    depthwise_conv_1d_dilated_4,
+    bfloat16_t);
+
 ///////////////////////////////////////////////////////////////////////////////
 /// Winograd kernels
 ///////////////////////////////////////////////////////////////////////////////
