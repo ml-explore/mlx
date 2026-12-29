@@ -2607,6 +2607,38 @@ class TestArray(mlx_tests.MLXTestCase):
         else:
             self.assertEqual(y.tolist(), [10.0, 11.0, 12.0])
 
+    def test_dlpack_capsule(self):
+        sources = [np.arange(4096, dtype=np.float32)]
+        if has_torch_mps:
+            sources.append(torch.arange(4096, device="mps", dtype=torch.float32))
+            torch.mps.synchronize()
+        for x in sources:
+            for fn in [mx.from_dlpack, mx.asarray, mx.array]:
+                with self.subTest(source=type(x), fn=fn):
+                    self.assertEqual(fn(x.__dlpack__()).tolist(), x.tolist())
+
+    def test_from_dlpack_keeps_exported_data(self):
+        # Only the capsule owns the data, not the source object.
+        class Source:
+            def __dlpack__(self, **kwargs):
+                x = np.frombuffer(mmap.mmap(-1, mmap.PAGESIZE), dtype=np.float32)
+                self.data = weakref.ref(x)
+                return x.__dlpack__()
+
+            def __dlpack_device__(self):
+                return (1, 0)
+
+        source = Source()
+        try:
+            y = mx.from_dlpack(source, copy=False)
+        except ValueError:
+            self.skipTest("The host buffer cannot be shared")
+        gc.collect()
+        self.assertIsNotNone(source.data())
+        del y
+        gc.collect()
+        self.assertIsNone(source.data())
+
     def test_dlpack_cpu_dtype_mapping(self):
         class CpuDLPack:
             def __init__(self, array):
