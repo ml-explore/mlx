@@ -1513,6 +1513,10 @@ class TestConv(mlx_tests.MLXTestCase):
                 (  5,   8,  9,      1,        1,  (8, 8),  True),
                 ( 10,   8,  3,      1,        1, (12, 12), False),
                 ( 40,  64,  5,      1,        2,  (2, 2), False),
+                ( 10,  32,  4,      1,        3,  (0, 0), False),
+                ( 34,  24,  4,      1,        3,  (0, 0), False),
+                ( 41,  40,  4,      1,        2,  (0, 0), False),
+                ( 32,  16,  4,      1,        3,  (0, 4), False),
             )
             # fmt: on
             for L, C, k, stride, dilation, padding, flip in shapes_1d:
@@ -1531,6 +1535,10 @@ class TestConv(mlx_tests.MLXTestCase):
                         groups=C,
                         flip=flip,
                     )
+
+        x = (mx.arange(2 * 64 * 24) % 7 - 3).astype(mx.bfloat16).reshape(2, 64, 24)
+        w = (mx.arange(24 * 4) % 5 - 2).astype(mx.bfloat16).reshape(24, 4, 1)
+        self.__assert_gpu_matches_cpu(mx.conv1d, x, w, dilation=3, groups=24)
 
         # Gradients with respect to the input and the weight
         for C, k, stride in ((24, 3, 1), (40, 5, 2)):

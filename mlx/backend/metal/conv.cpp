@@ -1588,12 +1588,31 @@ void conv_1D_gpu(
   bool is_idil_one = in_dilation[0] == 1;
   int C = in.shape(2);
   int O = wt.shape(0);
-  // Fast path for fully separable 1D convolution. A kernel longer than the
-  // output (e.g. a batch-1 weight gradient) is faster with the grouped GEMM.
+  bool depthwise =
+      is_idil_one && groups == C && groups == O && wt_strides[0] == 1;
   int K = wt.shape(1);
-  if (is_idil_one && (groups == C) && groups == O && wt_strides[0] == 1 &&
-      wt_dilation[0] == 1 &&
-      ((padding[0] == 0 && !flip) || K <= out.shape(1))) {
+  int dilation = wt_dilation[0];
+  int rows = out.shape(1);
+  if (depthwise && K == 4 && dilation > 1 && !flip && padding[0] == 0 &&
+      rows + 3LL * dilation == in.shape(1)) {
+    auto& enc = metal::get_command_encoder(s);
+    auto kernel =
+        d.get_kernel("depthwise_conv_1d_dilated_4_" + type_to_name(out));
+    enc.set_compute_pipeline_state(kernel);
+    enc.set_input_array(in, 0);
+    enc.set_input_array(wt, 1);
+    enc.set_output_array(out, 2);
+    enc.set_bytes(rows, 3);
+    enc.set_bytes(dilation, 4);
+    int tiles =
+        std::min<size_t>(rows, ceildiv(rows, 4ul * dilation) * dilation);
+    enc.dispatch_threads(
+        {size_t(C), size_t(tiles), size_t(in.shape(0))},
+        get_block_dims(C, tiles, in.shape(0)));
+    return;
+  }
+  // Long weight gradients are faster with the grouped GEMM.
+  if (depthwise && dilation == 1 && ((padding[0] == 0 && !flip) || K <= rows)) {
     depthwise_conv_1D_gpu(s, d, in, wt, out, padding[0], flip);
     return;
   }
