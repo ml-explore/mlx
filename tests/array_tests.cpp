@@ -863,6 +863,22 @@ TEST_CASE("test destroying a graph with unused outputs") {
   CHECK(unused.expired());
 }
 
+TEST_CASE("test array size overflow") {
+  CHECK_THROWS_AS(zeros({65536, 65536, 65536, 65536}), std::overflow_error);
+  CHECK_THROWS_AS(
+      zeros({65536, 65536, 65536, 16384}, float32), std::overflow_error);
+  CHECK_THROWS_AS(
+      broadcast_to(array(0, float16), {INT_MAX, INT_MAX, 2}),
+      std::overflow_error);
+
+  CHECK_EQ(zeros({0, 65536, 65536, 65536, 65536}).size(), 0);
+  CHECK_EQ(zeros({65536, 65536, 65536, 65536, 0}).size(), 0);
+
+  auto x = broadcast_to(array(0, uint8), {INT_MAX, INT_MAX, 2});
+  CHECK_EQ(x.size(), size_t{INT_MAX} * INT_MAX * 2);
+  CHECK_EQ(x.nbytes(), x.size());
+}
+
 TEST_CASE("test unaligned scalar item") {
   uint64_t expected = 0x0123456789abcdef;
   for (size_t offset = 1; offset < sizeof(expected); ++offset) {

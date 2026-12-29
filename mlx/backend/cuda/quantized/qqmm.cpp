@@ -75,12 +75,9 @@ array quantize_dequantize_input(
 }
 
 GemmScalars create_nvfp4_scalars(
-    const array& global_scale_x,
-    const array& global_scale_w,
+    const std::optional<array>& global_scale_x,
+    const std::optional<array>& global_scale_w,
     cu::CommandEncoder& encoder) {
-  // NVFP4 requires alpha/beta as device pointers
-  // alpha = amax_x * amax_w / (448 * 6)^2
-  // beta = 0
   array alpha(cu::malloc_async(sizeof(float), encoder), {}, float32);
   array beta(cu::malloc_async(sizeof(float), encoder), {}, float32);
   compute_qqmm_pointers(alpha, beta, global_scale_x, global_scale_w, encoder);
@@ -100,47 +97,52 @@ void QQMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   const array& x_pre = inputs[0];
   const array& w_pre = inputs[1];
+  auto [group_size_x, bits_x] = quantization_params_from_mode(mode_x_);
+  auto [group_size_w, bits_w] = quantization_params_from_mode(mode_w_);
 
   out.set_data(cu::malloc_async(out.nbytes(), encoder));
   if (out.size() == 0) {
     return;
   }
 
-  // - 2 inputs: x, w (non-quantized w)
-  // - 3 inputs: x, w, scales_w (quantized w)
   bool w_quantized = (w_pre.dtype() == uint32);
-  int base_size = w_quantized ? 3 : 2;
-  // For nvfp4, global scales are optional but must be both present or both
-  // absent If present, they add 2 more inputs (global_scale_x, global_scale_w)
-  bool has_global_scales =
-      mode_ == QuantizationMode::Nvfp4 && inputs.size() == base_size + 2;
-  assert(inputs.size() == base_size || has_global_scales);
+  size_t base_size = w_quantized ? 3 : 2;
+  assert(
+      inputs.size() == base_size + has_global_scale_x_ + has_global_scale_w_);
 
   std::optional<array> global_scale_x;
   std::optional<array> global_scale_w;
-  if (has_global_scales) {
-    global_scale_x = inputs[inputs.size() - 2];
-    global_scale_w = inputs[inputs.size() - 1];
+  size_t idx = base_size;
+  if (has_global_scale_x_) {
+    global_scale_x = inputs[idx++];
+  }
+  if (has_global_scale_w_) {
+    global_scale_w = inputs[idx++];
   }
 
   // Quantize weights.
   auto [w_q, scales_w] = !w_quantized
       ? quantize_input(
-            w_pre, encoder, s, mode_, bits_, group_size_, global_scale_w)
+            w_pre, encoder, s, mode_w_, bits_w, group_size_w, global_scale_w)
       : std::make_tuple(
             ensure_contiguous(w_pre, encoder, s),
             ensure_contiguous(inputs[base_size - 1], encoder, s));
 
-  // Reroute to qmm when: no support in cuBLAS, or doing GEMV.
-  bool can_use_cublas =
-      (mode_ == QuantizationMode::Nvfp4 || mode_ == QuantizationMode::Mxfp8) &&
-      (device.compute_capability_major() >= 10);
   int M = x_pre.shape(-2);
+  int N = w_q.shape(-2); // transposed
+  int K = x_pre.shape(-1);
+
+  // Reroute to qmm when: unaligned, no support in cuBLAS, or doing GEMV.
+  bool aligned = (K % (128 / bits_x) == 0) && ((N * out.itemsize()) % 16 == 0);
+  bool can_use_cublas = aligned && (mode_x_ == mode_w_) &&
+      (mode_x_ == QuantizationMode::Nvfp4 ||
+       mode_x_ == QuantizationMode::Mxfp8) &&
+      (device.compute_capability_major() >= 10);
   bool use_qmm = (!can_use_cublas) || (M == 1);
 
   if (use_qmm) {
     array x = quantize_dequantize_input(
-        x_pre, global_scale_x, bits_, group_size_, encoder, s);
+        x_pre, global_scale_x, bits_x, group_size_x, encoder, s);
     if (M < 8) {
       qmv(x,
           w_q,
@@ -148,9 +150,9 @@ void QQMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           std::nullopt,
           global_scale_w,
           out,
-          bits_,
-          group_size_,
-          mode_,
+          bits_w,
+          group_size_w,
+          mode_w_,
           encoder);
     } else {
       qmm_naive(
@@ -163,9 +165,9 @@ void QQMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
           std::nullopt,
           out,
           true, // transpose
-          bits_,
-          group_size_,
-          mode_,
+          bits_w,
+          group_size_w,
+          mode_w_,
           encoder);
     }
     return;
@@ -173,10 +175,7 @@ void QQMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   // Quantize activation.
   auto [x_q, scales_x] = quantize_input(
-      x_pre, encoder, s, mode_, bits_, group_size_, global_scale_x);
-
-  int N = w_q.shape(-2); // transposed
-  int K = x_q.shape(-1) * (32 / bits_);
+      x_pre, encoder, s, mode_x_, bits_x, group_size_x, global_scale_x);
 
   bool x_transposed = false;
   bool w_transposed = true; // always transposed
@@ -188,8 +187,8 @@ void QQMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   scales_w = pad_and_swizzle_scales(scales_w, encoder, s);
 
   GemmScalars scalars;
-  if (has_global_scales) {
-    scalars = create_nvfp4_scalars(*global_scale_x, *global_scale_w, encoder);
+  if (has_global_scale_x_ || has_global_scale_w_) {
+    scalars = create_nvfp4_scalars(global_scale_x, global_scale_w, encoder);
   }
 
   qqmm_impl(
@@ -206,12 +205,12 @@ void QQMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
       w_q,
       scales_x,
       scales_w,
-      mode_,
+      mode_x_,
       scalars);
 }
 
 void GatherQQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
-  nvtx3::scoped_range r("QQMatmul::eval_gpu");
+  nvtx3::scoped_range r("GatherQQMM::eval_gpu");
 
   auto& s = stream();
   auto& encoder = cu::get_command_encoder(s);
@@ -220,33 +219,33 @@ void GatherQQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
   const array& w_pre = inputs[1];
   const array& lhs_indices = ensure_row_contiguous(inputs[2], encoder, s);
   const array& rhs_indices = ensure_row_contiguous(inputs[3], encoder, s);
+  auto [group_size_x, bits_x] = quantization_params_from_mode(mode_x_);
+  auto [group_size_w, bits_w] = quantization_params_from_mode(mode_w_);
 
   out.set_data(cu::malloc_async(out.nbytes(), encoder));
   if (out.size() == 0) {
     return;
   }
 
-  // - 4 inputs: x, w, lhs_indices, rhs_indices (non-quantized w)
-  // - 5 inputs: x, w, lhs_indices, rhs_indices, scales_w (quantized w)
   bool w_quantized = (w_pre.dtype() == uint32);
-  int base_size = w_quantized ? 5 : 4;
-  // For nvfp4, global scales are optional but must be both present or both
-  // absent If present, they add 2 more inputs (global_scale_x, global_scale_w)
-  bool has_global_scales =
-      mode_ == QuantizationMode::Nvfp4 && inputs.size() == base_size + 2;
-  assert(inputs.size() == base_size || has_global_scales);
+  size_t base_size = w_quantized ? 5 : 4;
+  assert(
+      inputs.size() == base_size + has_global_scale_x_ + has_global_scale_w_);
 
   std::optional<array> global_scale_x;
   std::optional<array> global_scale_w;
-  if (has_global_scales) {
-    global_scale_x = inputs[inputs.size() - 2];
-    global_scale_w = inputs[inputs.size() - 1];
+  size_t idx = base_size;
+  if (has_global_scale_x_) {
+    global_scale_x = inputs[idx++];
+  }
+  if (has_global_scale_w_) {
+    global_scale_w = inputs[idx++];
   }
 
   // Quantize weights.
   auto [w_q, scales_w] = !w_quantized
       ? quantize_input(
-            w_pre, encoder, s, mode_, bits_, group_size_, global_scale_w)
+            w_pre, encoder, s, mode_w_, bits_w, group_size_w, global_scale_w)
       : std::make_tuple(
             ensure_contiguous(w_pre, encoder, s),
             ensure_contiguous(inputs[base_size - 1], encoder, s));
@@ -261,7 +260,7 @@ void GatherQQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   // Quantize activation.
   array x = quantize_dequantize_input(
-      x_pre, global_scale_x, bits_, group_size_, encoder, s);
+      x_pre, global_scale_x, bits_x, group_size_x, encoder, s);
 
   // Reroute to qmm.
   qmm_naive(
@@ -274,9 +273,9 @@ void GatherQQMM::eval_gpu(const std::vector<array>& inputs, array& out) {
       rhs_indices,
       out,
       true, // transpose
-      bits_,
-      group_size_,
-      mode_,
+      bits_w,
+      group_size_w,
+      mode_w_,
       encoder);
 }
 

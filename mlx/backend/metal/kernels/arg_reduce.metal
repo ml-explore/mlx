@@ -76,6 +76,23 @@ struct ArgMax {
   }
 };
 
+template <typename T, typename Op>
+[[kernel]] void arg_reduce_small(
+    const device T* in [[buffer(0)]],
+    device uint32_t* out [[buffer(1)]],
+    constant uint& axis_stride [[buffer(2)]],
+    constant uint& axis_size [[buffer(3)]],
+    uint idx [[thread_position_in_grid]]) {
+  // View the input as [outer, axis_size, axis_stride].
+  uint base = idx + (idx / axis_stride) * (axis_size - 1) * axis_stride;
+  Op op;
+  IndexValPair<T> best{0, in[base]};
+  for (uint i = 1; i < axis_size; ++i) {
+    best = op.reduce(best, {i, in[base + i * axis_stride]});
+  }
+  out[idx] = best.index;
+}
+
 template <typename U>
 IndexValPair<U> simd_shuffle_down(IndexValPair<U> data, uint16_t delta) {
   return IndexValPair<U>{
@@ -174,11 +191,15 @@ template <typename T, typename Op, int N_READS = 4>
 }
 
 // clang-format off
-#define instantiate_arg_reduce(name, itype)                      \
-  instantiate_kernel(                                            \
-      "argmin_" #name, arg_reduce_general, itype, ArgMin<itype>) \
-  instantiate_kernel(                                            \
-      "argmax_" #name, arg_reduce_general, itype, ArgMax<itype>)
+#define instantiate_arg_reduce(name, itype)                          \
+  instantiate_kernel(                                                \
+      "argmin_" #name, arg_reduce_general, itype, ArgMin<itype>)     \
+  instantiate_kernel(                                                \
+      "argmax_" #name, arg_reduce_general, itype, ArgMax<itype>)     \
+  instantiate_kernel(                                                \
+      "argmin_small_" #name, arg_reduce_small, itype, ArgMin<itype>) \
+  instantiate_kernel(                                                \
+      "argmax_small_" #name, arg_reduce_small, itype, ArgMax<itype>)
 
 instantiate_arg_reduce(bool_, bool)
 instantiate_arg_reduce(uint8, uint8_t)

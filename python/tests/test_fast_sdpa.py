@@ -487,6 +487,11 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
             )
             self.assertTrue(mx.allclose(ref, out, atol=1e-3, rtol=1e-3))
 
+        # All the visible scores overflow to -inf.
+        q, k = mx.full(q.shape, 100.0, q.dtype), mx.full(k.shape, -100.0, k.dtype)
+        out = mx.fast.scaled_dot_product_attention(q, k, v, scale=1.0, mask="causal")
+        self.assertTrue(mx.all(out == 0))
+
     @unittest.skipIf(not mx.metal.is_available(), "Metal kernel path only")
     def test_sdpa_full_head_dim_512_nax(self):
         if mx.default_device() != mx.gpu:
@@ -983,6 +988,43 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                     q, k, v, scale=scale, mask=mask, force_fused=True
                 )
                 tol = {mx.bfloat16: 2e-2, mx.float16: 5e-3, mx.float32: 1e-4}[dtype]
+                self.assertTrue(
+                    mx.allclose(ref, out.astype(mx.float32), atol=tol, rtol=tol)
+                )
+
+    @unittest.skipIf(not mx.metal.is_available(), "Metal kernel path only")
+    def test_sdpa_split_multi_token(self):
+        key = mx.random.key(0)
+        cases = [
+            (64, 16, 8, 8, 128, None, mx.bfloat16),
+            (128, 16, 8, 8, 1985, "causal", mx.bfloat16),
+            (128, 32, 8, 4, 1985, "causal", mx.float16),
+            (128, 32, 8, 8, 128, None, mx.float32),
+            (192, 16, 8, 8, 1985, "causal", mx.bfloat16),
+            (192, 32, 8, 8, 128, "causal", mx.float16),
+            (256, 16, 8, 8, 8192, "causal", mx.bfloat16),
+            (256, 32, 8, 8, 8192, "causal", mx.bfloat16),
+        ]
+        f32_tol = 5e-3 if mx.config.get("MLX_ENABLE_TF32", 0) else 1e-4
+        for D, qH, kH, qL, kL, mask, dtype in cases:
+            with self.subTest(D=D, qH=qH, kH=kH, qL=qL, kL=kL, mask=mask, dtype=dtype):
+                key, k1, k2 = mx.random.split(key, 3)
+                q = mx.random.normal((1, qL, qH, D), dtype, key=k1).swapaxes(1, 2)
+                cache = mx.random.normal((2, 1, kH, kL + 64, D), dtype, key=k2)
+                k, v = cache[0, :, :, :kL], cache[1, :, :, :kL]
+                scale = D**-0.5
+                with mx.config.scoped_update(MLX_ENABLE_TF32=0):
+                    ref = mlx_ref_attn(
+                        q.astype(mx.float32),
+                        k.astype(mx.float32),
+                        v.astype(mx.float32),
+                        scale=scale,
+                        mask=mask,
+                    )
+                out = mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=scale, mask=mask
+                )
+                tol = {mx.bfloat16: 2e-2, mx.float16: 5e-3, mx.float32: f32_tol}[dtype]
                 self.assertTrue(
                     mx.allclose(ref, out.astype(mx.float32), atol=tol, rtol=tol)
                 )
@@ -1743,10 +1785,10 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
             (9, 16),
             (31, 512),
             (None, "causal"),
-            (mx.bfloat16, mx.float32),
+            (mx.float16, mx.bfloat16, mx.float32),
         ):
-            with self.subTest(head_dim=D, qL=qL, kL=kL, mask=mask):
-                q, k, v = make_qkv(qL, kL, D, 8, 4)
+            with self.subTest(head_dim=D, qL=qL, kL=kL, mask=mask, dtype=dtype):
+                q, k, v = make_qkv(qL, kL, D, 8, 4, dtype)
                 scale = D**-0.5
                 ref = mlx_ref_attn(q, k, v, scale=scale, mask=mask)
                 out = mx.fast.scaled_dot_product_attention(
@@ -2559,16 +2601,38 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                     self.assertTrue(mx.allclose(out[..., :1, :], ref0, tol, tol))
                     self.assertTrue(mx.all(out[..., 1, :] == 0))
         q, k, v, bool_m = mx.array(qv), mx.array(kv), mx.array(vv), mx.array(bm_vals)
-        # Partially masked additive row (all-inf additive backward NaN is pre-existing).
-        part_m = mx.array([[[[0.0, 0.0, ninf, ninf], [0.0, ninf, ninf, ninf]]]])
-        for mask in (bool_m, part_m):
+        add_m = mx.array([[[[0.0, 0.0, ninf, ninf], [ninf] * 4]]])
+        for mask in (bool_m, add_m):
             grads = mx.grad(
                 lambda q, k, v: sdpa(q, k, v, scale=0.5, mask=mask).sum(), (0, 1, 2)
             )(q, k, v)
             self.assertTrue(all(mx.all(mx.isfinite(g)).item() for g in grads))
-            if mask is bool_m:
-                self.assertTrue(mx.all(grads[0][..., 0, :] != 0))
-                self.assertTrue(mx.all(grads[0][..., 1, :] == 0))
+            self.assertTrue(mx.all(grads[0][..., 0, :] != 0))
+            self.assertTrue(mx.all(grads[0][..., 1, :] == 0))
+
+    def test_sdpa_gqa_masked_row(self):
+        # D=4 uses the unfused fallback. Only row 1 of head 2 should be zero.
+        mx.random.seed(0)
+        # Metal uses a different softmax kernel for more than 4096 keys.
+        for L in (3, 5000):
+            q = mx.random.normal((1, 4, 3, 4))
+            k = mx.random.normal((1, 2, L, 4))
+            v = mx.random.normal((1, 2, L, 4))
+            mask = mx.ones((1, 4, 3, L), dtype=mx.bool_)
+            mask[:, 2, 1] = False
+
+            def sdpa(q, mask=mask):
+                return mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=0.5, mask=mask
+                )
+
+            ref = sdpa(q, mask=None)
+            ref[:, 2, 1] = 0
+            self.assertTrue(mx.allclose(sdpa(q), ref, atol=1e-3, rtol=1e-3))
+            out = mx.vmap(sdpa)(q[None])[0]
+            self.assertTrue(mx.allclose(out, ref, atol=1e-3, rtol=1e-3))
+            _, tangents = mx.jvp(sdpa, [q], [q])
+            self.assertTrue(mx.all(mx.isfinite(tangents[0])))
 
     @unittest.skipIf(not mx.metal.is_available(), "Metal kernel path only")
     def test_sdpa_two_pass_partial_range(self):

@@ -21,6 +21,7 @@ Linear Algebra
     diagonal
     qr
     svd
+    svdvals
     eigvals
     eig
     eigvalsh

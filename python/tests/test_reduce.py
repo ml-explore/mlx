@@ -175,6 +175,19 @@ class TestReduce(mlx_tests.MLXTestCase):
                     b = getattr(np, op)(data)
                     self.assertEqual(a.item(), b)
 
+    def test_arg_reduce_short_axis(self):
+        rng = np.random.default_rng(0)
+        data = rng.integers(-3, 4, size=(37, 16, 53)).astype(np.float32)
+        data[:, 2::5, ::3] = np.nan
+        for axis in (0, 1, 2):
+            a = np.ascontiguousarray(np.moveaxis(data, 1, axis))
+            x = mx.array(a)
+            for op in ("argmin", "argmax"):
+                with self.subTest(axis=axis, op=op):
+                    expected = getattr(np, op)(a, axis=axis)
+                    actual = getattr(mx, op)(x, axis=axis)
+                    np.testing.assert_array_equal(actual, expected)
+
     def test_edge_case(self):
         x = (mx.random.normal((100, 1, 100, 100)) * 128).astype(mx.int32)
         x = x.transpose(0, 3, 1, 2)
@@ -242,6 +255,20 @@ class TestReduce(mlx_tests.MLXTestCase):
         # An empty array with large dimensions
         a = mx.zeros((1, 2**16, 2**16, 0))
         self.assertEqual(mx.sum(a, axis=(1, 2, 3)).item(), 0)
+
+        for shape, axis in [((0, 3), 1), ((2, 0, 3), -1)]:
+            a_np = np.zeros(shape, dtype=np.float32)
+            a_mx = mx.array(a_np)
+            for op in ["argmax", "argmin"]:
+                out = getattr(mx, op)(a_mx, axis=axis)
+                mx.eval(out)
+                self.assertEqual(out.shape, getattr(np, op)(a_np, axis=axis).shape)
+
+        for shape, axis in [((3, 0), 1), ((2, 0), -1), ((0, 2, 3), 0)]:
+            a_mx = mx.zeros(shape)
+            for op in ["argmax", "argmin"]:
+                with self.assertRaises(ValueError):
+                    getattr(mx, op)(a_mx, axis=axis)
 
     def test_sum_bool(self):
         x = np.random.uniform(0, 1, size=(10, 10, 10)) > 0.5

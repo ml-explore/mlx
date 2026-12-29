@@ -69,7 +69,7 @@ std::pair<mx::array, mx::array> to_arrays(
       return *px;
     } else {
       return nb::cast<mx::array>(
-          std::get<ArrayLike>(x).obj.attr("__mlx_array__"));
+          std::get<ArrayLike>(x).obj.attr("__mlx_array__")());
     }
   };
 

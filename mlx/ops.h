@@ -1008,6 +1008,9 @@ MLX_API array sign(const array& a, StreamOrDevice s = {});
 /** Test whether the sign bit is set for each element of a non-complex array. */
 MLX_API array signbit(const array& a, StreamOrDevice s = {});
 
+/** Return the magnitude of a with the sign of b. */
+MLX_API array copysign(const array& a, const array& b, StreamOrDevice s = {});
+
 /** Logical not of an array */
 MLX_API array logical_not(const array& a, StreamOrDevice s = {});
 
@@ -1688,9 +1691,8 @@ MLX_API array qqmm(
     const array& w, // maybe quantized weights
     const std::optional<array>& w_scales = std::nullopt, // optional scales if w
                                                          // is quantized
-    std::optional<int> group_size = std::nullopt,
-    std::optional<int> bits = std::nullopt,
-    const std::string& mode = "nvfp4",
+    const std::string& mode_x = "nvfp4",
+    const std::optional<std::string>& mode_w = std::nullopt,
     const std::optional<array>& global_scale_x = std::nullopt,
     const std::optional<array>& global_scale_w = std::nullopt,
     StreamOrDevice s = {});
@@ -1723,9 +1725,8 @@ MLX_API array gather_qqmm(
     const std::optional<array>& scales_w = std::nullopt,
     const std::optional<array>& lhs_indices = std::nullopt,
     const std::optional<array>& rhs_indices = std::nullopt,
-    std::optional<int> group_size = std::nullopt,
-    std::optional<int> bits = std::nullopt,
-    const std::string& mode = "nvfp4",
+    const std::string& mode_x = "nvfp4",
+    const std::optional<std::string>& mode_w = std::nullopt,
     const std::optional<array>& global_scale_x = std::nullopt,
     const std::optional<array>& global_scale_w = std::nullopt,
     bool sorted_indices = false,

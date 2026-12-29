@@ -6,6 +6,7 @@
 #include "mlx/backend/gpu/copy.h"
 #include "mlx/backend/metal/kernels/qr.h"
 #include "mlx/backend/metal/kernels/svd.h"
+#include "mlx/backend/metal/kernels/tri_inv.h"
 #include "mlx/backend/metal/utils.h"
 #include "mlx/primitives.h"
 
@@ -416,6 +417,62 @@ void SVD::eval_gpu(
   enc.barrier();
 }
 
+void Inverse::eval_gpu(const std::vector<array>& inputs, array& out) {
+  auto& s = stream();
+  auto& d = metal::device(s.device);
+  auto& enc = metal::get_command_encoder(s);
+  out.set_data(enc.malloc(out.nbytes()));
+  if (out.size() == 0) {
+    return;
+  }
+
+  array a = inputs[0];
+  if (!a.flags().row_contiguous) {
+    a = contiguous_copy_gpu(a, s);
+    enc.add_temporary(a);
+  }
+
+  using mlx::tri_inv::block;
+  const int n = a.shape(-1);
+  const size_t batch = a.size() / n / n;
+  const size_t tiles = ceildiv(n, block);
+  auto dispatch = [&](auto kernel, size_t cols, size_t rows, size_t simds = 1) {
+    enc.set_compute_pipeline_state(kernel);
+    for (size_t base = 0; base < batch; base += UINT32_MAX) {
+      const size_t count = std::min<size_t>(batch - base, UINT32_MAX);
+      const size_t offset = base * n * n * sizeof(float);
+      enc.set_input_array(a, 0, offset);
+      enc.set_output_array(out, 1, offset);
+      enc.dispatch_threadgroups({cols, rows, count}, {block * simds, 1, 1});
+    }
+  };
+
+  enc.set_bytes(n, 2);
+  enc.set_bytes(upper_, 3);
+  dispatch(d.get_kernel("tri_inv_solve"), tiles, tiles);
+  if (tiles > 1) {
+    // Use smaller tiles when even the last merge has few simdgroups.
+    const bool small = tiles <= block;
+    const int width = small ? tri_inv::small_tile : block;
+    auto left = d.get_kernel(small ? "tri_inv_left_small" : "tri_inv_left");
+    auto right = d.get_kernel(small ? "tri_inv_right_small" : "tri_inv_right");
+    // Merge adjacent diagonal inverses in parallel, doubling their size.
+    for (int k = block; k < n; k *= 2) {
+      enc.set_bytes(k, 4);
+      const size_t cols = k / width;
+      const size_t rows = ceildiv(n, 2 * k) * cols;
+      dispatch(right, cols, rows);
+      dispatch(left, cols, rows);
+    }
+    dispatch(d.get_kernel("tri_inv_finish"), tiles, tiles);
+  }
+  if (!tri_) {
+    // One simdgroup per row of the 8x8 matrix fragment.
+    constexpr int rows = 8;
+    dispatch(d.get_kernel("getri"), ceildiv(n, rows), 1, rows);
+  }
+}
+
 void Cholesky::eval_gpu(const std::vector<array>& inputs, array& out) {
   auto& s = stream();
   const auto& a = inputs[0];
@@ -472,6 +529,113 @@ void Cholesky::eval_gpu(const std::vector<array>& inputs, array& out) {
       enc.set_bytes(start, 3);
       dispatch(update, tiles, tiles);
     }
+  }
+}
+
+void LUF::eval_gpu(
+    const std::vector<array>& inputs,
+    std::vector<array>& outputs) {
+  auto& s = stream();
+  auto& d = metal::device(s.device);
+  auto& enc = metal::get_command_encoder(s);
+  const auto& a = inputs[0];
+  auto& lu = outputs[0];
+  auto& pivots = outputs[1];
+  auto& indices = outputs[2];
+  lu.set_data(enc.malloc(lu.nbytes()));
+  pivots.set_data(enc.malloc(pivots.nbytes()));
+  indices.set_data(enc.malloc(indices.nbytes()));
+  if (indices.size() == 0) {
+    return;
+  }
+
+  const int m = a.shape(-2);
+  const int n = a.shape(-1);
+  auto input = a;
+  if (n > 0 && !a.flags().row_contiguous) {
+    input = contiguous_copy_gpu(a, s);
+    enc.add_temporary(input);
+  }
+  constexpr int block = 16;
+  const int k = std::min(m, n);
+  const int longest = std::max(m, n);
+  const size_t count = indices.size() / m;
+  const size_t capacity = std::min<size_t>(count, INT_MAX);
+  const size_t threads = ceildiv(longest, 32) * 32;
+  // A lower thread limit leaves more registers per thread on smaller panels.
+  auto small = d.get_kernel(threads <= 512 ? "lu_small" : "lu_small_1024");
+  const bool single = threads <= small->maxTotalThreadsPerThreadgroup();
+
+  for (size_t base = 0; base < count; base += capacity) {
+    const size_t batch = std::min(count - base, capacity);
+    const size_t a_offset = base * m * n * sizeof(float);
+    const size_t p_offset = base * k * sizeof(uint32_t);
+    const size_t i_offset = base * m * sizeof(uint32_t);
+    // An m x 0 matrix still has an identity permutation.
+    if (n == 0) {
+      enc.set_compute_pipeline_state(d.get_kernel("lu_identity"));
+      enc.set_output_array(indices, 0, i_offset);
+      enc.dispatch_threads({static_cast<size_t>(m), 1, batch}, {256, 1, 1});
+      continue;
+    }
+    if (single) {
+      enc.set_compute_pipeline_state(small);
+      enc.set_output_array(lu, 0, a_offset);
+      enc.set_output_array(pivots, 1, p_offset);
+      enc.set_output_array(indices, 2, i_offset);
+      enc.set_input_array(input, 3, a_offset);
+      enc.set_bytes(std::array{m, n}, 4);
+      enc.dispatch_threadgroups({1, 1, batch}, {threads, 1, 1});
+      continue;
+    }
+    // Larger matrices share a panel across separate solve and update grids.
+    array scales = scratch_alloc({static_cast<int>(batch), n}, float32, enc);
+    enc.set_compute_pipeline_state(d.get_kernel("lu_prepare"));
+    enc.set_input_array(input, 0, a_offset);
+    enc.set_output_array(lu, 1, a_offset);
+    enc.set_output_array(scales, 2);
+    enc.set_bytes(std::array{m, n}, 3);
+    enc.dispatch_threadgroups({ceildiv(n, 128), 1, batch}, {128, 1, 1});
+
+    auto panel = d.get_kernel("lu_panel");
+    const size_t groups = panel->maxTotalThreadsPerThreadgroup() / 32;
+    auto solve = d.get_kernel("lu_solve");
+    auto update = d.get_kernel("lu_update");
+    for (int start = 0; start < k;) {
+      int width = std::min(block, k - start), next = start + width;
+      size_t nt = std::min(groups, ceildiv(m - start, 32)) * 32;
+      enc.set_compute_pipeline_state(panel);
+      enc.set_output_array(lu, 0, a_offset);
+      enc.set_output_array(pivots, 1, p_offset);
+      enc.set_bytes(std::array{m, n, start, width}, 2);
+      enc.dispatch_threadgroups({1, 1, batch}, {nt, 1, 1});
+
+      if (n > width) {
+        enc.set_compute_pipeline_state(solve);
+        enc.set_output_array(lu, 0, a_offset);
+        enc.set_input_array(pivots, 1, p_offset);
+        enc.set_output_array(scales, 3);
+        enc.dispatch_threadgroups(
+            {ceildiv(n - width, block * block), 1, batch},
+            {block * block, 1, 1});
+      }
+      if (next < k) {
+        enc.set_compute_pipeline_state(update);
+        enc.set_output_array(lu, 0, a_offset);
+        enc.dispatch_threadgroups(
+            {ceildiv(n - next, block), ceildiv(m - next, block), batch},
+            {32, 1, 1});
+      }
+      start = next;
+    }
+
+    enc.set_compute_pipeline_state(d.get_kernel("lu_finish"));
+    enc.set_output_array(lu, 0, a_offset);
+    enc.set_input_array(pivots, 1, p_offset);
+    enc.set_output_array(indices, 2, i_offset);
+    enc.set_input_array(scales, 3);
+    enc.set_bytes(std::array{m, n}, 4);
+    enc.dispatch_threadgroups({ceildiv(longest, 256), 1, batch}, {256, 1, 1});
   }
 }
 

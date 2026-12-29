@@ -181,8 +181,11 @@ template <
   constexpr short tgp_mem_0 = (BK + padK) * (BD);
   constexpr short tgp_mem_1 = BK * (BV + padV);
   constexpr short tgp_mem_s = tgp_mem_0 > tgp_mem_1 ? tgp_mem_0 : tgp_mem_1;
-  constexpr bool q_in_registers = (WN == 2) && (BK == 32 || sizeof(T) == 4);
-  constexpr short q_tgp_mem_s = q_in_registers ? 1 : BQ * (BD + padQ);
+  // Keep Q in registers if Q and KV together need more than 32 KiB.
+  constexpr short q_tile_size = BQ * LDQ_tgp;
+  constexpr bool q_in_registers =
+      (q_tile_size + tgp_mem_s) * sizeof(T) > 32 * 1024;
+  constexpr short q_tgp_mem_s = q_in_registers ? 1 : q_tile_size;
 
   threadgroup T Q_smem[q_tgp_mem_s];
   threadgroup T KV_smem[tgp_mem_s];

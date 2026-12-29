@@ -85,6 +85,8 @@ struct ArcTanh {
   T operator()(T x) thread {
     return metal::precise::atanh(x);
   };
+
+  complex64_t operator()(complex64_t x) thread;
 };
 
 struct BitwiseInvert {
@@ -188,6 +190,17 @@ struct Expm1 {
   template <typename T>
   T operator()(T x) thread {
     return static_cast<T>(expm1f(static_cast<float>(x)));
+  };
+  complex64_t operator()(complex64_t z) thread {
+    float x = z.real;
+    float y = z.imag;
+    if (y == 0) { // adding zero turns -0 into +0
+      return {expm1f(x) + 0.0f, y};
+    }
+    float s = metal::precise::sin(0.5f * y);
+    float cos_y;
+    float sin_y = metal::precise::sincos(y, cos_y);
+    return {expm1f(x) * cos_y - 2.0f * s * s, metal::precise::exp(x) * sin_y};
   };
 };
 
@@ -316,6 +329,9 @@ struct Sigmoid {
 struct Sign {
   template <typename T>
   T operator()(T x) thread {
+    if (x != x) {
+      return x; // NaN
+    }
     return (x > T(0)) - (x < T(0));
   };
   uint32_t operator()(uint32_t x) thread {
@@ -445,6 +461,76 @@ complex64_t ArcTan::operator()(complex64_t x) thread {
   auto i = complex64_t{0.0, 1.0};
   auto ix = i * x;
   return (1.0 / complex64_t{0.0, 2.0}) * Log{}((1.0 + ix) / (1.0 - ix));
+};
+
+complex64_t ArcTanh::operator()(complex64_t x) thread {
+  // Used to avoid spurious overflow when computing the sum of squares.
+  constexpr float sqrt_large_float =
+      0x1p63f; // First float after sqrt(FLT_MAX / 4)
+
+  // Used to avoid underflow when squaring the imaginary part.
+  constexpr float sqrt_float_min = 0x1p-63f; // sqrt(FLT_MIN)
+
+  auto a = x.real;
+  auto b = x.imag;
+
+  auto abs_b = metal::fabs(b);
+  auto abs_a = metal::fabs(a);
+  if (!metal::isfinite(a) || !metal::isfinite(b)) {
+    // Handling non-finite inputs special cases
+
+    // Infinite cases
+    if (metal::isinf(a) || metal::isinf(b)) {
+      auto signed_zero_a = metal::copysign(0.0f, a);
+      if (metal::isnan(b)) {
+        return {signed_zero_a, b};
+      } else {
+        return {signed_zero_a, metal::copysign(M_PI_2_F, b)};
+      }
+    }
+
+    // NaN cases
+    auto nan = metal::numeric_limits<float>::quiet_NaN();
+    if (as_type<uint>(abs_a) == 0) {
+      return {a, nan};
+    }
+    return {nan, nan};
+  }
+
+  // Reduce to a nonnegative real part using atanh(-z) = -atanh(z).
+  bool negate = a < 0.0f;
+  if (negate) {
+    a = -a;
+    b = -b;
+  }
+
+  complex64_t result;
+  if (a >= sqrt_large_float || abs_b >= sqrt_large_float) {
+    // Use approximation 1/z +/- i*pi/2.
+    auto h = hypot(0.5f * a, 0.5f * b);
+    result.real = (0.25f * a / h) / h;
+    result.imag = metal::copysign(M_PI_2_F, b);
+  } else if (a == 1.0f && abs_b <= sqrt_float_min) {
+    auto sqrt_b = metal::precise::sqrt(abs_b);
+    if (abs_b < FLT_MIN) {
+      // Metal flushes subnormals to zero. For these, |b| = fraction * FLT_MIN.
+      auto fraction = float(as_type<uint>(abs_b)) * FLT_EPSILON;
+      sqrt_b = metal::precise::sqrt(fraction) * sqrt_float_min;
+    }
+    if (sqrt_b == 0.0f) {
+      result = {inf, b};
+    } else {
+      result.real = -metal::precise::log(
+          sqrt_b / metal::precise::sqrt(hypot(abs_b, 2.0f)));
+      result.imag =
+          metal::copysign(0.5f * metal::precise::atan2(2.0f, -abs_b), b);
+    }
+  } else {
+    result.real = log1p(4 * a / ((1 - a) * (1 - a) + b * b)) / 4;
+    result.imag = metal::precise::atan2(2 * b, (1 - a) * (1 + a) - b * b) / 2;
+  }
+
+  return negate ? -result : result;
 };
 
 struct ToFP8 {

@@ -252,7 +252,7 @@ class TestEval(mlx_tests.MLXTestCase):
             mode="nvfp4",
             stream=mx.gpu,
         )[:2]
-        y = mx.gather_qqmm(x, wq, scales, mode="nvfp4", stream=mx.cpu)
+        y = mx.gather_qqmm(x, wq, scales, mode_x="nvfp4", stream=mx.cpu)
         with self.assertRaises(RuntimeError):
             mx.eval(y)
 

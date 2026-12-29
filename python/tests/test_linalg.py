@@ -492,6 +492,46 @@ class TestLinalg(mlx_tests.MLXTestCase):
             self.assertEqual(U_c64.dtype, mx.complex64)
             self.assertEqual(Vt_c64.dtype, mx.complex64)
 
+    def test_svdvals(self):
+        # svd is CPU-only on some backends (e.g. CUDA), so run on the CPU stream,
+        # like test_svd_decomposition. Full rank with well-separated singular
+        # values: a rank-deficient matrix has a ~0 singular value whose rounding
+        # differs across SVD backends.
+        with mx.stream(mx.cpu):
+            A = mx.array([[3, 1, 1], [1, 3, 1], [1, 1, 3], [2, 0, 1]], dtype=mx.float32)
+
+            # svdvals returns the same singular values as svd(compute_uv=False)
+            self.assertTrue(
+                mx.allclose(
+                    mx.linalg.svdvals(A),
+                    mx.linalg.svd(A, compute_uv=False),
+                    rtol=1e-5,
+                    atol=1e-7,
+                )
+            )
+
+            # and matches numpy
+            self.assertTrue(
+                mx.allclose(
+                    mx.linalg.svdvals(A),
+                    mx.array(np.linalg.svd(np.array(A), compute_uv=False)),
+                    rtol=1e-5,
+                    atol=1e-6,
+                )
+            )
+
+            # batched input: one set of singular values per matrix
+            AB = mx.stack([A, A + 10.0])
+            self.assertEqual(mx.linalg.svdvals(AB).shape, (2, 3))
+            self.assertTrue(
+                mx.allclose(
+                    mx.linalg.svdvals(AB),
+                    mx.linalg.svd(AB, compute_uv=False),
+                    rtol=1e-5,
+                    atol=1e-7,
+                )
+            )
+
     @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
     def test_svd_metal(self):
         def check(a, *, rtol=0, atol=None):
@@ -684,6 +724,37 @@ class TestLinalg(mlx_tests.MLXTestCase):
                 mx.allclose(M @ M_inv, mx.eye(M.shape[0]), rtol=0, atol=1e-5)
             )
 
+    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
+    def test_inverse_metal(self):
+        with mx.stream(mx.gpu), mx.config.scoped_update(MLX_ENABLE_TF32=1):
+            with self.assertRaises(ValueError):
+                mx.linalg.inv(mx.ones((2, 3)))
+
+            # A cyclic row shift distinguishes the permutation from its inverse.
+            a = mx.eye(64) + 0.02 * mx.random.normal((64, 64), key=mx.random.key(0))
+            a = mx.roll(a, 1, axis=0)
+            batch = mx.broadcast_to(mx.stack([a, a.T]), (3, 2, 64, 64))
+            for x in (a, a.T, batch, mx.zeros((2, 0, 0)), mx.zeros((0, 3, 3))):
+                expected = np.linalg.inv(np.asarray(x).astype(np.float64))
+                assert_allclose(mx.linalg.inv(x), expected, atol=1e-6)
+
+            # Modified Wilkinson matrix with large pivot growth when factoring A.
+            for n in (32, 33):
+                a = np.eye(n) - np.tri(n, k=-1)
+                a[:, -1] = 1
+                a[-1, -2] = -0.5
+                out = mx.linalg.inv(mx.array(a, dtype=mx.float32))
+                assert_allclose(a @ np.asarray(out), np.eye(n), atol=1e-6)
+
+            # Small corrections to the diagonal can round away during the solve.
+            a = np.eye(64) - np.tri(64, k=-1)
+            a[:, -1] = 1
+            out = mx.linalg.inv(mx.array(a.T, dtype=mx.float32))
+            assert_allclose(a.T @ np.asarray(out), np.eye(64), atol=1e-6)
+
+            singular = mx.array([[1.0, 2.0], [2.0, 4.0]])
+            self.assertFalse(mx.all(mx.isfinite(mx.linalg.inv(singular))))
+
     def test_tri_inverse(self):
         for upper in (False, True):
             A = mx.array([[1, 0, 0], [6, -5, 0], [-9, 8, 7]], dtype=mx.float32)
@@ -704,6 +775,57 @@ class TestLinalg(mlx_tests.MLXTestCase):
         y2 = mx.linalg.tri_inv(x, upper=False, stream=mx.cpu)
         self.assertTrue(mx.all(y1 == mx.triu(y1)))
         self.assertTrue(mx.all(y2 == mx.tril(y2)))
+
+    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
+    def test_tri_inverse_metal(self):
+        shapes = [(0, 0), (2, 0, 0), (0, 3, 3)]
+        shapes += [(2, n, n) for n in (1, 3, 31, 32, 33, 128, 129, 173, 256, 257)]
+        for shape in shapes:
+            n = shape[-1]
+            a = mx.eye(n) + 0.05 * mx.random.normal(shape)
+            a = mx.where(mx.tri(n), a, mx.nan)
+            for upper, x in ((False, a), (True, a.swapaxes(-1, -2))):
+                tri = np.triu if upper else np.tril
+                out = mx.linalg.tri_inv(x, upper=upper, stream=mx.gpu)
+                ref = np.linalg.inv(tri(x).astype(np.float64))
+                assert_allclose(out, ref, rtol=1e-5, atol=1e-6)
+                np.testing.assert_array_equal(out, tri(out))
+
+        # Exercise subnormal inputs and outputs across a block boundary.
+        a = np.eye(33, dtype=np.float32)
+        a[-1, :2] = 1
+        a[:, :2] *= [2.0**-127, 2.0**127]
+        out = mx.linalg.tri_inv(mx.array(a), stream=mx.gpu)
+        assert_allclose(a.astype(np.float64) @ np.asarray(out), np.eye(33), atol=1e-6)
+
+        # Two terms of magnitude 2^128 cancel in the block product.
+        a = np.eye(128, dtype=np.float32)
+        a[np.arange(65, 128), np.arange(64, 127)] = 4
+        a[64, 0], a[65, 0] = 4, 16
+        out = mx.linalg.tri_inv(mx.array(a), stream=mx.gpu)
+        np.testing.assert_array_equal(
+            a.astype(np.float64) @ np.asarray(out), np.eye(128)
+        )
+
+    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
+    def test_tri_inverse_metal_underflow(self):
+        for n in (2, 33, 129, 1025):
+            a = np.stack([np.eye(n, dtype=np.float32)] * 2)
+            # The product tiny * 0.5 must survive until division by tiny.
+            a[0, 0, 0] = 2
+            a[0, -1, 0] = a[0, -1, -1] = np.finfo(np.float32).tiny
+            # Scaling the last row by a full 2^24 would overflow.
+            a[1, 0, 0] = 2.0**90
+            a[1, -1, 0] = 2.0**104
+            a[1, -1, -1] = 2.0**-101
+            for upper, x in ((False, a), (True, a[:, ::-1, ::-1].copy())):
+                out = mx.linalg.tri_inv(mx.array(x), upper=upper, stream=mx.gpu)
+                inv = np.asarray(out, dtype=np.float64)
+                entry = inv[:, 0, -1] if upper else inv[:, -1, 0]
+                assert_allclose(entry, [-0.5, -(2.0**115)])
+                eye = np.broadcast_to(np.eye(n), x.shape)
+                assert_allclose(x @ inv, eye, atol=1e-6)
+                assert_allclose(inv @ x, eye, atol=1e-6)
 
     def test_cholesky(self):
         sqrtA = mx.array(
@@ -813,6 +935,17 @@ class TestLinalg(mlx_tests.MLXTestCase):
             AB_inv = mx.linalg.cholesky_inv(Ls, upper=upper, stream=mx.cpu)
             for M, M_inv in zip(AB, AB_inv):
                 self.assertTrue(mx.allclose(M @ M_inv, mx.eye(N), atol=1e-4))
+
+    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
+    def test_cholesky_inv_metal(self):
+        a = mx.array([[[4, 1], [1, 3]], [[2, -1], [-1, 2]]], mx.float32)
+        with mx.stream(mx.gpu), mx.config.scoped_update(MLX_ENABLE_TF32=1):
+            for x in (a[0], a, mx.zeros((2, 0, 0))):
+                expected = np.linalg.inv(np.asarray(x))
+                L = mx.linalg.cholesky(x)
+                for upper, factor in ((False, L), (True, L.swapaxes(-1, -2))):
+                    out = mx.linalg.cholesky_inv(factor, upper=upper)
+                    assert_allclose(out, expected, atol=1e-6)
 
     def test_cross_product(self):
         a = mx.array([1.0, 2.0, 3.0])
@@ -1100,6 +1233,121 @@ class TestLinalg(mlx_tests.MLXTestCase):
         U = mx.triu(LU)
         self.assertTrue(mx.allclose(L @ U, a[perm, :]))
 
+    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
+    def test_lu_metal(self):
+        mx.random.seed(7)
+        # A tied pivot, two row swaps and a zero pivot.
+        a = mx.array([[0.0, 0.0, 0.0], [2.0, 0.0, 3.0], [-2.0, 1.0, 0.0]])
+        lu, pivots = mx.linalg.lu_factor(a, stream=mx.gpu)
+        np.testing.assert_array_equal(pivots, [1, 2, 2])
+        np.testing.assert_array_equal(lu, mx.linalg.lu_factor(a, stream=mx.cpu)[0])
+        _, pivots = mx.linalg.lu_factor(mx.full((33, 3), float("nan")), stream=mx.gpu)
+        np.testing.assert_array_equal(pivots, np.arange(3))
+
+        # A NaN below a zero pivot must propagate through the row update.
+        for m in (2, 1025):
+            singular = np.ones((m, 2), dtype=np.float32)
+            singular[:, 0] = 0
+            singular[-1, 0] = np.nan
+            lu, _ = mx.linalg.lu_factor(mx.array(singular), stream=mx.gpu)
+            self.assertTrue(mx.all(mx.isnan(lu[-1])))
+
+        def check(a):
+            with self.subTest(shape=a.shape):
+                p, L, U = mx.linalg.lu(a, stream=mx.gpu)
+                rows = np.take_along_axis(np.asarray(L), np.asarray(p)[..., None], -2)
+                k = min(a.shape[-2:])
+                atol = max(1e-5, k * np.finfo(np.float32).eps)
+                assert_allclose(rows.astype(np.float64) @ np.asarray(U), a, atol=atol)
+
+        check(a)
+        for shape in [
+            (16, 16),
+            (33, 65),
+            (2, 67, 63),
+            (256, 256),
+            (512, 512),
+            (1024, 1024),
+            (1025, 35),
+            (35, 1025),
+            (0, 3, 3),
+            (0, 4),
+        ]:
+            check(mx.random.normal(shape))
+        view = mx.random.normal((2, 65, 70))[:, :, ::2].swapaxes(-1, -2)
+        check(mx.broadcast_to(view, (3,) + view.shape))
+        p, _, _ = mx.linalg.lu(mx.zeros((2, 4, 0)), stream=mx.gpu)
+        np.testing.assert_array_equal(p, np.tile(np.arange(4), (2, 1)))
+
+    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
+    def test_lu_factor_metal_scaling(self):
+        # Swapping the last row into the first position must leave L unscaled.
+        for m in (2, 1025):
+            for x, y in [(2.0**-140, 2.0**127), (2.0**127, 2.0**-140)]:
+                a = np.zeros((m, 2), dtype=np.float32)
+                a[0, 0] = x / 2
+                a[-1] = [x, y]
+                lu, pivots = mx.linalg.lu_factor(mx.array(a), stream=mx.gpu)
+                np.testing.assert_array_equal(pivots, [m - 1, m - 1])
+                expected = np.zeros_like(a)
+                expected[0] = [x, y]
+                expected[1] = [0.5, -y / 2]
+                np.testing.assert_array_equal(lu, expected)
+
+        # A large entry must not erase a tiny pivot in the same column.
+        limits = np.finfo(np.float32)
+        for m in (3, 1025):
+            a = np.zeros((m, 3), dtype=np.float32)
+            a[:3] = [[1, limits.max, 0], [0, 0, 1], [0, limits.tiny, 0]]
+            lu, pivots = mx.linalg.lu_factor(mx.array(a), stream=mx.gpu)
+            np.testing.assert_array_equal(pivots, [0, 2, 2])
+            np.testing.assert_array_equal(lu[:3], a[[0, 2, 1]])
+
+        # The last pivot is subnormal even though all inputs are normal.
+        t = 2.0**-126
+        a = mx.array([[1, 0, 2.0**104], [0, 1, t], [0, 1, 1.25 * t], [0, 1, 1.5 * t]])
+        lu, pivots = mx.linalg.lu_factor(a, stream=mx.gpu)
+        self.assertEqual(pivots[2].item(), 3)
+        self.assertEqual(lu[2, 2].item(), t / 2)
+
+        # The product overflows, but the trailing update h - h - h is finite.
+        h = 2.0**127
+        for m in (17, 1025):
+            a = np.eye(m, 17, dtype=np.float32)
+            a[16, :2] = 1
+            a[[0, 1, 16], 16] = h
+            a[2, 16] = limits.tiny
+            lu, _ = mx.linalg.lu_factor(mx.array(a), stream=mx.gpu)
+            self.assertEqual(lu[2, 16].item(), limits.tiny)
+            self.assertEqual(lu[16, 16].item(), -h)
+
+        # The last column of a Wilkinson matrix doubles at each step.
+        for n, exponent in [(130, -65), (260, -149)]:
+            a = np.eye(n, dtype=np.float32) - np.tri(n, k=-1, dtype=np.float32)
+            a[:, -1] = 2.0**exponent
+            lu, _ = mx.linalg.lu_factor(mx.array(a), stream=mx.gpu)
+            np.testing.assert_array_equal(lu[:, -1], np.exp2(np.arange(n) + exponent))
+
+        # A growing column can still need a tiny pivot in a later panel.
+        n = 160
+        for m in (n, 1025):
+            a = np.eye(m, n, dtype=np.float32)
+            a[: n - 3] -= np.tri(n - 3, n, k=-1, dtype=np.float32)
+            a[: n - 3, -1] = 2.0**-65
+            a[n - 3 : n, -1] = limits.tiny
+            a[n - 1, -3:-1] = [0.5, -0.5]
+            lu, _ = mx.linalg.lu_factor(mx.array(a), stream=mx.gpu)
+            self.assertEqual(lu[n - 1, -1].item(), limits.tiny)
+
+    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
+    def test_lu_factor_vjp_metal(self):
+        # At the identity, the packed LU gradient equals the input cotangent.
+        with mx.stream(mx.gpu), mx.config.scoped_update(MLX_ENABLE_TF32=1):
+            for m, n in [(2, 2), (2, 4), (4, 2)]:
+                w = mx.full((m, n), 1.0 + 2**-12)
+                grad = mx.grad(lambda a: (mx.linalg.lu_factor(a)[0] * w).sum())
+                np.testing.assert_array_equal(grad(mx.eye(m, n)), w)
+
     def test_lu_factor_vjp(self):
         def fun(a, c):
             return (c * mx.linalg.lu_factor(a)[0]).sum()
@@ -1194,6 +1442,17 @@ class TestLinalg(mlx_tests.MLXTestCase):
         expected = np.linalg.solve(a, b)
         self.assertTrue(np.allclose(result, expected, rtol=1e-5, atol=1e-5))
 
+    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
+    def test_solve_metal(self):
+        with mx.stream(mx.gpu), mx.config.scoped_update(MLX_ENABLE_TF32=1):
+            # Shift the rows so the permutation differs from its inverse.
+            a = 4 * mx.eye(64) + mx.eye(64, k=-1) + mx.eye(64, k=1)
+            a = mx.roll(a, 1, axis=0)
+            b = mx.eye(64)
+            for lhs, rhs in [(a, b[0]), (a.T, b), (mx.stack([a, a.T]), b[None])]:
+                out = mx.linalg.solve(lhs, rhs)
+                assert_allclose(out, np.linalg.solve(lhs, rhs), atol=1e-6)
+
     def test_solve_triangular(self):
         # Test lower triangular matrix
         a = mx.array([[4.0, 0.0, 0.0], [2.0, 3.0, 0.0], [1.0, -2.0, 5.0]])
@@ -1218,6 +1477,15 @@ class TestLinalg(mlx_tests.MLXTestCase):
         result = mx.linalg.solve_triangular(a, b, upper=True, stream=mx.cpu)
         expected = np.linalg.solve(a, b)
         self.assertTrue(np.allclose(result, expected))
+
+    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
+    def test_solve_triangular_metal(self):
+        with mx.stream(mx.gpu), mx.config.scoped_update(MLX_ENABLE_TF32=1):
+            a = 3 * mx.eye(64) + mx.eye(64, k=-1)
+            for upper, tri in [(False, a), (True, a.T)]:
+                for b in [mx.ones(64), mx.ones((2, 64, 64))]:
+                    out = mx.linalg.solve_triangular(tri, b, upper=upper)
+                    assert_allclose(out, np.linalg.solve(tri, b), atol=1e-6)
 
     def test_det(self):
         # 1x1 fast path
@@ -1460,6 +1728,23 @@ class TestLinalg(mlx_tests.MLXTestCase):
         # Error: complex unsupported (LU path)
         with self.assertRaises(ValueError):
             mx.linalg.slogdet(mx.eye(4).astype(mx.complex64), stream=mx.cpu)
+
+    @unittest.skipUnless(mx.metal.is_available(), "requires Metal")
+    def test_det_slogdet_metal(self):
+        rng = np.random.default_rng(42)
+        with mx.stream(mx.gpu):
+            for n in (0, 1, 2, 3, 4, 17):
+                with self.subTest(n=n):
+                    a = rng.standard_normal((3, n, n), dtype=np.float32)
+                    a[0] = 0
+                    x = mx.array(a).swapaxes(-1, -2)
+                    x = mx.broadcast_to(x, (2,) + x.shape)
+                    ref = np.asarray(x)
+                    assert_allclose(mx.linalg.det(x), np.linalg.det(ref), rtol=1e-5)
+                    sign, logabs = mx.linalg.slogdet(x)
+                    sign_np, logabs_np = np.linalg.slogdet(ref)
+                    np.testing.assert_array_equal(sign, sign_np)
+                    assert_allclose(logabs, logabs_np, atol=1e-5)
 
     def test_diagonal(self):
         a = mx.arange(24).reshape(2, 3, 4)

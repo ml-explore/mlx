@@ -1736,6 +1736,21 @@ class TestLayers(mlx_tests.MLXTestCase):
         self.assertEqual(out.shape, (1, 1, 1))
         self.assertTrue(np.allclose(out, x_1d[:, :1, :]))
 
+    def test_max_pool_padding_without_inf(self):
+        # Integers and booleans have no -inf, but the padding must never win
+        pool = nn.MaxPool1d(kernel_size=2, stride=2, padding=1)
+        x = mx.array([-5, -3, -4, -6]).reshape(1, 4, 1)
+        expected = mx.array([-5, -3, -6]).reshape(1, 3, 1)
+        for dtype in [mx.int8, mx.int16, mx.int32, mx.int64]:
+            with self.subTest(dtype=dtype):
+                out = pool(x.astype(dtype))
+                self.assertEqual(out.dtype, dtype)
+                self.assertTrue(mx.array_equal(out, expected))
+
+        x = mx.array([False, True, False, False]).reshape(1, 4, 1)
+        expected = mx.array([False, True, False]).reshape(1, 3, 1)
+        self.assertTrue(mx.array_equal(pool(x), expected))
+
     def test_pooling(self):
         # Test 1d pooling
         x = mx.array(
@@ -2240,6 +2255,17 @@ class TestLayers(mlx_tests.MLXTestCase):
 
         with self.assertRaises(ValueError):
             nn.RNN(5, 12, nonlinearity="tanh")
+
+        # nn.ReLU() gives the same result as nn.relu
+        for nl, ref_nl in [
+            (None, nn.tanh),
+            (nn.Tanh(), nn.tanh),
+            (nn.ReLU(), nn.relu),
+        ]:
+            rnn = nn.RNN(5, 12, nonlinearity=nl)
+            expected = nn.RNN(5, 12, nonlinearity=ref_nl)
+            rnn.update(expected.parameters())
+            self.assertTrue(mx.allclose(rnn(inp), expected(inp)))
 
         inp = mx.random.normal((44, 5))
         h_out = layer(inp)
