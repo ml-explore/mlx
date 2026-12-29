@@ -741,7 +741,7 @@ class TestExportImport(mlx_tests.MLXTestCase):
 
         header = "struct ScaleBias { float scale; float bias; };\n"
         source = """
-            auto* scratch = reinterpret_cast<threadgroup float*>(
+            threadgroup float* scratch = reinterpret_cast<threadgroup float*>(
                 threadgroup_memory);
             uint lid = thread_position_in_threadgroup.x;
             scratch[lid] = a[lid] * p->scale + p->bias;
@@ -759,10 +759,10 @@ class TestExportImport(mlx_tests.MLXTestCase):
             shared_memory=32 * 4,
         )
 
-        def call(a):
+        def call(a, bias=-0.5):
             return kernel(
                 inputs=[a],
-                structs=[struct.pack("@ff", 3.0, -0.5)],
+                structs=[struct.pack("@ff", 3.0, bias)],
                 grid=(32, 1, 1),
                 threadgroup=(32, 1, 1),
                 output_shapes=[a.shape],
@@ -771,6 +771,15 @@ class TestExportImport(mlx_tests.MLXTestCase):
             )[0]
 
         a = mx.arange(32, dtype=mx.float32)
+        for bias in (-0.5, 2.0):
+            nodes = []
+            mx.export_function(nodes.append, lambda x: call(x, bias), a)
+            (node,) = [n for n in nodes if n.get("name") == "CustomKernel"]
+            args = node["arguments"]
+            self.assertIsInstance(args[0], str)
+            self.assertIsInstance(args[1], str)
+            self.assertEqual(args[-1], [struct.pack("@ff", 3.0, bias)])
+
         path = os.path.join(self.test_dir, "metal_kernel_structs.mlxfn")
         mx.export_function(path, call, a)
         self.assertTrue(os.path.exists(path))
