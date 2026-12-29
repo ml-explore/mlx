@@ -2256,6 +2256,17 @@ class TestLayers(mlx_tests.MLXTestCase):
         with self.assertRaises(ValueError):
             nn.RNN(5, 12, nonlinearity="tanh")
 
+        # nn.ReLU() gives the same result as nn.relu
+        for nl, ref_nl in [
+            (None, nn.tanh),
+            (nn.Tanh(), nn.tanh),
+            (nn.ReLU(), nn.relu),
+        ]:
+            rnn = nn.RNN(5, 12, nonlinearity=nl)
+            expected = nn.RNN(5, 12, nonlinearity=ref_nl)
+            rnn.update(expected.parameters())
+            self.assertTrue(mx.allclose(rnn(inp), expected(inp)))
+
         inp = mx.random.normal((44, 5))
         h_out = layer(inp)
         self.assertEqual(h_out.shape, (44, 12))
