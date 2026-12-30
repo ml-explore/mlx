@@ -126,8 +126,12 @@ class MLX_API CommandEncoder {
   }
 
  private:
-  cudaGraphNode_t add_kernel_node_raw(const cudaKernelNodeParams& params);
-  CUgraphNode add_kernel_node_raw(const CUDA_KERNEL_NODE_PARAMS& params);
+  cudaGraphNode_t add_kernel_node_raw(
+      const cudaKernelNodeParams& params,
+      std::string key = "K");
+  CUgraphNode add_kernel_node_raw(
+      const CUDA_KERNEL_NODE_PARAMS& params,
+      std::string key = "K");
 
   struct GraphNode {
     cudaGraphNode_t node;
