@@ -2105,6 +2105,22 @@ class TestArray(mlx_tests.MLXTestCase):
         b_mx = a_mx[::-1, ::-3, ::-2]
         self.assertTrue(np.array_equal(b_np, b_mx))
 
+    def test_slice_zero_step(self):
+        # A slice step of 0 is invalid. NumPy raises, and mx.arange also
+        # rejects a zero step. Returning an empty array hides the error.
+        a_mx = mx.arange(5)
+        with self.assertRaises(ValueError):
+            a_mx[::0]
+        with self.assertRaises(ValueError):
+            a_mx[1:4:0]
+        with self.assertRaises(ValueError):
+            mx.arange(6).reshape(2, 3)[:, ::0]
+
+        b_mx = mx.arange(5)
+        with self.assertRaises(ValueError):
+            b_mx[::0] = 9
+        self.assertTrue(np.array_equal(np.arange(5), b_mx))
+
     def test_slice_bounds_with_array_index(self):
         # Out-of-range slice bounds must be clamped the same way NumPy clamps
         # them when the slice is combined with an array index.
