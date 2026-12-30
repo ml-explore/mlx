@@ -30,15 +30,6 @@ void tree_visit_update(
 void tree_fill(nb::object& tree, const std::vector<mx::array>& values);
 
 /**
- * Replace all the arrays from the src values with the dst values in the
- * tree.
- */
-void tree_replace(
-    nb::object& tree,
-    const std::vector<mx::array>& src,
-    const std::vector<mx::array>& dst);
-
-/**
  * Flatten a tree into a vector of arrays. If strict is true, then the
  * function will throw if the tree contains a leaf which is not an array.
  */
