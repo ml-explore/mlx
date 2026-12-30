@@ -12,26 +12,35 @@ namespace mlx::core::detail {
 // Helper like below but only merges the two provided arrays. If the src has
 // siblings then these won't be merged to the dst.
 void merge_one(array& dst, array& src, ParentsMap& parents_map) {
-  auto src_parents = parents_map.find(src.id());
-  if (src_parents == parents_map.end()) {
-    return;
-  }
-  auto& pairs = parents_map[dst.id()];
-  for (auto& parent : src_parents->second) {
-    parent.first.inputs()[parent.second] = dst;
-    pairs.push_back(parent);
+  if (auto src_parents = parents_map.find(src.id());
+      src_parents != parents_map.end()) {
+    auto parents = std::move(src_parents->second);
+    // Remove the source from the map to avoid fusing with it again
+    parents_map.erase(src_parents);
+    if (!parents.empty()) {
+      auto& pairs = parents_map[dst.id()];
+      for (auto& parent : parents) {
+        parent.first.inputs()[parent.second] = dst;
+        pairs.push_back(std::move(parent));
+      }
+    }
   }
 
   // If src is a parent of dst, remove it from dst's parents
-  for (auto it = pairs.begin(); it != pairs.end();) {
-    if (it->first.id() == src.id()) {
-      it = pairs.erase(it);
-    } else {
-      it++;
+  if (auto dst_parents = parents_map.find(dst.id());
+      dst_parents != parents_map.end()) {
+    auto& pairs = dst_parents->second;
+    for (auto it = pairs.begin(); it != pairs.end();) {
+      if (it->first.id() == src.id()) {
+        it = pairs.erase(it);
+      } else {
+        it++;
+      }
+    }
+    if (pairs.empty()) {
+      parents_map.erase(dst_parents);
     }
   }
-  // Remove the source from the map to avoid fusing with it again
-  parents_map.erase(src_parents);
 }
 
 // Helper that merges two arrays in the graph by setting the parents of the
