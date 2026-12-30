@@ -3701,6 +3701,19 @@ TEST_CASE("test quantize dequantize") {
   }
 }
 
+TEST_CASE("test quantized matmul with a strided batch") {
+  // Large enough to split the inner dimension
+  auto res = quantize(random::normal({2048, 64}), 64, 4);
+  auto w = dequantize(res[0], res[1], res[2], 64, 4);
+
+  for (auto rows : {1, 2, 5}) {
+    auto x = random::normal({6, rows, 2048});
+    x = slice(x, {0, 0, 0}, x.shape(), {2, 1, 1});
+    auto out = quantized_matmul(x, res[0], res[1], res[2], false, 64, 4);
+    CHECK(allclose(out, matmul(x, w), 1e-3, 1e-2).item<bool>());
+  }
+}
+
 TEST_CASE("test repeat") {
   auto data = array({13, 3, 16, 6, 14, 4, 15, 5, 11, 1, 12, 2}, {3, 2, 2});
   auto repeat_axis_0 = repeat(data, 2, 0);

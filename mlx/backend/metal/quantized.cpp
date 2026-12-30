@@ -835,6 +835,11 @@ void qvm_splitk(
 
   // When weights are 2D, collapse leading batch dimensions of x and out into M
   // so the kernel and reduction operate on standard 2D matrices.
+  if (w.ndim() == 2) {
+    x = ensure_row_contiguous(x, d, s);
+    M *= B;
+    B = 1;
+  }
   if (B == 1 && x.ndim() != 2) {
     x = reshape_in_eval(x, {M, K}, s);
   }
