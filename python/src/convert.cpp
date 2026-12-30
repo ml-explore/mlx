@@ -131,6 +131,15 @@ size_t strided_storage_size(
   return storage_size;
 }
 
+bool has_negative_strides(const nb::ndarray<nb::ro>& nd_array) {
+  for (int i = 0; i < nd_array.ndim(); i++) {
+    if (nd_array.stride(i) < 0) {
+      return true;
+    }
+  }
+  return false;
+}
+
 auto get_strided_layout(
     const nb::ndarray<nb::ro>& nd_array,
     const mx::Shape& shape) {
@@ -229,6 +238,41 @@ mx::array cpu_nd_array_to_mlx(
   return out;
 }
 
+// Copy a CPU array with any strides into a row-contiguous mlx array.
+template <typename SrcT>
+mx::array cpu_nd_array_to_mlx_contiguous(
+    const nb::ndarray<nb::ro>& nd_array,
+    const mx::Shape& shape,
+    mx::Dtype dst_dtype) {
+  auto out = mx::array(shape, dst_dtype, nullptr, {});
+  out.set_data(mx::allocator::malloc(out.nbytes()));
+  if (out.size() > 0) {
+    dispatch_all_types(dst_dtype, [&](auto type_tag) {
+      using DstT = MLX_GET_TYPE(type_tag);
+      auto src = static_cast<const SrcT*>(nd_array.data());
+      auto dst = out.data<DstT>();
+      auto strides = get_strides(nd_array);
+      mx::Shape pos(shape.size(), 0);
+      int64_t loc = 0;
+      for (size_t i = 0; i < out.size(); i++) {
+        dst[i] = src[loc];
+        // Move to the next element in row-major order.
+        for (int d = shape.size() - 1; d >= 0; d--) {
+          loc += strides[d];
+          if (++pos[d] < shape[d]) {
+            break;
+          }
+          loc -= strides[d] * shape[d];
+          pos[d] = 0;
+        }
+      }
+    });
+    mx::allocator::move_to_device_memory(out.buffer());
+  }
+  out.set_status(mx::array::Status::available);
+  return out;
+}
+
 // Try to adopt a CPU host buffer as an mlx array without copying. On unified
 // memory the host pointer is GPU-addressable, so we wrap it directly via the
 // allocator instead of copying. The bytes are reinterpreted rather than
@@ -320,7 +364,8 @@ mx::array nd_array_to_mlx(
     nb::ndarray<nb::ro> nd_array,
     std::optional<mx::Dtype> requested_dtype,
     std::optional<nb::dlpack::dtype> src_dlpack_dtype_override,
-    std::optional<bool> copy) {
+    std::optional<bool> copy,
+    bool copy_negative_strides) {
   auto src_dlpack_dtype = src_dlpack_dtype_override.value_or(nd_array.dtype());
   auto src_mlx_dtype = mlx_dtype_from_dlpack(
       src_dlpack_dtype, "[convert] Cannot convert array to mlx.");
@@ -339,6 +384,15 @@ mx::array nd_array_to_mlx(
   switch (device_type) {
     case nb::device::cpu::value: {
       auto shape = get_shape(nd_array);
+      if (copy_negative_strides && !no_copy && has_negative_strides(nd_array)) {
+        return dispatch_dlpack_dtype(
+            src_dlpack_dtype,
+            [&]<typename T>(mx::Dtype) {
+              return cpu_nd_array_to_mlx_contiguous<T>(
+                  nd_array, shape, dst_dtype);
+            },
+            "[convert] Cannot convert array to mlx.");
+      }
       // For copy=None (try to share) and copy=False (must share), attempt a
       // zero-copy adoption of the host buffer first. A copy is passed by value
       // so the source is preserved for the fallback below.
@@ -788,7 +842,8 @@ mx::array create_array(
     } else {
       nd = nb::cast<ContigArray>(v);
     }
-    return nd_array_to_mlx(nd, t, nb_dtype, copy);
+    return nd_array_to_mlx(
+        nd, t, nb_dtype, copy, /* copy_negative_strides = */ true);
   }
 
   if (copy.has_value() && copy.value() == false) {

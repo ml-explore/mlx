@@ -994,6 +994,17 @@ class TestArray(mlx_tests.MLXTestCase):
         self.assertEqual(x.shape, (3,))
         self.assertEqual(x.tolist(), cvals)
 
+        # Arrays with negative strides are copied
+        a = np.arange(12, dtype=np.int32).reshape(3, 4)
+        for b in [a[::-1], a[:, ::-1], a[::-2, ::-1], np.flip(a), a.T[::-1]]:
+            self.assertEqual(mx.array(b).tolist(), b.tolist())
+            self.assertEqual(mx.asarray(b).tolist(), b.tolist())
+        b = np.arange(5.0)[::-1]
+        self.assertEqual(mx.array(b).tolist(), b.tolist())
+        self.assertEqual((mx.ones(5) + b).tolist(), (1 + b).tolist())
+        with self.assertRaises(ValueError):
+            mx.asarray(a[::-1], copy=False)
+
     def test_array_np_dtype_conversion(self):
         dtypes_list = [
             (mx.bool_, np.bool_),
