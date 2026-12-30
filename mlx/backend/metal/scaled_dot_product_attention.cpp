@@ -1381,14 +1381,33 @@ array vjp_row_slice(const array& x, int t0, int len) {
 // Block sizes for the score tile. The best results are usually for 1024x1024 so
 // I set those as default. This probably depends on the hardware so it may need
 // to be tuned in the future.
-std::pair<int, int>
-sdpa_vjp_blocks(int B, int H, int qL, int kL, Dtype ctype, int window) {
+std::pair<int, int> sdpa_vjp_blocks(
+    int B,
+    int H,
+    int qL,
+    int kL,
+    Dtype ctype,
+    bool causal,
+    int window) {
   int default_block = 1024;
   // With a window, tiles of about half the window let more tiles be skipped.
   if (window > 0) {
     default_block = 256;
     while (default_block < 1024 && default_block * 2 <= window / 2) {
       default_block *= 2;
+    }
+  }
+  // With a causal mask, tiles of about a quarter of the length let more tiles
+  // be skipped, as long as every tile is enough work for all the GPU cores.
+  if (causal && qL == kL) {
+    int cores = metal::gpu_core_count();
+    int64_t min_size = int64_t(cores > 0 ? cores : 16) << 15;
+    int block = 256;
+    while (block * 8 <= qL || int64_t(B) * H * block * block < min_size) {
+      block *= 2;
+    }
+    if (block * 2 <= qL) {
+      default_block = std::min(default_block, block);
     }
   }
 
@@ -1441,7 +1460,7 @@ void sdpa_vjp_blocked(
   // nonzero whenever the queries are a suffix of the keys.
   const int diag_off = kL - qL;
 
-  auto [BQ, BK] = sdpa_vjp_blocks(B, H, qL, kL, q.dtype(), window);
+  auto [BQ, BK] = sdpa_vjp_blocks(B, H, qL, kL, q.dtype(), causal, window);
 
   Dtype ctype = q.dtype();
   Dtype gtype = ctype;
