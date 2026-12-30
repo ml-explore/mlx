@@ -58,11 +58,30 @@ inline auto winograd_padded_size(const MLXConvParams<2>& conv_params) {
   return std::make_tuple(padded_h, padded_w);
 }
 
-// Return how many rows to compute per each step.
+// Limit of tiles per step. A large input needs several times its size as
+// scratch space when done at once, and the gemm is just as fast with this many
+// tiles.
+constexpr int winograd_max_tiles = 2048;
+
+// Return how many rows of winograd tiles to compute per each step.
+inline int winograd_row_step(const MLXConvParams<2>& conv_params) {
+  int tiles_h = ceildiv(conv_params.oS[0], 6);
+  int tiles_w = ceildiv(conv_params.oS[1], 6);
+  int rows = config::get("MLX_CONV_WINOGRAD_TILE_ROWS", 0);
+  if (rows <= 0) {
+    rows = std::max(winograd_max_tiles / tiles_w, 1);
+    // Make the steps even, a short last one would be slow.
+    rows = ceildiv(tiles_h, ceildiv(tiles_h, rows));
+  }
+  return std::min(rows, tiles_h);
+}
+
+// Return how many images to compute per each step, 0 if not even one fits.
 inline int winograd_batch_step(
     metal::Device& d,
     const array& in,
-    const MLXConvParams<2>& conv_params) {
+    const MLXConvParams<2>& conv_params,
+    int row_step) {
   int total_n = conv_params.N;
 
   size_t itemsize = in.itemsize();
@@ -89,7 +108,17 @@ inline int winograd_batch_step(
   size_t used = io_bytes + filt_bytes;
   size_t budget = limit > used ? limit - used : 0;
 
-  // How many rows to use per step to avoid running over limit.
+  // Images done in rows of tiles go one at a time.
+  if (row_step < ceildiv(conv_params.oS[0], 6)) {
+    size_t tiles =
+        static_cast<size_t>(row_step) * ceildiv(conv_params.oS[1], 6);
+    size_t bytes = itemsize *
+        ((6 * static_cast<size_t>(row_step) + 2) * padded_w * conv_params.C +
+         8 * 8 * tiles * (conv_params.C + conv_params.O));
+    return bytes <= budget ? 1 : 0;
+  }
+
+  // How many images to use per step to avoid running over limit.
   size_t bytes_per_n =
       static_cast<size_t>(padded_h) * padded_w * conv_params.C * itemsize +
       static_cast<size_t>(8 * 8) * tiles_per_n *
@@ -106,7 +135,11 @@ inline int winograd_batch_step(
   if ((safe_n < total_n) && (safe_n * tiles_per_n < min_rows_per_tile)) {
     return 0;
   }
-  return safe_n;
+
+  // Limit the tiles of the whole step, with even steps as for the rows.
+  int step_n = std::max(winograd_max_tiles / tiles_per_n, 1);
+  step_n = ceildiv(total_n, ceildiv(total_n, step_n));
+  return std::min(step_n, safe_n);
 }
 
 template <int N>
@@ -1081,14 +1114,16 @@ void winograd_conv_2D_gpu(
     array& out,
     const MLXConvParams<2>& conv_params,
     std::vector<array>& copies_w,
-    int n_step) {
+    int n_step,
+    int row_step) {
   int O_c = conv_params.O;
   int C_c = conv_params.C;
-  auto [padded_h, padded_w] = winograd_padded_size(conv_params);
+  int padded_h = 6 * row_step + 2;
+  int padded_w = std::get<1>(winograd_padded_size(conv_params));
 
   int N_tiles_h = ceildiv(conv_params.oS[0], 6);
   int N_tiles_w = ceildiv(conv_params.oS[1], 6);
-  int tiles_per_n = N_tiles_h * N_tiles_w;
+  int tiles_per_step = row_step * N_tiles_w;
   auto& compute_encoder = metal::get_command_encoder(s);
 
   // Do filter transform.
@@ -1123,12 +1158,12 @@ void winograd_conv_2D_gpu(
     compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
   }
 
-  // Scratch space reused by every batch tile.
-  array inp_wg({8 * 8, n_step * tiles_per_n, C_c}, in.dtype(), nullptr, {});
+  // Scratch space reused by every step.
+  array inp_wg({8 * 8, n_step * tiles_per_step, C_c}, in.dtype(), nullptr, {});
   inp_wg.set_data(compute_encoder.malloc(inp_wg.nbytes()));
   copies_w.push_back(inp_wg);
 
-  array out_wg({8 * 8, n_step * tiles_per_n, O_c}, in.dtype(), nullptr, {});
+  array out_wg({8 * 8, n_step * tiles_per_step, O_c}, in.dtype(), nullptr, {});
   out_wg.set_data(compute_encoder.malloc(out_wg.nbytes()));
   copies_w.push_back(out_wg);
 
@@ -1140,18 +1175,34 @@ void winograd_conv_2D_gpu(
   fill_gpu(zero_arr, in_padded, s);
   copies_w.push_back(zero_arr);
 
-  int64_t pad_offset =
-      static_cast<int64_t>(conv_params.pad[0]) * in_padded.strides()[1] +
-      static_cast<int64_t>(conv_params.pad[1]) * in_padded.strides()[2];
+  int row_steps = ceildiv(N_tiles_h, row_step);
+  int steps = ceildiv(conv_params.N, n_step) * row_steps;
 
-  // Loop over all rows.
-  for (int n_offset = 0; n_offset < conv_params.N; n_offset += n_step) {
+  // Loop over the batch and, within an image, over rows of winograd tiles.
+  for (int step = 0; step < steps; step++) {
+    int n_offset = step / row_steps * n_step;
+    int row_offset = step % row_steps * row_step;
     int tile_n = std::min(n_step, conv_params.N - n_offset);
-    int N_tiles = tile_n * tiles_per_n;
+    int tile_rows = std::min(row_step, N_tiles_h - row_offset);
+    int N_tiles = tile_n * tile_rows * N_tiles_w;
+
+    // Input rows read by this step. Neighboring steps overlap by two rows, and
+    // rows outside of the image are padding.
+    int row_begin = 6 * row_offset - conv_params.pad[0];
+    int row_end = row_begin + 6 * tile_rows + 2;
+    int in_begin = std::max(row_begin, 0);
+    int in_end = std::max(std::min(row_end, conv_params.iS[0]), in_begin);
+    int out_rows = std::min(6 * tile_rows, conv_params.oS[0] - 6 * row_offset);
+
+    // Padding rows may still hold the input of the previous step.
+    if (row_steps > 1 && step > 0 &&
+        (in_begin > row_begin || in_end < row_end)) {
+      copy_gpu_inplace(zero_arr, in_padded, CopyType::Scalar, s);
+    }
 
     // Views for current step.
     array in_tile(
-        {tile_n, conv_params.iS[0], conv_params.iS[1], C_c},
+        {tile_n, in_end - in_begin, conv_params.iS[1], C_c},
         in.dtype(),
         nullptr,
         {});
@@ -1160,19 +1211,16 @@ void winograd_conv_2D_gpu(
         in.strides(),
         in.flags(),
         in_tile.size(),
-        n_offset * in.strides()[0]);
+        n_offset * in.strides()[0] + in_begin * in.strides()[1]);
 
     array out_tile(
-        {tile_n, conv_params.oS[0], conv_params.oS[1], O_c},
-        out.dtype(),
-        nullptr,
-        {});
+        {tile_n, out_rows, conv_params.oS[1], O_c}, out.dtype(), nullptr, {});
     out_tile.copy_shared_buffer(
         out,
         out.strides(),
         out.flags(),
         out_tile.size(),
-        n_offset * out.strides()[0]);
+        n_offset * out.strides()[0] + 6 * row_offset * out.strides()[1]);
 
     array in_padded_slice(in_tile.shape(), in_padded.dtype(), nullptr, {});
     in_padded_slice.copy_shared_buffer(
@@ -1180,11 +1228,14 @@ void winograd_conv_2D_gpu(
         in_padded.strides(),
         in_padded.flags(),
         in_padded_slice.size(),
-        pad_offset);
+        (in_begin - row_begin) * in_padded.strides()[1] +
+            conv_params.pad[1] * in_padded.strides()[2]);
 
     // Copy input values into the slice.
-    copy_gpu_inplace(in_tile, in_padded_slice, CopyType::GeneralGeneral, s);
-    copies_w.push_back(in_padded_slice);
+    if (in_tile.size() > 0) {
+      copy_gpu_inplace(in_tile, in_padded_slice, CopyType::GeneralGeneral, s);
+      copies_w.push_back(in_padded_slice);
+    }
 
     MLXConvParams<2> conv_params_updated{
         /* const int  N = */ tile_n,
@@ -1194,7 +1245,7 @@ void winograd_conv_2D_gpu(
         /* const int wS[NDIM] = */
         {static_cast<int>(wt.shape(1)), static_cast<int>(wt.shape(2))},
         /* const int oS[NDIM] = */
-        {static_cast<int>(out.shape(1)), static_cast<int>(out.shape(2))},
+        {out_rows, conv_params.oS[1]},
         /* const int str[NDIM] = */ {1, 1},
         /* const int pad[NDIM] = */ {0, 0},
         /* const int kdil[NDIM] = */ {1, 1},
@@ -1239,7 +1290,7 @@ void winograd_conv_2D_gpu(
       compute_encoder.set_bytes(conv_params_updated, 2);
 
       MTL::Size group_dims = MTL::Size(32, wn, wm);
-      MTL::Size grid_dims = MTL::Size(N_tiles_w, N_tiles_h, tile_n);
+      MTL::Size grid_dims = MTL::Size(N_tiles_w, tile_rows, tile_n);
 
       compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
     }
@@ -1302,7 +1353,7 @@ void winograd_conv_2D_gpu(
       compute_encoder.set_bytes(conv_params_updated, 2);
 
       MTL::Size group_dims = MTL::Size(32, wn, wm);
-      MTL::Size grid_dims = MTL::Size(N_tiles_w, N_tiles_h, tile_n);
+      MTL::Size grid_dims = MTL::Size(N_tiles_w, tile_rows, tile_n);
 
       compute_encoder.dispatch_threadgroups(grid_dims, group_dims);
     }
@@ -1478,9 +1529,11 @@ void dispatch_conv_2D_gpu(
       conv_params.C % 32 == 0 && conv_params.O % 32 == 0 && inp_large &&
       channels_large && config::get("MLX_CONV_WINOGRAD", 1)) {
     // Only use winograd conv when having enough memory.
-    if (int n_step = winograd_batch_step(d, in, conv_params); n_step > 0) {
+    int row_step = winograd_row_step(conv_params);
+    if (int n_step = winograd_batch_step(d, in, conv_params, row_step);
+        n_step > 0) {
       return winograd_conv_2D_gpu(
-          s, d, in, wt, out, conv_params, copies, n_step);
+          s, d, in, wt, out, conv_params, copies, n_step, row_step);
     }
   }
 

@@ -1660,6 +1660,104 @@ class TestConv(mlx_tests.MLXTestCase):
                 self.assertTrue(np.allclose(capped, cpu_ref, atol=1e-3))
 
     @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
+    def test_conv2d_winograd_row_tiling(self):
+        # Use envs to test tiling without allocating large buffers.
+        rows_key = "MLX_CONV_WINOGRAD_TILE_ROWS"
+        ws_key = "MLX_CONV_WINOGRAD_WORKING_SET"
+        whole = 1 << 20
+
+        def run(x, w, padding, env):
+            # A recycled buffer could still hold the expected output.
+            mx.clear_cache()
+            with mx.config.scoped_update(**env):
+                y = mx.conv_general(x, w, padding=padding)
+                mx.eval(y)
+                return np.array(y)
+
+        def inputs(in_shape, OC):
+            np.random.seed(0)
+            x = np.random.normal(size=in_shape).astype(np.float32)
+            # Small weights keep the output near unit scale.
+            w = np.random.normal(size=(OC, 3, 3, in_shape[-1])) * 0.05
+            return mx.array(x), mx.array(w.astype(np.float32))
+
+        # The heights leave a short final tile row, a short final step, or both.
+        for in_shape, OC in (((1, 70, 68, 64), 192), ((3, 131, 40, 128), 128)):
+            x, w = inputs(in_shape, OC)
+            for padding in (
+                ([1, 1], [1, 1]),
+                ([0, 0], [0, 2]),
+                ([2, 1], [0, 0]),
+                # Steps that read nothing but padding.
+                ([14, 3], [20, 5]),
+            ):
+                untiled = run(x, w, padding, {rows_key: whole})
+                cpu_ref = mx.conv_general(x, w, padding=padding, stream=mx.cpu)
+                self.assertTrue(np.allclose(untiled, cpu_ref, atol=1e-3))
+                for rows in (1, 2, 5):
+                    with self.subTest(in_shape=in_shape, padding=padding, rows=rows):
+                        tiled = run(x, w, padding, {rows_key: rows})
+                        self.assertTrue(np.array_equal(untiled, tiled))
+
+        # Large enough to be tiled by default.
+        x, w = inputs((1, 300, 310, 32), 224)
+        untiled = run(x, w, 1, {rows_key: whole})
+        self.assertTrue(np.array_equal(untiled, run(x, w, 1, {})))
+
+        # A consumer op checks the output is fenced across command encoders.
+        b = mx.zeros((224,))
+        fused = mx.conv2d(x, w, padding=1) + b
+        self.assertTrue(np.allclose(untiled, fused, atol=1e-4))
+
+        # Budget for the inputs and a few rows, but not for the whole image:
+        # only tiling the rows keeps winograd, the implicit gemm fallback is
+        # never bit-identical.
+        used = (300 * 310 * (32 + 224) + 64 * 32 * 224) * 4
+        per_row = (8 * 314 * 32 + 64 * 52 * (32 + 224)) * 4
+        budget = int((used + 5 * per_row) / 0.75)
+        tiled = run(x, w, 1, {ws_key: budget, rows_key: 4})
+        self.assertTrue(np.array_equal(untiled, tiled))
+        fallback = run(x, w, 1, {ws_key: budget, rows_key: whole})
+        self.assertFalse(np.array_equal(untiled, fallback))
+        self.assertTrue(np.allclose(untiled, fallback, atol=1e-3))
+
+        # Too small for even one step of rows: must fall back.
+        fallback = run(x, w, 1, {ws_key: 1, rows_key: 4})
+        self.assertFalse(np.array_equal(untiled, fallback))
+        self.assertTrue(np.allclose(untiled, fallback, atol=1e-3))
+
+        # One row of 2049 tiles is over the limit, so each step takes one row.
+        x, w = inputs((1, 12, 12294, 32), 224)
+        untiled = run(x, w, 1, {rows_key: whole})
+        self.assertTrue(np.array_equal(untiled, run(x, w, 1, {})))
+
+    @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
+    def test_conv2d_winograd_batch_tiling_default(self):
+        # One image has 1156 tiles, so a step fits one image but not three.
+        np.random.seed(0)
+        x = mx.array(np.random.normal(size=(3, 200, 200, 32)).astype(np.float32))
+        w = np.random.normal(size=(224, 3, 3, 32)) * 0.05
+        w = mx.array(w.astype(np.float32))
+        mx.eval(x, w)
+
+        def run(env):
+            # A recycled buffer could still hold the expected output.
+            mx.clear_cache()
+            with mx.config.scoped_update(**env):
+                mx.synchronize()
+                mx.reset_peak_memory()
+                held = mx.get_active_memory()
+                y = mx.conv2d(x, w, padding=1)
+                mx.eval(y)
+                mx.synchronize()
+                return np.array(y), mx.get_peak_memory() - held - y.nbytes
+
+        untiled, untiled_scratch = run({"MLX_CONV_WINOGRAD_TILE_BATCH": 3})
+        tiled, tiled_scratch = run({})
+        self.assertTrue(np.array_equal(untiled, tiled))
+        self.assertLess(tiled_scratch, untiled_scratch / 2)
+
+    @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
     def test_conv2d_winograd_disable(self):
         # N * iH * iW >= 4096 selects Winograd only from a batch of 3.
         np.random.seed(0)
