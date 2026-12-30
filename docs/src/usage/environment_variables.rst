@@ -154,7 +154,15 @@ users. Their behavior may change as the implementation evolves.
 .. envvar:: MLX_MAX_MB_PER_BUFFER
 
    Override the approximate memory limit, in megabytes, for one Metal command
-   buffer or CUDA graph. The default depends on the device.
+   buffer or CUDA graph. The default depends on the device. On Metal it counts
+   the inputs of the operations, and is not used when
+   ``MLX_MAX_SIZE_PER_BUFFER`` is set.
+
+.. envvar:: MLX_MAX_SIZE_PER_BUFFER
+
+   Override the approximate limit, in megabytes, on the new memory that one
+   Metal command buffer allocates for outputs and temporaries. The default
+   depends on the device.
 
 .. envvar:: MLX_METAL_GPU_ARCH
 

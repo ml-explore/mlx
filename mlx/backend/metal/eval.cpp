@@ -52,6 +52,9 @@ void eval(array& arr, bool needs_fence) {
   for (auto& sib : arr.siblings()) {
     sib.set_status(array::Status::evaluated);
   }
+  for (auto& out : outputs) {
+    encoder.count_output_bytes(out, arr.inputs());
+  }
 
   // Accumulate input/sibling retention into the encoder so one completion
   // handler per commit retains all buffers for this command buffer (capacity

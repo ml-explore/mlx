@@ -189,6 +189,13 @@ inline int max_mb_per_buffer(int default_value) {
       config::MLX_MAX_MB_PER_BUFFER, "MLX_MAX_MB_PER_BUFFER", default_value);
 }
 
+inline int max_size_per_buffer(int default_value) {
+  return config::get_cached(
+      config::MLX_MAX_SIZE_PER_BUFFER,
+      "MLX_MAX_SIZE_PER_BUFFER",
+      default_value);
+}
+
 inline bool enable_tf32() {
   return config::get_cached(config::MLX_ENABLE_TF32, "MLX_ENABLE_TF32", 1);
 }
