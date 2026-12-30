@@ -1477,6 +1477,34 @@ class TestConv(mlx_tests.MLXTestCase):
                     flip=flip,
                 )
 
+        # Dilated filters and larger strides, including outputs narrower than
+        # the dilation.
+        for dtype in (mx.float32, mx.float16, mx.bfloat16):
+            for H, W, kh, kw, stride, padding, dilation in (
+                (16, 16, 5, 5, 1, 4, 2),
+                (17, 15, 3, 3, 2, 2, 2),
+                (15, 37, 3, 7, (1, 2), (1, 9), (1, 3)),
+                (33, 14, 7, 2, (2, 1), (6, 0), (3, 12)),
+                (9, 9, 3, 3, 1, 12, 12),
+                (33, 35, 3, 3, 4, 1, 1),
+                (30, 41, 7, 7, 4, 3, 1),
+                (31, 37, 5, 7, (4, 3), (4, 6), (2, 3)),
+                (12, 40, 1, 2, (3, 4), 0, (1, 2)),
+            ):
+                for flip in (False, True):
+                    x = mx.random.normal((2, H, W, 24)).astype(dtype)
+                    w = (0.2 * mx.random.normal((24, kh, kw, 1))).astype(dtype)
+                    self.__assert_gpu_matches_cpu(
+                        mx.conv_general,
+                        x,
+                        w,
+                        stride=stride,
+                        padding=padding,
+                        kernel_dilation=dilation,
+                        groups=24,
+                        flip=flip,
+                    )
+
         for dtype in (mx.float32, mx.float16):
             for N, H, W, C, k, stride, padding in shapes:
                 for flip in (False, True):
