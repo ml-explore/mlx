@@ -47,6 +47,16 @@ __device__ __forceinline__ void absmax_x2(T& out, const T& x1, const T& x2) {
   }
 }
 
+__device__ __forceinline__ float exp2f_rcp_f32(uint8_t biased_exp) {
+  if (biased_exp == 255) {
+    return __int_as_float(0x7fffffff);
+  }
+  if (biased_exp == 254) {
+    return __int_as_float(0x00400000);
+  }
+  return __int_as_float(static_cast<uint32_t>(254 - biased_exp) << 23);
+}
+
 __device__ __forceinline__ void copy_2d_to_shared(
     void* dst,
     const CUtensorMap* tensor_map,
@@ -193,7 +203,8 @@ __global__ void fp_quantize_rowwise(
       cutlass::float_e4m3_t>;
   auto s = ScaleType(scale_dec_b);
   uint8_t q_scale = s.storage;
-  float scale_enc_b = scale_enc / float(s);
+  float scale_enc_b =
+      use_mx_scale ? exp2f_rcp_f32(q_scale) : (scale_enc / float(s));
 
   scales[thread_idx] = q_scale;
   constexpr int elem_per_byte = bits == 8 ? 1 : 2;
@@ -215,14 +226,111 @@ __global__ void fp_quantize_rowwise(
   store_vector<group_size / elem_per_byte>(out, thread_idx, quantized);
 }
 
+// Two lanes cooperate on each 32-element MX block (16 elements = 32B per lane).
+template <typename T, int bits, int BLOCKS_PER_LANE>
+__global__ void __launch_bounds__(256) fp_quantize_rowwise_mx(
+    const uint4* __restrict__ input,
+    uint8_t* __restrict__ out,
+    uint8_t* __restrict__ scales,
+    const int64_t num_blocks) {
+  using Tx2 = Vector2_t<T>;
+  using Tx4 = Vector4_t<T>;
+  constexpr int LANES_PER_BLOCK = 2;
+  constexpr int BLOCKS_PER_WARP = 32 / LANES_PER_BLOCK;
+  constexpr float inv_max =
+      (bits == 4) ? (1.0f / F4E2M1_MAX) : (1.0f / F8E4M3_MAX);
+
+  const int lane = threadIdx.x & 31;
+  const int warp_in_cta = threadIdx.x >> 5;
+  const int block_in_warp = lane >> 1;
+  const int half = lane & 1;
+  const int64_t warp_id = static_cast<int64_t>(blockIdx.x) * 8 + warp_in_cta;
+  const int64_t first_block = warp_id * (BLOCKS_PER_WARP * BLOCKS_PER_LANE);
+
+  uint4 in_vecs[BLOCKS_PER_LANE][2];
+
+#pragma unroll
+  for (int u = 0; u < BLOCKS_PER_LANE; ++u) {
+    const int64_t b = first_block + u * BLOCKS_PER_WARP + block_in_warp;
+    if (b < num_blocks) {
+      const uint4* p = input + b * 4 + half * 2;
+      in_vecs[u][0] = __ldg(p);
+      in_vecs[u][1] = __ldg(p + 1);
+    } else {
+      in_vecs[u][0] = make_uint4(0, 0, 0, 0);
+      in_vecs[u][1] = make_uint4(0, 0, 0, 0);
+    }
+  }
+
+#pragma unroll
+  for (int u = 0; u < BLOCKS_PER_LANE; ++u) {
+    const int64_t b = first_block + u * BLOCKS_PER_WARP + block_in_warp;
+    const bool live = b < num_blocks;
+
+    // Balanced depth-3 absmax tree over 8 pairs.
+    const Tx2* pairs = reinterpret_cast<const Tx2*>(in_vecs[u]);
+    Tx2 l0[4], l1[2], half_amax;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      absmax_x2(l0[i], pairs[2 * i], pairs[2 * i + 1]);
+    }
+    absmax_x2(l1[0], l0[0], l0[1]);
+    absmax_x2(l1[1], l0[2], l0[3]);
+    absmax_x2(half_amax, l1[0], l1[1]);
+
+    uint32_t half_bits = reinterpret_cast<const uint32_t&>(half_amax);
+    uint32_t other_bits = __shfl_xor_sync(0xFFFFFFFFu, half_bits, 1);
+    Tx2 other_amax, block_amax_2x;
+    reinterpret_cast<uint32_t&>(other_amax) = other_bits;
+    absmax_x2(block_amax_2x, half_amax, other_amax);
+
+    if (!live) {
+      continue;
+    }
+
+    float amax = fmaxf(
+        fabsf(static_cast<float>(block_amax_2x.x)),
+        fabsf(static_cast<float>(block_amax_2x.y)));
+    uint8_t q_scale = cutlass::float_ue8m0_t(amax * inv_max).storage;
+    if (half == 0) {
+      scales[b] = q_scale;
+    }
+
+    float r = exp2f_rcp_f32(q_scale);
+    const Tx4* x4s = reinterpret_cast<const Tx4*>(in_vecs[u]);
+    if constexpr (bits == 8) {
+      uint32_t q[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        q[i] = scale_cvt_Tx4_to_fp8x4<T, false>(x4s[i], r, 0);
+      }
+      reinterpret_cast<uint4*>(out + b * 32 + half * 16)[0] =
+          make_uint4(q[0], q[1], q[2], q[3]);
+    } else {
+      uint16_t q[4];
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        q[i] = scale_cvt_Tx4_to_fp4x4<T, false>(x4s[i], r, 0);
+      }
+      uint32_t lo =
+          static_cast<uint32_t>(q[0]) | (static_cast<uint32_t>(q[1]) << 16);
+      uint32_t hi =
+          static_cast<uint32_t>(q[2]) | (static_cast<uint32_t>(q[3]) << 16);
+      reinterpret_cast<uint2*>(out + b * 16 + half * 8)[0] = make_uint2(lo, hi);
+    }
+  }
+}
+
 template <
     typename T,
+    int bits,
     bool USE_SR,
     int THREADS_PER_BLOCK,
     int COLS_PER_BLOCK,
-    int ROWS_PER_BLOCK>
+    int ROWS_PER_BLOCK,
+    bool SWIZZLE_SCALES>
 __global__ void __launch_bounds__(THREADS_PER_BLOCK)
-    fp_quantize_columnwise_mxfp8(
+    fp_quantize_columnwise_mx_tma(
         const __grid_constant__ CUtensorMap tensor_map_input,
         const __grid_constant__ CUtensorMap tensor_map_output,
         uint8_t* __restrict__ scales,
@@ -235,11 +343,15 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK)
   constexpr size_t TILE_M = 32;
   constexpr size_t TILE_K = COLS_PER_BLOCK;
   constexpr size_t STEPS = ROWS_PER_BLOCK / TILE_M;
-  constexpr int elem_per_byte = 1;
+  constexpr int elem_per_byte = (bits == 8) ? 1 : 2;
+  constexpr size_t OUT_ROW_BYTES = ROWS_PER_BLOCK / elem_per_byte;
+  static_assert(OUT_ROW_BYTES == 128);
+  constexpr float inv_max =
+      (bits == 4) ? (1.0f / F4E2M1_MAX) : (1.0f / F8E4M3_MAX);
 
   const auto block_idx = cg::this_thread_block().group_index();
   const auto idx_in_block = cg::this_thread_block().thread_index();
-  const int tidx = idx_in_block.x; // Thread handles column tidx
+  const int tidx = idx_in_block.x;
   const bool is_master = (tidx == 0);
 
   const size_t block_offset_col = block_idx.x * COLS_PER_BLOCK;
@@ -248,20 +360,23 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK)
   constexpr size_t BUFF_ELEMS = TILE_M * TILE_K;
   constexpr uint32_t tile_bytes = static_cast<uint32_t>(BUFF_ELEMS * sizeof(T));
 
-  // Note: 128 byte alignment is a requirement for shared memory buffers
-  // if only we use swizzling while tma copy
-  // if swizzling is not used, pointers must be 16 byte aligned
-  __shared__ alignas(16) T in_smem[BUFF_ELEMS * BUFFS_NUM];
-  __shared__ alignas(16) uint8_t out_smem[BUFF_ELEMS * BUFFS_NUM];
-
+  __shared__ alignas(128) T in_smem[BUFF_ELEMS * BUFFS_NUM];
+  __shared__ alignas(128) uint8_t out_smem[TILE_K * OUT_ROW_BYTES];
+  __shared__ alignas(16) uint32_t scales_smem[SWIZZLE_SCALES ? 128 : 1];
   __shared__ alignas(8) uint64_t mbar[STEPS];
 
   T thread_data[TILE_M];
-  uint32_t rbits = 0; // Reserved for stochastic rounding
-  const size_t scale_stride = rows / TILE_M;
+  uint8_t thread_scales[STEPS];
+#pragma unroll
+  for (size_t i = 0; i < STEPS; ++i) {
+    thread_scales[i] = 0;
+  }
 
-  // Master thread init memory barriers for all steps
-  // fence for tma, synchronize threads so all see mbarrier
+  uint32_t rbits = 0;
+  const size_t scale_stride = rows / TILE_M;
+  const size_t global_col = block_offset_col + tidx;
+  const size_t row_swz = static_cast<size_t>(tidx & 7);
+
   if (is_master) {
 #pragma unroll
     for (int iter = 0; iter < STEPS; ++iter) {
@@ -270,35 +385,36 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK)
     ptx::fence_proxy_async_shared_cta();
   }
   __syncthreads();
-  // Launch first async copy before entering the loop
-  copy_2d_to_shared(
-      &in_smem[0],
-      &tensor_map_input,
-      static_cast<uint32_t>(block_offset_col),
-      static_cast<uint32_t>(block_offset_row),
-      tile_bytes,
-      &mbar[0],
-      is_master);
+
+  if (block_offset_row < rows) {
+    copy_2d_to_shared(
+        &in_smem[0],
+        &tensor_map_input,
+        static_cast<uint32_t>(block_offset_col),
+        static_cast<uint32_t>(block_offset_row),
+        tile_bytes,
+        &mbar[0],
+        is_master);
+  }
+
+  size_t valid_steps = 0;
 
 #pragma unroll
   for (size_t step = 0; step < STEPS; ++step) {
-    // buffer memory offset in shared memory (we use double buffering for
-    // pipelining)
+    const size_t global_row = block_offset_row + step * TILE_M;
+    if (global_row >= rows) {
+      break;
+    }
+    valid_steps = step + 1;
+
     const size_t buff = step % BUFFS_NUM;
     const size_t next_step = step + 1;
-    const size_t step_row_offset = step * TILE_M;
+    const size_t next_row_offset = block_offset_row + next_step * TILE_M;
 
-    if (next_step < STEPS) {
-      // before launching another async copy, check that there is less than 2
-      // (to ensure that shared -> global synch is finished and buffer can be
-      // reused)
-      ptx::cp_async_bulk_wait_group_read<1>();
+    if (next_step < STEPS && next_row_offset < rows) {
       const size_t next_buff = next_step % BUFFS_NUM;
-      const size_t next_row_offset = block_offset_row + next_step * TILE_M;
-      const size_t next_buff_elem_offset = next_buff * BUFF_ELEMS;
-
       copy_2d_to_shared(
-          &in_smem[next_buff_elem_offset],
+          &in_smem[next_buff * BUFF_ELEMS],
           &tensor_map_input,
           static_cast<uint32_t>(block_offset_col),
           static_cast<uint32_t>(next_row_offset),
@@ -308,99 +424,140 @@ __global__ void __launch_bounds__(THREADS_PER_BLOCK)
     }
 
     ptx::fence_proxy_async_shared_cta();
-    // Wait until the data is ready, parity is always 0 because for simplicity
-    // we dont reuse barriers between steps
     ptx::mbarrier_wait_parity(&mbar[step], 0);
+
     const size_t buff_offset = buff * BUFF_ELEMS;
-    // Read the data from shared to registers
 #pragma unroll
     for (int row = 0; row < TILE_M; ++row) {
       thread_data[row] = in_smem[buff_offset + row * TILE_K + tidx];
     }
-    Tx2 amax_2x = Tx2{T(0.0f), T(0.0f)};
+    __syncthreads();
+
+    const Tx2* pairs = reinterpret_cast<const Tx2*>(thread_data);
+    Tx2 l0[8], l1[4], l2[2], amax_2x;
 #pragma unroll
-    for (int row = 0; row < TILE_M; row += 2) {
-      auto pair = Tx2{thread_data[row], thread_data[row + 1]};
-      absmax_x2<Tx2>(amax_2x, amax_2x, pair);
+    for (int i = 0; i < 8; ++i) {
+      absmax_x2(l0[i], pairs[2 * i], pairs[2 * i + 1]);
+    }
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      absmax_x2(l1[i], l0[2 * i], l0[2 * i + 1]);
+    }
+    absmax_x2(l2[0], l1[0], l1[1]);
+    absmax_x2(l2[1], l1[2], l1[3]);
+    absmax_x2(amax_2x, l2[0], l2[1]);
+
+    float scale = fmaxf(
+                      fabsf(static_cast<float>(amax_2x.x)),
+                      fabsf(static_cast<float>(amax_2x.y))) *
+        inv_max;
+    uint8_t q_scale = cutlass::float_ue8m0_t(scale).storage;
+    if (global_col < cols) {
+      thread_scales[step] = q_scale;
     }
 
-    float scale =
-        max(fabsf(static_cast<float>(amax_2x.x)),
-            fabsf(static_cast<float>(amax_2x.y)));
-
-    scale /= F8E4M3_MAX;
-
-    auto s = cutlass::float_ue8m0_t(scale);
-    scale = float(s);
-    // Write scale directly to global memory
-    const size_t global_col = block_offset_col + tidx;
-    const size_t global_row_group =
-        (block_offset_row + step_row_offset) / TILE_M;
-    if (global_col < cols && (block_offset_row + step_row_offset) < rows) {
-      scales[global_col * scale_stride + global_row_group] = s.storage;
-    }
-    const size_t out_buff_offset = buff * BUFF_ELEMS / elem_per_byte;
-    // Quantize to registers first
+    float inv_scale = exp2f_rcp_f32(q_scale);
     constexpr int GROUPS = TILE_M / 4;
-    uint32_t quantized_regs[GROUPS];
+    const size_t row_base = static_cast<size_t>(tidx) * OUT_ROW_BYTES;
+    if constexpr (bits == 8) {
+      uint32_t q[GROUPS];
 #pragma unroll
-    for (int j = 0; j < GROUPS; ++j) {
-      Tx4 w_Tx4 = *reinterpret_cast<Tx4*>(&thread_data[j * 4]);
-      quantized_regs[j] =
-          cu::scale_cvt_Tx4_to_fp8x4<T, USE_SR>(w_Tx4, 1.0f / scale, rbits);
-    }
-    // Write output to shared memory with swapped store order to reduce bank
-    // conflicts. Without swap: stride between threads is TILE_M=32 bytes
-    // = 8 banks, every 4th thread hits the same bank -> 8-way conflict.
-    const int lane = tidx % 32;
-    const int group = (lane / 4) % 2;
-    const size_t base = out_buff_offset + tidx * TILE_M;
-    switch (group) {
-      case 0:
-        *reinterpret_cast<uint4*>(&out_smem[base + 0]) = {
-            quantized_regs[0],
-            quantized_regs[1],
-            quantized_regs[2],
-            quantized_regs[3]};
-        *reinterpret_cast<uint4*>(&out_smem[base + 16]) = {
-            quantized_regs[4],
-            quantized_regs[5],
-            quantized_regs[6],
-            quantized_regs[7]};
-        break;
-      case 1:
-        *reinterpret_cast<uint4*>(&out_smem[base + 16]) = {
-            quantized_regs[4],
-            quantized_regs[5],
-            quantized_regs[6],
-            quantized_regs[7]};
-        *reinterpret_cast<uint4*>(&out_smem[base + 0]) = {
-            quantized_regs[0],
-            quantized_regs[1],
-            quantized_regs[2],
-            quantized_regs[3]};
-        break;
-    }
-    __syncthreads();
-    ptx::fence_proxy_async_shared_cta();
-    __syncthreads();
-
-    if (is_master) {
-      const size_t global_row = block_offset_row + step_row_offset;
-      const uint32_t out_x = static_cast<uint32_t>(global_row);
-      const uint32_t out_y = static_cast<uint32_t>(block_offset_col);
-
-      ptx::cp_async_bulk_tensor_2d_shared_to_global(
-          reinterpret_cast<const uint64_t*>(&tensor_map_output),
-          out_x,
-          out_y,
-          reinterpret_cast<uint64_t*>(&out_smem[out_buff_offset]));
-      ptx::cp_async_bulk_commit_group();
+      for (int j = 0; j < GROUPS; ++j) {
+        Tx4 w_Tx4 = *reinterpret_cast<Tx4*>(&thread_data[j * 4]);
+        q[j] = cu::scale_cvt_Tx4_to_fp8x4<T, USE_SR>(w_Tx4, inv_scale, rbits);
+      }
+      const size_t c0 = (step * 2) ^ row_swz;
+      const size_t c1 = (step * 2 + 1) ^ row_swz;
+      *reinterpret_cast<uint4*>(&out_smem[row_base + c0 * 16]) =
+          make_uint4(q[0], q[1], q[2], q[3]);
+      *reinterpret_cast<uint4*>(&out_smem[row_base + c1 * 16]) =
+          make_uint4(q[4], q[5], q[6], q[7]);
+    } else {
+      uint16_t q[GROUPS];
+#pragma unroll
+      for (int j = 0; j < GROUPS; ++j) {
+        Tx4 w_Tx4 = *reinterpret_cast<Tx4*>(&thread_data[j * 4]);
+        q[j] = cu::scale_cvt_Tx4_to_fp4x4<T, USE_SR>(w_Tx4, inv_scale, rbits);
+      }
+      uint32_t w0 = static_cast<uint32_t>(q[0]) |
+          (static_cast<uint32_t>(q[1]) << 16);
+      uint32_t w1 = static_cast<uint32_t>(q[2]) |
+          (static_cast<uint32_t>(q[3]) << 16);
+      uint32_t w2 = static_cast<uint32_t>(q[4]) |
+          (static_cast<uint32_t>(q[5]) << 16);
+      uint32_t w3 = static_cast<uint32_t>(q[6]) |
+          (static_cast<uint32_t>(q[7]) << 16);
+      const size_t c = step ^ row_swz;
+      *reinterpret_cast<uint4*>(&out_smem[row_base + c * 16]) =
+          make_uint4(w0, w1, w2, w3);
     }
   }
-  // Wait for all TMA stores to complete
-  ptx::cp_async_bulk_wait_group_read<0>();
 
+  // Launch TMA store first, then write scales while TMA S2G is in flight.
+  __syncthreads();
+  ptx::fence_proxy_async_shared_cta();
+  __syncthreads();
+
+  if (is_master && valid_steps > 0) {
+    const uint32_t out_x =
+        static_cast<uint32_t>(block_offset_row / elem_per_byte);
+    const uint32_t out_y = static_cast<uint32_t>(block_offset_col);
+    ptx::cp_async_bulk_tensor_2d_shared_to_global(
+        reinterpret_cast<const uint64_t*>(&tensor_map_output),
+        out_x,
+        out_y,
+        reinterpret_cast<uint64_t*>(&out_smem[0]));
+    ptx::cp_async_bulk_commit_group();
+  }
+
+  if constexpr (SWIZZLE_SCALES) {
+    static_assert(COLS_PER_BLOCK == 128);
+    constexpr size_t SCALE_TILES = STEPS / 4;
+    const size_t num_tiles_k = (scale_stride + 3) / 4;
+    const size_t tile_k_base = block_offset_row / 128;
+    const size_t swz_word_idx =
+        static_cast<size_t>((tidx & 31) * 4 + (tidx >> 5));
+#pragma unroll
+    for (size_t st = 0; st < SCALE_TILES; ++st) {
+      const size_t tile_k = tile_k_base + st;
+      if (tile_k >= num_tiles_k) {
+        break;
+      }
+      uint32_t packed = static_cast<uint32_t>(thread_scales[st * 4 + 0]) |
+          (static_cast<uint32_t>(thread_scales[st * 4 + 1]) << 8) |
+          (static_cast<uint32_t>(thread_scales[st * 4 + 2]) << 16) |
+          (static_cast<uint32_t>(thread_scales[st * 4 + 3]) << 24);
+      scales_smem[swz_word_idx] = packed;
+      __syncthreads();
+      const size_t tile_off =
+          ((static_cast<size_t>(block_idx.x) * num_tiles_k + tile_k) << 9);
+      reinterpret_cast<uint32_t*>(scales + tile_off)[tidx] = scales_smem[tidx];
+      if constexpr (SCALE_TILES > 1) {
+        __syncthreads();
+      }
+    }
+  } else if (global_col < cols && valid_steps > 0) {
+    uint8_t* dst =
+        scales + global_col * scale_stride + (block_offset_row / TILE_M);
+    if (valid_steps == STEPS &&
+        (reinterpret_cast<uintptr_t>(dst) % STEPS == 0)) {
+      if constexpr (STEPS == 4) {
+        *reinterpret_cast<uint32_t*>(dst) =
+            *reinterpret_cast<const uint32_t*>(thread_scales);
+      } else if constexpr (STEPS == 8) {
+        *reinterpret_cast<uint64_t*>(dst) =
+            *reinterpret_cast<const uint64_t*>(thread_scales);
+      }
+    } else {
+      for (size_t s = 0; s < valid_steps; ++s) {
+        dst[s] = thread_scales[s];
+      }
+    }
+  }
+
+  if (is_master && valid_steps > 0) {
+    ptx::cp_async_bulk_wait_group_read<0>();
+  }
   __syncthreads();
   if (is_master) {
 #pragma unroll

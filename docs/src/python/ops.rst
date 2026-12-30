@@ -59,12 +59,15 @@ Operations
    conv_transpose2d
    conv_transpose3d
    conv_general
+   copysign
    cos
    cosh
    cummax
    cummin
    cumprod
    cumsum
+   cumulative_prod
+   cumulative_sum
    count_nonzero
    degrees
    depends

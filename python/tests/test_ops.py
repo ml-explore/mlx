@@ -174,6 +174,14 @@ class TestOps(mlx_tests.MLXTestCase):
         self.assertEqual(mx.ones([2, 3]).shape, (2, 3))
         self.assertEqual(mx.full((2, 3), 1.5).tolist(), [[1.5] * 3] * 2)
 
+    def test_size_overflow_error(self):
+        with self.assertRaises(OverflowError):
+            mx.zeros([2**16] * 4)
+        with self.assertRaises(OverflowError):
+            mx.zeros([2**16, 2**16, 2**16, 2**14])
+        with self.assertRaises(OverflowError):
+            mx.broadcast_to(mx.zeros(1), [2**16] * 4)
+
     def test_integer_index_protocol(self):
         a = mx.arange(4)
 
@@ -1269,6 +1277,26 @@ class TestOps(mlx_tests.MLXTestCase):
         with self.assertRaisesRegex(ValueError, "complex"):
             mx.signbit(mx.array(1, dtype=mx.complex64))
 
+    def test_copysign(self):
+        a = np.array([0.0, -0.0, 2.0, -3.0, np.inf, -np.inf, np.nan], np.float32)
+        b = np.array([0.0, -0.0, 1.0, -1.0, np.inf, -np.inf], np.float32)[:, None]
+        expected = np.copysign(a, b)
+        for dtype in [mx.float16, mx.bfloat16, mx.float32]:
+            result = mx.copysign(mx.array(a, dtype), mx.array(b, dtype))
+            self.assertEqual(result.dtype, dtype)
+            np.testing.assert_array_equal(result.astype(mx.float32), expected)
+            np.testing.assert_array_equal(
+                mx.signbit(result[:, :-1]), np.signbit(expected[:, :-1])
+            )
+
+        self.assertEqual(mx.copysign(mx.array(2.0), -0.0).item(), -2.0)
+        self.assertEqual(mx.copysign(-2.0, mx.array(0.0)).item(), 2.0)
+        result = mx.copysign(mx.array([1], mx.float16), mx.array([-1], mx.float32))
+        self.assertEqual(result.dtype, mx.float32)
+
+        with self.assertRaisesRegex(ValueError, "complex"):
+            mx.copysign(mx.array(1j), 1.0)
+
     def test_logical_not(self):
         a = mx.array([-1.0, 1.0, 0.0, 1.0, -2.0, 3.0])
         result = mx.logical_not(a)
@@ -1487,8 +1515,6 @@ class TestOps(mlx_tests.MLXTestCase):
         # computing on the real part
         z = mx.array([1 + 2j], mx.complex64)
         with self.assertRaises(ValueError):
-            mx.expm1(z)
-        with self.assertRaises(ValueError):
             mx.sigmoid(z)
         with self.assertRaises(ValueError):
             mx.arctan2(z, z)
@@ -1498,6 +1524,42 @@ class TestOps(mlx_tests.MLXTestCase):
         expected = np.expm1(x.astype(np.float64))
         result = mx.expm1(mx.array(x))
         np.testing.assert_allclose(result, expected, rtol=2e-7, atol=0)
+
+    def test_expm1_complex(self):
+        z = np.array(
+            [1 + 2j, -1 - 0.5j, 1e-4 + 1e-4j, -20 + 3j, 0.5j, 3 + 0j],
+            dtype=np.complex64,
+        )
+        expected = np.expm1(z.astype(np.complex128)).astype(np.complex64)
+        result = mx.expm1(mx.array(z))
+        self.assertEqual(result.dtype, mx.complex64)
+        np.testing.assert_allclose(result, expected, rtol=1e-6)
+
+        inf, nan = float("inf"), float("nan")
+        cases = [
+            (complex(0.0, 0.0), complex(0.0, 0.0)),
+            (complex(-0.0, 0.0), complex(0.0, 0.0)),
+            (complex(1.0, inf), complex(nan, nan)),
+            (complex(1.0, nan), complex(nan, nan)),
+            (complex(inf, 0.0), complex(inf, 0.0)),
+            (complex(nan, 0.0), complex(nan, 0.0)),
+            (complex(nan, 1.0), complex(nan, nan)),
+            (complex(nan, nan), complex(nan, nan)),
+        ]
+        for x, expected in cases:
+            with self.subTest(x=x):
+                out = mx.expm1(mx.array(x, mx.complex64)).item()
+                np.testing.assert_array_equal(out.real, expected.real)
+                np.testing.assert_array_equal(out.imag, expected.imag)
+                if x == 0:
+                    self.assertFalse(np.signbit(out.real))
+
+        # Gradients of expm1 are the same as those of exp
+        a = mx.array([0.3 + 0.2j], mx.complex64)
+        for transform in (mx.vjp, mx.jvp):
+            _, out = transform(mx.expm1, [a], [mx.ones_like(a)])
+            _, expected = transform(mx.exp, [a], [mx.ones_like(a)])
+            self.assertTrue(mx.allclose(out[0], expected[0]))
 
     def test_exp_argument_reduction(self):
         x = np.linspace(-87, 87, 10001, dtype=np.float32)
@@ -3155,6 +3217,40 @@ class TestOps(mlx_tests.MLXTestCase):
                     out = getattr(mx, op)(a, axis=axis)
                     mx.eval(out)
                     self.assertEqual(out.shape, a.shape)
+
+    def test_cumulative_include_initial(self):
+        # cumulative_sum / cumulative_prod match numpy, including the Array API
+        # `include_initial` argument which prepends the identity along the axis.
+        a2d = np.arange(1, 7).reshape(2, 3)
+        for mx_fn, np_fn, ident in [
+            (mx.cumulative_sum, np.cumulative_sum, 0),
+            (mx.cumulative_prod, np.cumulative_prod, 1),
+        ]:
+            # flattened (axis unspecified)
+            a = np.array([1, 2, 3, 4])
+            self.assertEqual(
+                mx_fn(mx.array(a), include_initial=True).tolist(),
+                [ident] + np_fn(a).tolist(),
+            )
+            # along an axis, 2-D
+            for axis in (0, 1, -1):
+                self.assertEqual(
+                    mx_fn(mx.array(a2d), axis=axis, include_initial=True).tolist(),
+                    np_fn(a2d, axis=axis, include_initial=True).tolist(),
+                )
+            # default (include_initial=False) is unchanged
+            self.assertEqual(
+                mx_fn(mx.array(a2d), axis=1).tolist(),
+                np_fn(a2d, axis=1).tolist(),
+            )
+
+        # with reverse, the identity is appended instead of prepended
+        self.assertEqual(
+            mx.cumulative_sum(
+                mx.array([1, 2, 3]), reverse=True, include_initial=True
+            ).tolist(),
+            [6, 5, 3, 0],
+        )
 
     def test_scan_size_one_axis(self):
         # A size one axis can carry any stride and still be row contiguous, so
@@ -5089,6 +5185,8 @@ class TestOps(mlx_tests.MLXTestCase):
         )
 
         ops = ["arccos", "arcsin", "arctan", "square", "sqrt"]
+        if mx.default_device() == mx.cpu or mx.metal.is_available():
+            ops.append("arctanh")
         for op in ops:
             with self.subTest(op=op):
                 np_op = getattr(np, op)
@@ -5096,6 +5194,27 @@ class TestOps(mlx_tests.MLXTestCase):
                 self.assertTrue(np.allclose(mx_op(x), np_op(x)))
 
         if mx.metal.is_available() and mx.default_device() == mx.gpu:
+            with self.subTest(op="arctanh"):
+                x = np.array(
+                    [
+                        complex(2, 0.0),
+                        complex(2, -0.0),
+                        1e20 + 1e20j,
+                        1 + 1e-30j,
+                        complex(-1, -np.finfo(np.float32).smallest_subnormal),
+                    ],
+                    dtype=np.complex64,
+                )
+                out = np.asarray(mx.arctanh(mx.array(x)))
+                expected = np.arctanh(x)
+                # A complex comparison can miss a tiny real part next to pi/2.
+                np.testing.assert_allclose(out.real, expected.real, rtol=1e-6, atol=0)
+                np.testing.assert_allclose(out.imag, expected.imag, rtol=1e-6, atol=0)
+
+                pole = mx.arctanh(mx.array(complex(-1, -0.0))).item()
+                self.assertEqual(pole, complex(-np.inf, -0.0))
+                self.assertTrue(np.signbit(pole.imag))
+
             x = mx.array(
                 [1e20 + 1e20j, 2.5e-20 - 3e-20j, 3e38 + 0j, 1e-19j], mx.complex64
             )

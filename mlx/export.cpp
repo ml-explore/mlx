@@ -2,6 +2,7 @@
 #include "mlx/export.h"
 #include <map>
 #include "mlx/compile_impl.h"
+#include "mlx/dtype_utils.h"
 #include "mlx/fast_primitives.h"
 #include "mlx/graph_utils.h"
 #include "mlx/ops.h"
@@ -264,6 +265,17 @@ template <>
 Dtype deserialize(Reader& is) {
   auto val = deserialize<Dtype::Val>(is);
   auto size = deserialize<uint8_t>(is);
+  bool valid = false;
+  dispatch_all_types(Dtype(val, size), [&](auto type_tag) {
+    valid = sizeof(MLX_GET_TYPE(type_tag)) == size;
+  });
+  if (!valid) {
+    std::ostringstream msg;
+    msg << "[import_function] Invalid dtype (val " << static_cast<int>(val)
+        << ", size " << static_cast<int>(size) << ") in " << is.label()
+        << ". The file may be corrupted or exported by a newer version of MLX.";
+    throw std::runtime_error(msg.str());
+  }
   return Dtype(val, size);
 };
 
@@ -717,6 +729,9 @@ FunctionExporter::FunctionExporter(
 
 void FunctionExporter::close() {
   closed = true;
+  if (os.is_open()) {
+    os.close();
+  }
 };
 
 void FunctionExporter::export_with_callback(
@@ -956,13 +971,37 @@ FunctionExporter exporter(
   return FunctionExporter{file, fun, shapeless, metadata};
 }
 
+namespace {
+
+void export_to_file(
+    const std::string& file,
+    const std::function<std::vector<array>(const Args&, const Kwargs&)>& fun,
+    const Args& args,
+    const Kwargs& kwargs,
+    bool shapeless,
+    const std::string& metadata) {
+  io::write_and_replace(file, [&](const std::string& path) {
+    auto e = exporter(path, fun, shapeless, metadata);
+    e(args, kwargs);
+    e.close();
+  });
+}
+
+} // namespace
+
 void export_function(
     const std::string& file,
     const std::function<std::vector<array>(const Args&)>& fun,
     const Args& args,
     bool shapeless /* = false */,
     const std::string& metadata /* = "" */) {
-  exporter(file, fun, shapeless, metadata)(args);
+  export_to_file(
+      file,
+      [fun](const Args& a, const Kwargs&) { return fun(a); },
+      args,
+      {},
+      shapeless,
+      metadata);
 }
 
 void export_function(
@@ -971,7 +1010,13 @@ void export_function(
     const Kwargs& kwargs,
     bool shapeless /* = false */,
     const std::string& metadata /* = "" */) {
-  exporter(file, fun, shapeless, metadata)(kwargs);
+  export_to_file(
+      file,
+      [fun](const Args&, const Kwargs& k) { return fun(k); },
+      {},
+      kwargs,
+      shapeless,
+      metadata);
 }
 
 void export_function(
@@ -981,7 +1026,7 @@ void export_function(
     const Kwargs& kwargs,
     bool shapeless /* = false */,
     const std::string& metadata /* = "" */) {
-  exporter(file, fun, shapeless, metadata)(args, kwargs);
+  export_to_file(file, fun, args, kwargs, shapeless, metadata);
 }
 
 FunctionExporter exporter(
@@ -1138,6 +1183,15 @@ ImportedFunction::ImportedFunction(const std::string& file)
           auto ids = deserialize<std::vector<uint64_t>>(is);
           auto shapes = deserialize<std::vector<Shape>>(is);
           auto types = deserialize<std::vector<Dtype>>(is);
+          if (auto n = ids.size(); n == 0 || n - 1 != num_siblings ||
+              shapes.size() != n || types.size() != n) {
+            std::ostringstream msg;
+            msg << "[import_function] File is corrupted: sibling count "
+                << num_siblings << " does not match " << n << " ids, "
+                << shapes.size() << " shapes and " << types.size()
+                << " dtypes in " << is.label() << ".";
+            throw std::runtime_error(msg.str());
+          }
           auto arrays = array::make_arrays(
               std::move(shapes),
               std::move(types),

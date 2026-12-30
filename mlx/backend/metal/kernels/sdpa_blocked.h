@@ -40,6 +40,6 @@ template <typename T>
   int row = score_row % tile_rows;
   if (column > row) {
     size_t index = size_t(score_row) * columns + columns - tile_rows + column;
-    scores[index] = Limits<T>::finite_min;
+    scores[index] = Limits<T>::min;
   }
 }

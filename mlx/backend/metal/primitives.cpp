@@ -210,10 +210,4 @@ void Eigh::eval_gpu(
   throw std::runtime_error("[Eigh::eval_gpu] Metal Eigh NYI.");
 }
 
-void LUF::eval_gpu(
-    const std::vector<array>& inputs,
-    std::vector<array>& outputs) {
-  throw std::runtime_error("[LUF::eval_gpu] Metal LU factorization NYI.");
-}
-
 } // namespace mlx::core

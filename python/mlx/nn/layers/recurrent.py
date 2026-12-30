@@ -45,7 +45,7 @@ class RNN(Module):
     ):
         super().__init__()
 
-        self.nonlinearity = nonlinearity or tanh
+        self.nonlinearity = nonlinearity if nonlinearity is not None else tanh
         if not callable(self.nonlinearity):
             raise ValueError(
                 f"Nonlinearity must be callable. Current value: {nonlinearity}."

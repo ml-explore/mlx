@@ -487,6 +487,11 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
             )
             self.assertTrue(mx.allclose(ref, out, atol=1e-3, rtol=1e-3))
 
+        # All the visible scores overflow to -inf.
+        q, k = mx.full(q.shape, 100.0, q.dtype), mx.full(k.shape, -100.0, k.dtype)
+        out = mx.fast.scaled_dot_product_attention(q, k, v, scale=1.0, mask="causal")
+        self.assertTrue(mx.all(out == 0))
+
     @unittest.skipIf(not mx.metal.is_available(), "Metal kernel path only")
     def test_sdpa_full_head_dim_512_nax(self):
         if mx.default_device() != mx.gpu:
@@ -2602,16 +2607,38 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                     self.assertTrue(mx.allclose(out[..., :1, :], ref0, tol, tol))
                     self.assertTrue(mx.all(out[..., 1, :] == 0))
         q, k, v, bool_m = mx.array(qv), mx.array(kv), mx.array(vv), mx.array(bm_vals)
-        # Partially masked additive row (all-inf additive backward NaN is pre-existing).
-        part_m = mx.array([[[[0.0, 0.0, ninf, ninf], [0.0, ninf, ninf, ninf]]]])
-        for mask in (bool_m, part_m):
+        add_m = mx.array([[[[0.0, 0.0, ninf, ninf], [ninf] * 4]]])
+        for mask in (bool_m, add_m):
             grads = mx.grad(
                 lambda q, k, v: sdpa(q, k, v, scale=0.5, mask=mask).sum(), (0, 1, 2)
             )(q, k, v)
             self.assertTrue(all(mx.all(mx.isfinite(g)).item() for g in grads))
-            if mask is bool_m:
-                self.assertTrue(mx.all(grads[0][..., 0, :] != 0))
-                self.assertTrue(mx.all(grads[0][..., 1, :] == 0))
+            self.assertTrue(mx.all(grads[0][..., 0, :] != 0))
+            self.assertTrue(mx.all(grads[0][..., 1, :] == 0))
+
+    def test_sdpa_gqa_masked_row(self):
+        # D=4 uses the unfused fallback. Only row 1 of head 2 should be zero.
+        mx.random.seed(0)
+        # Metal uses a different softmax kernel for more than 4096 keys.
+        for L in (3, 5000):
+            q = mx.random.normal((1, 4, 3, 4))
+            k = mx.random.normal((1, 2, L, 4))
+            v = mx.random.normal((1, 2, L, 4))
+            mask = mx.ones((1, 4, 3, L), dtype=mx.bool_)
+            mask[:, 2, 1] = False
+
+            def sdpa(q, mask=mask):
+                return mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=0.5, mask=mask
+                )
+
+            ref = sdpa(q, mask=None)
+            ref[:, 2, 1] = 0
+            self.assertTrue(mx.allclose(sdpa(q), ref, atol=1e-3, rtol=1e-3))
+            out = mx.vmap(sdpa)(q[None])[0]
+            self.assertTrue(mx.allclose(out, ref, atol=1e-3, rtol=1e-3))
+            _, tangents = mx.jvp(sdpa, [q], [q])
+            self.assertTrue(mx.all(mx.isfinite(tangents[0])))
 
     @unittest.skipIf(not mx.metal.is_available(), "Metal kernel path only")
     def test_sdpa_two_pass_partial_range(self):
