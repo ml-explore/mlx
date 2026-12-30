@@ -282,12 +282,8 @@ struct Sign {
         return x / Abs()(x);
       }
     } else if constexpr (cuda::std::is_same_v<T, __nv_bfloat16>) {
-      auto f = static_cast<float>(x);
-      return f != f ? f : static_cast<float>((f > 0) - (f < 0));
+      return static_cast<float>((x > T(0.f)) - (x < T(0.f)));
     } else {
-      if (x != x) {
-        return x; // NaN
-      }
       return (x > T(0)) - (x < T(0));
     }
   }
