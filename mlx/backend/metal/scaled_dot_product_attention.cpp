@@ -1240,11 +1240,8 @@ std::tuple<bool, std::string> has_fused_kernel(
         "the full attention kernel with a window requires the query sequence "
         "to be no longer than the key sequence."};
   }
-  if (output_logsumexp && (window_size > 0 || has_arr_mask) &&
-      metal::is_nax_available()) {
-    return {
-        false,
-        "the backward pass with a window or an array mask is NYI on NAX GPUs."};
+  if (output_logsumexp && has_arr_mask && metal::is_nax_available()) {
+    return {false, "the backward pass with an array mask is NYI on NAX GPUs."};
   }
 
   const int value_head_dim = v.shape(-1);

@@ -1628,11 +1628,8 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
         # the window skip whole tiles.
         if mx.default_device() != mx.gpu:
             self.skipTest("requires GPU")
-        if mx.metal.is_nax_available():
-            self.skipTest("NYI on NAX GPUs")
         mx.random.seed(0)
-        B, D = 2, 64
-        scale = D**-0.5
+        B = 2
         inf = float("inf")
 
         def rel_err(x, expected):
@@ -1641,20 +1638,26 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
 
         # (window, causal, mask type)
         cases = [(w, c, None) for w, c in product((1, 20, 1000), (False, True))]
-        cases += [
-            (-1, False, "bool"),
-            (-1, False, "bool_2d"),
-            (-1, False, "additive"),
-            (20, False, "bool"),
-            (20, False, "additive"),
-        ]
+        shapes = [(128, 128, 64), (100, 160, 64)]
+        if mx.metal.is_nax_available():
+            # Cover the split-head kernel with partial query and key tiles.
+            shapes.append((97, 159, 256))
+        else:
+            cases += [
+                (-1, False, "bool"),
+                (-1, False, "bool_2d"),
+                (-1, False, "additive"),
+                (20, False, "bool"),
+                (20, False, "additive"),
+            ]
 
-        for dtype, (H, Hk), (qL, kL), (window, causal, mask_type) in product(
+        for dtype, (H, Hk), (qL, kL, D), (window, causal, mask_type) in product(
             (mx.float32, mx.float16, mx.bfloat16),
             ((4, 4), (4, 2)),
-            ((128, 128), (100, 160)),
+            shapes,
             cases,
         ):
+            scale = D**-0.5
             q = mx.random.normal((B, H, qL, D))
             k = mx.random.normal((B, Hk, kL, D))
             v = mx.random.normal((B, Hk, kL, D))
@@ -1711,6 +1714,7 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
             for name, g, e in zip(("dq", "dk", "dv"), grads, expected):
                 with self.subTest(
                     dtype=dtype,
+                    head_dim=D,
                     heads=(H, Hk),
                     lengths=(qL, kL),
                     window=window,
@@ -1729,6 +1733,8 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
                         self.assertLess(rel_err(g, e), tol)
 
         # Frozen sinks with a window
+        D = 64
+        scale = D**-0.5
         q = mx.random.normal((B, 4, 128, D))
         k = mx.random.normal((B, 2, 128, D))
         v = mx.random.normal((B, 2, 128, D))
