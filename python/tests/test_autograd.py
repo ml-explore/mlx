@@ -2049,6 +2049,51 @@ class TestAutograd(mlx_tests.MLXTestCase):
         _, (jvp,) = mx.jvp(lambda y: mx.where(cond, x, y), [y], [nan])
         self.assertTrue(mx.array_equal(jvp, expected[::-1], equal_nan=True))
 
+    def test_nested_transform_keeps_outer_tracers(self):
+        x = mx.array([2.0])
+        one = mx.array([1.0])
+
+        # An inner transform that captures an outer tracer should not
+        # disconnect it from the outer trace.
+        def f(x):
+            mx.jvp(lambda y: y * x, [one], [one])
+            return mx.grad(lambda y: (y**3).sum())(x).sum()
+
+        self.assertEqual(mx.grad(f)(x).item(), 12.0)
+
+        for transform in (mx.jvp, mx.vjp):
+
+            def g(x):
+                transform(lambda y: y * x, [one], [one])
+                z = 3 * x
+                mx.eval(z)
+                return z.sum()
+
+            self.assertEqual(mx.grad(g)(x).item(), 3.0)
+
+        # Evaluating the result of an inner transform should not detach it
+        # from the outer trace.
+        def f(x):
+            dx = mx.grad(lambda y: (y**3).sum())(x)
+            mx.eval(dx)
+            return dx.sum()
+
+        self.assertEqual(mx.grad(f)(x).item(), 12.0)
+
+        def f(x):
+            _, (dx,) = mx.jvp(lambda y: y**3, [x], [mx.ones_like(x)])
+            mx.eval(dx)
+            return dx.sum()
+
+        self.assertEqual(mx.grad(f)(x).item(), 12.0)
+
+        def f(x):
+            (out,), _ = mx.jvp(lambda y: y * x, [one], [one])
+            mx.eval(out)
+            return out.sum()
+
+        self.assertEqual(mx.grad(f)(x).item(), 1.0)
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()
