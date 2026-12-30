@@ -3680,6 +3680,22 @@ TEST_CASE("test linspace") {
   CHECK(array_equal(x, expected).item<bool>());
 }
 
+TEST_CASE("test quantized matmul with batched weights") {
+  auto q = quantize(random::normal({3, 128, 64}), 64, 4);
+  auto w = dequantize(q[0], q[1], q[2], 64, 4);
+  for (bool trans : {false, true}) {
+    auto wt = trans ? swapaxes(w, -1, -2) : w;
+    int k = wt.shape(-2);
+    for (auto shape : {Shape{k}, Shape{1, k}, Shape{2, k}}) {
+      auto x = random::normal(shape);
+      auto y = quantized_matmul(x, q[0], q[1], q[2], trans, 64, 4);
+      auto expected = matmul(x, wt);
+      CHECK_EQ(y.shape(), expected.shape());
+      CHECK(allclose(y, expected, 1e-3, 1e-3).item<bool>());
+    }
+  }
+}
+
 TEST_CASE("test quantize dequantize") {
   auto x1 = ones({128, 1});
   auto x2 = expand_dims(arange(0, 512, float32), 0);
