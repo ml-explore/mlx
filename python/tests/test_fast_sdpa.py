@@ -2731,6 +2731,41 @@ class TestFastSDPA(mlx_tests.MLXTestCase):
             check(*args, mx.float32, None, f"2batch_{which}")
         check(*(b[1:2] for b in bufs), mx.float32, None, "2batch_all")
 
+    @unittest.skipIf(not mx.metal.is_available(), "Metal kernel path only")
+    def test_sdpa_grad_causal_tiles(self):
+        # The default tiles skip the masked scores. They give the same gradients
+        # as a single tile with less memory.
+        if mx.default_device() != mx.gpu:
+            self.skipTest("requires GPU")
+        mx.random.seed(0)
+        q = mx.random.normal((4, 16, 600, 64))
+        k = mx.random.normal((4, 4, 600, 64))
+        v = mx.random.normal((4, 4, 600, 64))
+        cotan = mx.random.normal(q.shape)
+        mx.eval(q, k, v, cotan)
+
+        def fast(q, k, v):
+            return mx.fast.scaled_dot_product_attention(
+                q, k, v, scale=1 / 8, mask="causal"
+            )
+
+        def run(block):
+            with mx.config.scoped_update(
+                MLX_SDPA_VJP_FALLBACK=0, MLX_SDPA_VJP_BLOCK=block
+            ):
+                mx.synchronize()
+                mx.reset_peak_memory()
+                base = mx.get_active_memory()
+                _, grads = mx.vjp(fast, [q, k, v], [cotan])
+                mx.eval(grads)
+                return grads, mx.get_peak_memory() - base
+
+        grads, peak = run(0)
+        expected, single_peak = run(1024)
+        self.assertLess(peak, 0.5 * single_peak)
+        for g, e in zip(grads, expected):
+            self.assertTrue(mx.allclose(g, e, atol=1e-4, rtol=1e-4))
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()
