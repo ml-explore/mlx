@@ -1062,6 +1062,14 @@ class TestLinalg(mlx_tests.MLXTestCase):
             self.assertEqual(eig_vals_c64.dtype, mx.complex64)
             self.assertEqual(eig_vecs_c64.dtype, mx.complex64)
 
+        # Test complex input with complex eigenvectors
+        A_np = np.array([[0, 1j], [1, 0]], dtype=np.complex64)
+        check_eigs_and_vecs(A_np)
+
+        # Test with batched complex input
+        A_np = np.random.randn(3, n, n) + 1j * np.random.randn(3, n, n)
+        check_eigs_and_vecs(A_np.astype(np.complex64))
+
         # Zero-size inputs. The input is square, so both outputs are empty.
         for shape in [(0, 0), (3, 0, 0), (0, 4, 4)]:
             A_np = np.zeros(shape, dtype=np.float32)
