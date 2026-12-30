@@ -148,7 +148,8 @@ void fp_quantize_rowwise(
     int bits,
     const std::optional<array>& global_scale /* = std::nullopt */,
     cu::CommandEncoder& enc,
-    const Stream& s) {
+    const Stream& s,
+    bool swizzled_scales = false) {
   enc.set_input_array(w);
   if (global_scale.has_value()) {
     enc.set_input_array(global_scale.value());
@@ -162,6 +163,26 @@ void fp_quantize_rowwise(
         auto* w_ptr = gpu_ptr<T>(w);
         if (group_size == 32 &&
             (reinterpret_cast<uintptr_t>(w_ptr) % 16 == 0)) {
+          if (swizzled_scales) {
+            int64_t M = w.shape(-2);
+            int64_t K = w.shape(-1);
+            dim3 grid(
+                static_cast<uint32_t>(K / 128),
+                static_cast<uint32_t>((M + 127) / 128));
+            auto kernel = (bits == 8)
+                ? cu::fp_quantize_rowwise_mx_swizzled<T, 8>
+                : cu::fp_quantize_rowwise_mx_swizzled<T, 4>;
+            enc.add_kernel_node(
+                kernel,
+                grid,
+                dim3(256),
+                reinterpret_cast<const uint4*>(w_ptr),
+                gpu_ptr<uint8_t>(wq),
+                gpu_ptr<uint8_t>(scales),
+                M,
+                K);
+            return;
+          }
           int64_t num_blocks = static_cast<int64_t>(w.size()) / 32;
           constexpr int THREADS = 256;
           if (num_blocks >= (12ll << 20) / 32) {
@@ -441,6 +462,17 @@ void fp_quantize(
       fp_quantize_columnwise(
           w, wq, scales, group_size, bits, global_scale, enc, s, false);
     }
+    return;
+  }
+
+  // Fuse GEMM scale swizzling into rowwise MX kernels (K % 128 == 0, 2D).
+  if (rowwise && (group_size == 32) && (w.itemsize() == 2) &&
+      (w.ndim() == 2) && (bits == 8 || bits == 4) && (w.size() > 0) &&
+      (w.shape(-1) % 128 == 0) &&
+      (reinterpret_cast<uintptr_t>(gpu_ptr<void>(w)) % 16 == 0) &&
+      (reinterpret_cast<uintptr_t>(gpu_ptr<void>(scales)) % 16 == 0)) {
+    fp_quantize_rowwise(
+        w, wq, scales, group_size, bits, global_scale, enc, s, true);
     return;
   }
 

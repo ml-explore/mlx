@@ -321,6 +321,114 @@ __global__ void __launch_bounds__(256) fp_quantize_rowwise_mx(
   }
 }
 
+// Tile-mapped rowwise MX quantization with fused GEMM scale swizzling.
+// Each CTA handles one 128x128 tile (128 rows x 4 MX blocks = one 512B swizzled
+// scale tile), writing all 32 uint4 scale words contiguously with zero smem.
+template <typename T, int bits>
+__global__ void __launch_bounds__(256) fp_quantize_rowwise_mx_swizzled(
+    const uint4* __restrict__ input,
+    uint8_t* __restrict__ out,
+    uint8_t* __restrict__ scales,
+    const int64_t M,
+    const int64_t K) {
+  using Tx2 = Vector2_t<T>;
+  using Tx4 = Vector4_t<T>;
+  constexpr float inv_max =
+      (bits == 4) ? (1.0f / F4E2M1_MAX) : (1.0f / F8E4M3_MAX);
+
+  const int r0 = threadIdx.x >> 3; // 0..31
+  const int lane_in_row = threadIdx.x & 7; // 0..7 (4 blocks x 2 halves)
+  const int64_t tile_k = static_cast<int64_t>(blockIdx.x);
+  const int64_t tile_m = static_cast<int64_t>(blockIdx.y);
+  const int64_t num_tiles_k = static_cast<int64_t>(gridDim.x);
+  const int64_t in_row_stride_u4 = K >> 3;
+  const int64_t out_row_stride = (bits == 8) ? K : (K >> 1);
+  const int64_t out_col_base = (bits == 8) ? (tile_k << 7) : (tile_k << 6);
+
+  uint32_t packed_r[4];
+
+#pragma unroll
+  for (int r1 = 0; r1 < 4; ++r1) {
+    const int64_t row = (tile_m << 7) + (r1 << 5) + r0;
+    const bool live = row < M;
+
+    uint4 v0 = make_uint4(0, 0, 0, 0);
+    uint4 v1 = make_uint4(0, 0, 0, 0);
+    if (live) {
+      const uint4* p =
+          input + row * in_row_stride_u4 + (tile_k << 4) + (lane_in_row << 1);
+      v0 = __ldg(p);
+      v1 = __ldg(p + 1);
+    }
+
+    uint4 in_vec[2] = {v0, v1};
+    const Tx2* pairs = reinterpret_cast<const Tx2*>(in_vec);
+    Tx2 l0[4], l1[2], half_amax;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      absmax_x2(l0[i], pairs[2 * i], pairs[2 * i + 1]);
+    }
+    absmax_x2(l1[0], l0[0], l0[1]);
+    absmax_x2(l1[1], l0[2], l0[3]);
+    absmax_x2(half_amax, l1[0], l1[1]);
+
+    uint32_t half_bits = reinterpret_cast<const uint32_t&>(half_amax);
+    uint32_t other_bits = __shfl_xor_sync(0xFFFFFFFFu, half_bits, 1);
+    Tx2 other_amax, block_amax_2x;
+    reinterpret_cast<uint32_t&>(other_amax) = other_bits;
+    absmax_x2(block_amax_2x, half_amax, other_amax);
+
+    uint8_t q_scale = 0;
+    if (live) {
+      float amax = fmaxf(
+          fabsf(static_cast<float>(block_amax_2x.x)),
+          fabsf(static_cast<float>(block_amax_2x.y)));
+      q_scale = cutlass::float_ue8m0_t(amax * inv_max).storage;
+    }
+
+    // All 32 lanes participate in warp shuffles; lane_in_row == 0 collects 4B.
+    uint32_t s0 = static_cast<uint32_t>(q_scale);
+    uint32_t s1 = __shfl_down_sync(0xFFFFFFFFu, s0, 2);
+    uint32_t s2 = __shfl_down_sync(0xFFFFFFFFu, s0, 4);
+    uint32_t s3 = __shfl_down_sync(0xFFFFFFFFu, s0, 6);
+    packed_r[r1] = s0 | (s1 << 8) | (s2 << 16) | (s3 << 24);
+
+    if (live) {
+      float r = exp2f_rcp_f32(q_scale);
+      const Tx4* x4s = reinterpret_cast<const Tx4*>(in_vec);
+      if constexpr (bits == 8) {
+        uint32_t q[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          q[i] = scale_cvt_Tx4_to_fp8x4<T, false>(x4s[i], r, 0);
+        }
+        reinterpret_cast<uint4*>(
+            out + row * out_row_stride + out_col_base + (lane_in_row << 4))[0] =
+            make_uint4(q[0], q[1], q[2], q[3]);
+      } else {
+        uint16_t q[4];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          q[i] = scale_cvt_Tx4_to_fp4x4<T, false>(x4s[i], r, 0);
+        }
+        uint32_t lo =
+            static_cast<uint32_t>(q[0]) | (static_cast<uint32_t>(q[1]) << 16);
+        uint32_t hi =
+            static_cast<uint32_t>(q[2]) | (static_cast<uint32_t>(q[3]) << 16);
+        reinterpret_cast<uint2*>(
+            out + row * out_row_stride + out_col_base + (lane_in_row << 3))[0] =
+            make_uint2(lo, hi);
+      }
+    }
+  }
+
+  if (lane_in_row == 0) {
+    const int64_t tile_idx = tile_m * num_tiles_k + tile_k;
+    reinterpret_cast<uint4*>(scales + (tile_idx << 9))[r0] =
+        make_uint4(packed_r[0], packed_r[1], packed_r[2], packed_r[3]);
+  }
+}
+
 template <
     typename T,
     int bits,

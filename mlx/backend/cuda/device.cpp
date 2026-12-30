@@ -307,7 +307,12 @@ void CommandEncoder::add_kernel_node_raw(
   kernel_params.blockDim = block_dim;
   kernel_params.kernelParams = params;
   kernel_params.sharedMemBytes = smem_bytes;
-  cudaGraphNode_t node = add_kernel_node_raw(kernel_params);
+  std::string key = "K";
+  if (use_cluster) {
+    key += std::to_string(cluster_dim.x) + "x" + std::to_string(cluster_dim.y) +
+        "x" + std::to_string(cluster_dim.z);
+  }
+  cudaGraphNode_t node = add_kernel_node_raw(kernel_params, std::move(key));
   if (use_cluster) {
     cudaKernelNodeAttrValue attr = {};
     attr.clusterDim.x = cluster_dim.x;
@@ -362,7 +367,12 @@ void CommandEncoder::add_kernel_node_raw(
   kernel_params.blockDimZ = block_dim.z;
   kernel_params.kernelParams = params;
   kernel_params.sharedMemBytes = smem_bytes;
-  CUgraphNode node = add_kernel_node_raw(kernel_params);
+  std::string key = "K";
+  if (use_cluster) {
+    key += std::to_string(cluster_dim.x) + "x" + std::to_string(cluster_dim.y) +
+        "x" + std::to_string(cluster_dim.z);
+  }
+  CUgraphNode node = add_kernel_node_raw(kernel_params, std::move(key));
   if (use_cluster) {
     CUlaunchAttributeValue attr = {};
     attr.clusterDim.x = cluster_dim.x;
@@ -374,18 +384,20 @@ void CommandEncoder::add_kernel_node_raw(
 }
 
 cudaGraphNode_t CommandEncoder::add_kernel_node_raw(
-    const cudaKernelNodeParams& params) {
+    const cudaKernelNodeParams& params,
+    std::string key) {
   cudaGraphNode_t node;
   CHECK_CUDA_ERROR(cudaGraphAddKernelNode(&node, graph_, NULL, 0, &params));
-  insert_graph_dependencies(GraphNode{node, "K"});
+  insert_graph_dependencies(GraphNode{node, std::move(key)});
   return node;
 }
 
 CUgraphNode CommandEncoder::add_kernel_node_raw(
-    const CUDA_KERNEL_NODE_PARAMS& params) {
+    const CUDA_KERNEL_NODE_PARAMS& params,
+    std::string key) {
   CUgraphNode node;
   CHECK_CUDA_ERROR(cuGraphAddKernelNode(&node, graph_, NULL, 0, &params));
-  insert_graph_dependencies(GraphNode{node, "K"});
+  insert_graph_dependencies(GraphNode{node, std::move(key)});
   return node;
 }
 

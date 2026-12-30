@@ -2,6 +2,7 @@
 
 #include "mlx/backend/common/broadcasting.h"
 #include "mlx/backend/cuda/device.h"
+#include "mlx/backend/cuda/quantized/cutlass_qqmm.h"
 #include "mlx/backend/cuda/quantized/qmm/qmm.h"
 #include "mlx/backend/cuda/quantized/qqmm_impl.h"
 #include "mlx/backend/cuda/quantized/qqmm_utils.h"
@@ -135,13 +136,15 @@ void QQMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   int N = w_pre.shape(-2); // transposed
   int K = x_pre.shape(-1);
 
-  // Reroute to qmm when: unaligned, no support in cuBLAS, or doing GEMV.
+  // Reroute to qmm when: unaligned, no Tensor Core path, or doing GEMV.
   bool aligned = (K % (128 / bits_x) == 0) && ((N * out.itemsize()) % 16 == 0);
   bool can_use_cublas = aligned && (mode_x_ == mode_w_) &&
       (mode_x_ == QuantizationMode::Nvfp4 ||
        mode_x_ == QuantizationMode::Mxfp8) &&
       (device.compute_capability_major() >= 10);
-  bool use_qmm = (!can_use_cublas) || (M == 1);
+  bool can_use_cutlass = !can_use_cublas &&
+      cutlass_qqmm_supported(device, mode_x_, mode_w_, M, N, K, out.dtype());
+  bool use_qmm = (!can_use_cublas && !can_use_cutlass) || (M == 1);
 
   // Quantize weights.
   auto [w_q, scales_w] = !w_quantized
@@ -210,6 +213,12 @@ void QQMatmul::eval_gpu(const std::vector<array>& inputs, array& out) {
   // Pre-quantized weights arrive with linear scales.
   if (w_quantized) {
     scales_w = pad_and_swizzle_scales(scales_w, encoder, s);
+  }
+
+  if (can_use_cutlass) {
+    cutlass_qqmm(
+        encoder, M, N, K, out, x_q, w_q, scales_x, scales_w, mode_x_, mode_w_);
+    return;
   }
 
   GemmScalars scalars;
