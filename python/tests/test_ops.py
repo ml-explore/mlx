@@ -4238,6 +4238,32 @@ class TestOps(mlx_tests.MLXTestCase):
         out_t = mx.clip(a, a_min=0.0, a_max=mx.array(1.0)).dtype
         self.assertEqual(out_t, mx.float32)
 
+    def test_clip_optional_bounds(self):
+        a = np.array([-3, 2, 8], dtype=np.int32)
+        x = mx.array(a)
+        self.assertEqualArray(mx.clip(x), x)
+        self.assertEqualArray(mx.clip(x, None, None), x)
+
+        lower_only = mx.array(np.clip(a, 0, None))
+        self.assertEqualArray(mx.clip(x, min=0), lower_only)
+        self.assertEqualArray(mx.clip(x, 0), lower_only)
+        self.assertEqualArray(mx.clip(x, max=5), mx.array(np.clip(a, None, 5)))
+
+        expected = mx.array(np.clip(a, 0, 5))
+        self.assertEqualArray(mx.clip(x, min=0, max=5), expected)
+        self.assertEqualArray(mx.clip(x, 0, max=5), expected)
+        self.assertEqualArray(mx.clip(x, a_min=0, a_max=5), expected)
+        self.assertEqualArray(mx.clip(x, 0, a_max=5), expected)
+
+        with self.assertRaises(TypeError):
+            mx.clip(x, a_min=0, max=5)
+        with self.assertRaises(TypeError):
+            mx.clip(x, min=0, a_max=5)
+        with self.assertRaises(TypeError):
+            mx.clip(x, a_min=None, a_max=5, min=0)
+        with self.assertRaises(TypeError):
+            mx.clip(x, 0, min=1)
+
     def test_linspace(self):
         # Test default num = 50
         a = mx.linspace(0, 1)

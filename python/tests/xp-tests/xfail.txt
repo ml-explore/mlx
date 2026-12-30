@@ -90,7 +90,7 @@ array_api_tests/test_signatures.py::test_func_signature[reshape]
 array_api_tests/test_signatures.py::test_func_signature[argsort]
 ### Missing arguments `descending` `stable`
 array_api_tests/test_signatures.py::test_func_signature[sort]
-### Missing `min` argument
+### The signature test has no sample value for `min` when it cannot inspect `clip`.
 array_api_tests/test_signatures.py::test_func_signature[clip]
 
 
@@ -102,10 +102,6 @@ array_api_tests/test_operators_and_elementwise_functions.py::test_binary_with_sc
 ## Missing complex kernels
 array_api_tests/test_operators_and_elementwise_functions.py::test_acosh
 array_api_tests/test_operators_and_elementwise_functions.py::test_asinh
-
-## Missing arguments
-### edge case
-array_api_tests/test_operators_and_elementwise_functions.py::test_clip
 
 ## Loss of precision in the complex plane
 array_api_tests/test_operators_and_elementwise_functions.py::test_acos
@@ -235,7 +231,6 @@ array_api_tests/test_special_cases.py::test_unary[asinh(real(x_i) is NaN and isf
 array_api_tests/test_special_cases.py::test_unary[asinh(real(x_i) is NaN and imag(x_i) is +infinity) -> \u00b1infinity + NaN j]
 array_api_tests/test_special_cases.py::test_unary[asinh(real(x_i) is NaN and imag(x_i) is NaN) -> NaN + NaN j]
 array_api_tests/test_special_cases.py::test_unary[atan(x_i is -0) -> -0]
-array_api_tests/test_special_cases.py::test_unary[clip(x_i is NaN) -> NaN]
 array_api_tests/test_special_cases.py::test_unary[cosh(real(x_i) is +0 and imag(x_i) is +infinity) -> NaN + 0j]
 array_api_tests/test_special_cases.py::test_unary[cosh(real(x_i) is +0 and imag(x_i) is NaN) -> NaN + 0j]
 array_api_tests/test_special_cases.py::test_unary[cosh(real(x_i) is +infinity and imag(x_i) is +0) -> +infinity + 0j]

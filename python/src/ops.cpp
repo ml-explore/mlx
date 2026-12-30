@@ -3773,44 +3773,60 @@ void init_ops(nb::module_& m) {
         Returns:
             array: The resulting repeated array.
       )pbdoc");
+  auto clip = [](const mx::array& a,
+                 const std::optional<ScalarOrArray>& min,
+                 const std::optional<ScalarOrArray>& max,
+                 mx::StreamOrDevice s) {
+    if (!min && !max) {
+      return a;
+    }
+    std::optional<mx::array> min_, max_;
+    if (min) {
+      min_ = to_arrays(a, *min).second;
+    }
+    if (max) {
+      max_ = to_arrays(a, *max).second;
+    }
+    return mx::clip(a, min_, max_, s);
+  };
   m.def(
       "clip",
-      [](const mx::array& a,
-         const std::optional<ScalarOrArray>& min,
-         const std::optional<ScalarOrArray>& max,
-         mx::StreamOrDevice s) {
-        std::optional<mx::array> min_ = std::nullopt;
-        std::optional<mx::array> max_ = std::nullopt;
-        if (min) {
-          min_ = to_arrays(a, min.value()).second;
-        }
-        if (max) {
-          max_ = to_arrays(a, max.value()).second;
-        }
-        return mx::clip(a, min_, max_, s);
-      },
+      clip,
+      nb::arg(),
+      "min"_a = nb::none(),
+      "max"_a = nb::none(),
+      nb::kw_only(),
+      "stream"_a = nb::none(),
+      nb::sig(
+          "def clip(a: array, /, min: scalar | array | None = None, max: scalar | array | None = None, *, stream: StreamOrDevice = None) -> array"),
+      R"pbdoc(
+        Clip the values of the array between the given minimum and maximum.
+
+        Omit either limit or pass ``None`` to leave that side unbounded.
+        With no limits, the values stay unchanged. The input ``a`` and the
+        limits must broadcast with one another.
+
+        You can also use ``a_min`` and ``a_max`` together. Do not mix these
+        names with ``min`` or ``max`` in the same call.
+
+        Args:
+            a (array): Input array.
+            min (scalar or array, optional): Lower limit. Defaults to ``None``.
+            max (scalar or array, optional): Upper limit. Defaults to ``None``.
+
+        Returns:
+            array: The clipped array.
+      )pbdoc");
+  m.def(
+      "clip",
+      clip,
       nb::arg(),
       "a_min"_a.none(),
       "a_max"_a.none(),
       nb::kw_only(),
       "stream"_a = nb::none(),
       nb::sig(
-          "def clip(a: array, /, a_min: scalar | array | None, a_max: scalar | array | None, *, stream: StreamOrDevice = None) -> array"),
-      R"pbdoc(
-        Clip the values of the array between the given minimum and maximum.
-
-        If either ``a_min`` or ``a_max`` are ``None``, then corresponding edge
-        is ignored. At least one of ``a_min`` and ``a_max`` cannot be ``None``.
-        The input ``a`` and the limits must broadcast with one another.
-
-        Args:
-            a (array): Input array.
-            a_min (scalar or array or None): Minimum value to clip to.
-            a_max (scalar or array or None): Maximum value to clip to.
-
-        Returns:
-            array: The clipped array.
-      )pbdoc");
+          "def clip(a: array, /, a_min: scalar | array | None, a_max: scalar | array | None, *, stream: StreamOrDevice = None) -> array"));
   m.def(
       "pad",
       [](const mx::array& a,
