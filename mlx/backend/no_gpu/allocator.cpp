@@ -1,7 +1,10 @@
 // Copyright © 2023-2026 Apple Inc.
 
 #include <algorithm>
+#include <limits>
 #include <mutex>
+#include <sstream>
+#include <stdexcept>
 
 #include "mlx/allocator.h"
 #include "mlx/backend/common/buffer_cache.h"
@@ -105,11 +108,17 @@ Buffer CommonAllocator::malloc(size_t size) {
   }
   lk.unlock();
 
-  // Cache miss: allocate from OS
-  void* ptr = std::malloc(size + sizeof(size_t));
-  if (ptr != nullptr) {
-    *static_cast<size_t*>(ptr) = size;
+  // Cache miss: allocate from OS, with the size stored before the data
+  void* ptr = nullptr;
+  if (size <= std::numeric_limits<size_t>::max() - sizeof(size_t)) {
+    ptr = std::malloc(size + sizeof(size_t));
   }
+  if (ptr == nullptr) {
+    std::ostringstream msg;
+    msg << "[malloc] Unable to allocate " << size << " bytes.";
+    throw std::runtime_error(msg.str());
+  }
+  *static_cast<size_t*>(ptr) = size;
   lk.lock();
   active_memory_ += size;
   peak_memory_ = std::max(active_memory_, peak_memory_);
