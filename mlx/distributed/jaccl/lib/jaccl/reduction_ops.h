@@ -259,12 +259,8 @@ struct MinOp<bfloat16_t> {
 // Deterministic, alias-safe K-way reduction (ptrs[r] may equal out).
 // Reduces ranks in fixed 0, 1, ..., K-1 order and writes `out` only once.
 template <typename T, typename ReduceOp>
-inline void reduce_n(
-    const ReduceOp& op,
-    const T* const* ptrs,
-    int K,
-    T* out,
-    size_t N) {
+inline void
+reduce_n(const ReduceOp& op, const T* const* ptrs, int K, T* out, size_t N) {
   if (K <= 0 || N == 0) {
     return;
   }
@@ -400,11 +396,8 @@ __attribute__((target("arch=armv8.6-a"))) inline void native_bf16_sum_n(
   }
 }
 
-inline void neon_f32_sum_n(
-    const float* const* ptrs,
-    int K,
-    float* out,
-    size_t N) {
+inline void
+neon_f32_sum_n(const float* const* ptrs, int K, float* out, size_t N) {
   size_t i = 0;
   if (K == 4) {
     const float* p0 = ptrs[0];

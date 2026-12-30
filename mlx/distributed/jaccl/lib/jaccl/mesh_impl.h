@@ -431,9 +431,8 @@ class MeshImpl {
         int64_t elems = std::min(N, total - w);
         const T* ptrs[MESH_MAX_PEERS];
         for (int p = 0; p < size_; p++) {
-          ptrs[p] = (p == rank_)
-              ? (our_chunk + w)
-              : scatter_recv_buffer(sz, b, p).begin<T>();
+          ptrs[p] = (p == rank_) ? (our_chunk + w)
+                                 : scatter_recv_buffer(sz, b, p).begin<T>();
         }
         reduce_n(reduce_op, ptrs, size_, out + w, elems);
 
@@ -688,9 +687,8 @@ class MeshImpl {
         int64_t relems = std::min(N, total - roff);
         const T* ptrs[MESH_MAX_PEERS];
         for (int p = 0; p < size_; p++) {
-          ptrs[p] = (p == rank_)
-              ? (our_chunk + roff)
-              : peer_recv_buffer(sz, rb, p).begin<T>();
+          ptrs[p] = (p == rank_) ? (our_chunk + roff)
+                                 : peer_recv_buffer(sz, rb, p).begin<T>();
         }
         reduce_n(reduce_op, ptrs, size_, out + roff, relems);
         sync.done[my_reduce_rc].store(1, std::memory_order_release);
