@@ -744,6 +744,10 @@ normalize_slice(const Shape& shape, Shape& start, Shape& stop, Shape& strides) {
     auto e = stop[i];
     e = e < 0 ? e + n : e;
 
+    if (strides[i] == 0) {
+      throw std::invalid_argument("[slice] Slice stride cannot be zero.");
+    }
+
     // Note: -ve strides require start >= stop
     if (strides[i] < 0) {
       has_neg_strides = true;

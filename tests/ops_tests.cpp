@@ -271,6 +271,10 @@ TEST_CASE("test slice") {
   out = slice(x, {0}, {1}, {10});
   CHECK_EQ(out.item<int>(), 3);
 
+  CHECK_THROWS_AS(slice(x, {0}, {1}, {0}), std::invalid_argument);
+  CHECK_THROWS_AS(
+      slice_update(x, array({9}), {0}, {1}, {0}), std::invalid_argument);
+
   x = array({0, 1, 2, 3, 4, 5, 6, 7}, {2, 4});
   out = slice(x, {0, 0}, {2, 2});
   CHECK(array_equal(out, array({0, 1, 4, 5}, {2, 2})).item<bool>());
