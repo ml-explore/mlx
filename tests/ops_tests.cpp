@@ -3830,6 +3830,27 @@ TEST_CASE("outer") {
   CHECK(array_equal(z, expected).item<bool>());
 }
 
+TEST_CASE("test inner with offset inputs") {
+  auto x = add(remainder(arange(300), array(7)), array(1));
+  auto y = add(remainder(arange(300), array(5)), array(1));
+  for (auto dtype : {float32, float16, bfloat16}) {
+    auto a = astype(x, dtype);
+    auto b = astype(y, dtype);
+    eval(a, b);
+    for (int n : {8, 31, 64}) {
+      for (int offset : {0, 1, 2, 3}) {
+        auto as = slice(a, {0}, {n});
+        auto bs = slice(b, {offset}, {offset + n});
+        auto expected =
+            sum(multiply(slice(x, {0}, {n}), slice(y, {offset}, {offset + n})));
+        CHECK_EQ(
+            astype(inner(as, bs), float32).item<float>(),
+            astype(astype(expected, dtype), float32).item<float>());
+      }
+    }
+  }
+}
+
 TEST_CASE("inner") {
   CHECK_THROWS_AS(
       inner(reshape(arange(5.), {1, 5}), reshape(arange(6.), {2, 3})),

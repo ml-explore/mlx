@@ -49,7 +49,7 @@ endfunction(build_kernel)
 
 build_kernel(arg_reduce)
 build_kernel(conv steel/conv/params.h)
-build_kernel(dot)
+build_kernel(dot dot.h)
 build_kernel(gather_mm_offsets)
 build_kernel(layer_norm)
 build_kernel(qr qr.h steel/gemm/mma.h)

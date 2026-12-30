@@ -31,9 +31,9 @@ template <
     if (idx + VEC <= n) {
       MLX_MTL_PRAGMA_UNROLL
       for (int j = 0; j < VEC; j += 4) {
-        c += float4(*reinterpret_cast<const device metal::vec<T, 4>*>(
+        c += float4(*reinterpret_cast<const device metal::packed_vec<T, 4>*>(
                  a + idx + j)) *
-            float4(*reinterpret_cast<const device metal::vec<T, 4>*>(
+            float4(*reinterpret_cast<const device metal::packed_vec<T, 4>*>(
                 b + idx + j));
       }
     } else {
