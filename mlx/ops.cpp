@@ -5170,7 +5170,11 @@ array quantized_matmul(
     inputs = {x, w, scales};
   }
 
-  if (x.ndim() > 2 && w.ndim() > 2) {
+  bool expand_x = x.ndim() == 1 && w.ndim() > 2;
+  if (expand_x) {
+    inputs[0] = expand_dims(inputs[0], 0, s);
+  }
+  if (w.ndim() > 2) {
     inputs = broadcast_arrays(inputs, {-2, -1}, s);
   }
   if (global_scale.has_value()) {
@@ -5178,12 +5182,13 @@ array quantized_matmul(
   }
   auto out_shape = inputs[0].shape();
   out_shape.back() = w_outer_dims;
-  return array(
+  auto out = array(
       std::move(out_shape),
       dtype,
       std::make_shared<QuantizedMatmul>(
           to_stream(s), group_size, bits, qmode, transpose),
       std::move(inputs));
+  return expand_x ? squeeze(out, -2, s) : out;
 }
 
 void validate_qqmm_mode(std::string_view tag, QuantizationMode qmode) {
