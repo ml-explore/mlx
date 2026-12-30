@@ -179,3 +179,63 @@ instantiate_kernel("tri_inv_right", tri_inv_merge, false, block)
 instantiate_kernel("tri_inv_left_small", tri_inv_merge, true, small_tile)
 instantiate_kernel("tri_inv_right_small", tri_inv_merge, false, small_tile)
 instantiate_kernel("tri_inv_finish", tri_inv_blocks, true)
+
+// LAPACK GETRI solves X L = U^-1 from right to left, with a unit diagonal in L.
+kernel void getri(
+    device const float* lu,
+    device float* x,
+    constant int& n,
+    uint3 tile [[threadgroup_position_in_grid]],
+    ushort simd [[simdgroup_index_in_threadgroup]],
+    ushort lane [[thread_index_in_simdgroup]]) {
+  using Frag = BaseMMAFrag<float, 8, 8>;
+  constexpr int frag = Frag::kFragRows, count = block / frag;
+  const size_t offset = size_t(tile.z) * n * n;
+  lu += offset;
+  x += offset;
+  auto xy = Frag::get_coord(lane);
+  const int row = tile.x * frag;
+  threadgroup float partial[frag][frag][block];
+
+  for (int j = (n - 1) / block * block; j >= 0; j -= block) {
+    // Split the update from the solved columns across the simdgroups.
+    MMATile<float, 1, count> acc;
+    for (int k = j + block + frag * simd; k < n; k += frag * frag) {
+      MMATile<float, 1, 1> lhs;
+      MMATile<float, 1, count> rhs;
+      Frag::load_safe(
+          lhs.frag_at(0, 0), x, size_t(n), 1, n, n, row + xy.y, k + xy.x);
+      for (short t = 0; t < count; ++t) {
+        int col = j + frag * t + xy.x;
+        Frag::load_safe(
+            rhs.frag_at(0, t), lu, size_t(n), 1, n, n, k + xy.y, col);
+      }
+      tile_matmad(acc, lhs, rhs, acc);
+    }
+    for (short t = 0; t < count; ++t) {
+      Frag::store(
+          acc.frag_at(0, t), &partial[simd][xy.y][frag * t + xy.x], block, 1);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    // Solve one row per simdgroup, with one column per lane.
+    int col = j + lane, r = row + simd;
+    // Accumulate small corrections before adding them to the right-hand side.
+    float rhs = r < n && col < n ? x[size_t(r) * n + col] : 0;
+    float v = 0;
+    for (int t = 0; t < frag; ++t) {
+      v -= partial[t][simd][lane];
+    }
+#pragma clang loop unroll(full)
+    for (int k = block - 1; k > 0; --k) {
+      float y = simd_broadcast(rhs + v, k);
+      if (lane < k && j + k < n) {
+        v = fma(-lu[size_t(j + k) * n + col], y, v);
+      }
+    }
+    if (r < n && col < n) {
+      x[size_t(r) * n + col] = rhs + v;
+    }
+    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+  }
+}

@@ -2795,12 +2795,8 @@ array argmin(
     int axis,
     bool keepdims /* = false */,
     StreamOrDevice s /* = {} */) {
-  if (a.size() == 0) {
-    throw std::invalid_argument(
-        "[argmin] Cannot argmin reduce zero size array.");
-  }
   auto [out_shape, sorted_axes, is_noop] =
-      compute_reduce_shape({axis}, a.shape());
+      compute_reduce_shape({axis}, a.shape(), "argmin");
   auto out = (is_noop)
       ? zeros(out_shape, uint32, s)
       : array(
@@ -2832,12 +2828,8 @@ array argmax(
     int axis,
     bool keepdims /* = false */,
     StreamOrDevice s /* = {} */) {
-  if (a.size() == 0) {
-    throw std::invalid_argument(
-        "[argmax] Cannot argmax reduce zero size array.");
-  }
   auto [out_shape, sorted_axes, is_noop] =
-      compute_reduce_shape({axis}, a.shape());
+      compute_reduce_shape({axis}, a.shape(), "argmax");
   auto out = (is_noop)
       ? zeros(out_shape, uint32, s)
       : array(
@@ -3582,9 +3574,6 @@ array exp(const array& a, StreamOrDevice s /* = {} */) {
 }
 
 array expm1(const array& a, StreamOrDevice s /* = {} */) {
-  if (a.dtype() == complex64) {
-    throw std::invalid_argument("[expm1] Not supported for complex64.");
-  }
   auto dtype = at_least_float(a.dtype());
   auto input = astype(a, dtype, s);
   return array(

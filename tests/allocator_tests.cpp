@@ -56,6 +56,14 @@ TEST_CASE("test size of a zero-sized allocation") {
   CHECK_EQ(y.size(), 0);
 }
 
+TEST_CASE("test free can skip the cache") {
+  clear_cache();
+  size_t size = 1 << 20;
+  auto buffer = allocator::allocator().malloc(size);
+  allocator::allocator().free(buffer, /* skip_cache = */ true);
+  CHECK_LT(get_cache_memory(), size);
+}
+
 TEST_CASE("test peak memory is the largest active memory") {
   clear_cache();
   reset_peak_memory();

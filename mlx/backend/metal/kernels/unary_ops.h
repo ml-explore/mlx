@@ -191,6 +191,17 @@ struct Expm1 {
   T operator()(T x) thread {
     return static_cast<T>(expm1f(static_cast<float>(x)));
   };
+  complex64_t operator()(complex64_t z) thread {
+    float x = z.real;
+    float y = z.imag;
+    if (y == 0) { // adding zero turns -0 into +0
+      return {expm1f(x) + 0.0f, y};
+    }
+    float s = metal::precise::sin(0.5f * y);
+    float cos_y;
+    float sin_y = metal::precise::sincos(y, cos_y);
+    return {expm1f(x) * cos_y - 2.0f * s * s, metal::precise::exp(x) * sin_y};
+  };
 };
 
 struct Floor {

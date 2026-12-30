@@ -691,6 +691,10 @@ inline bool use_qmv_mma(
     }
   } else { // fp quantization
     if (nax) {
+      // qmv_nax does not have a blockwise fp8 kernel.
+      if (mode == QuantizationMode::Fp8) {
+        return false;
+      }
       // Below 2048, nvfp4 with few rows is faster on qmv_wide, which runs for
       // M < 8 or M * N < 16384.
       bool nvfp4_wide = (mode == QuantizationMode::Nvfp4) &&
@@ -1441,16 +1445,31 @@ void qmm(
   int bk = 32;
   int bn = 32;
 
+  bool ultra = d.get_architecture().back() == 'd';
+  bool pad_free = (ceildiv(M, 32) % 2) == 0;
+  int min_tgs_64 = ultra ? 1024 : 160;
+
   // Tune for larger tile with Fp4HalfLoader.
   if (use_fp4_half_loader(x, mode, bits) && transpose) {
-    bool ultra = d.get_architecture().back() == 'd';
-    bool pad_free = (ceildiv(M, 32) % 2) == 0;
     bool pad_ok = M > ((d.get_architecture_gen() < 15 && !ultra) ? 256 : 2048);
     int tgs_64 = ceildiv(N, 64) * ceildiv(M, 64) * B;
-    int min_tgs_64 = ultra ? 1024 : 160;
     if ((pad_free || pad_ok) && (tgs_64 >= min_tgs_64)) {
       bm = 64;
       bn = 64;
+    }
+  }
+
+  bool aligned_n = transpose && (N % bn == 0);
+  bool batched = B > 1;
+  if (mode == "affine" && aligned_n && !batched) {
+    // Reuse weights across twice as many rows if the grid stays large enough.
+    int tgs_64 = (N / bn) * ceildiv(M, 64);
+    if (pad_free && tgs_64 >= min_tgs_64) {
+      bm = 64;
+    } else {
+      // The unbatched alN_1 AOT slot is repurposed for bm=64; use alN_0 on
+      // fallback.
+      aligned_n = false;
     }
   }
 
@@ -1459,8 +1478,6 @@ void qmm(
 
   std::string kname;
   kname.reserve(64);
-  bool aligned_n = transpose && (N % bn == 0);
-  bool batched = B > 1;
   std::string type_string = get_type_string(x.dtype());
   concatenate(
       kname,
@@ -1476,7 +1493,7 @@ void qmm(
       "_bm_",
       bm,
       "_bn_",
-      bm);
+      bn);
   std::string template_def;
   MTL::ComputePipelineState* kernel = get_quantized_kernel_wrapped(
       d,
