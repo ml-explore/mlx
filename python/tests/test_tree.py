@@ -155,6 +155,39 @@ class TestTreeUtils(mlx_tests.MLXTestCase):
         self.assertTrue(mx.array_equal(vector3[0], mx.array([0, 2])))
         self.assertTrue(mx.array_equal(vector3[1], mx.array(4)))
 
+    def test_tree_reduce(self):
+        tree = {"a": [1, 2, 3], "b": [4, 5]}
+        self.assertEqual(mlx.utils.tree_reduce(lambda acc, x: acc + x, tree, 0), 15)
+
+        # Counting leaves via the initializer-driven accumulator.
+        self.assertEqual(
+            mlx.utils.tree_reduce(lambda acc, x: acc + 1, tree, 0), 5
+        )
+
+    def test_tree_reduce_no_initializer(self):
+        # With no initializer, the first leaf visited seeds the accumulator
+        # instead of being combined with an initial value via fn.
+        tree = {"a": [3, 1, 4], "b": [1, 5]}
+        self.assertEqual(mlx.utils.tree_reduce(max, tree), 5)
+        self.assertEqual(mlx.utils.tree_reduce(min, tree), 1)
+
+    def test_tree_reduce_empty(self):
+        # An empty tree with no leaves leaves the accumulator untouched.
+        self.assertEqual(mlx.utils.tree_reduce(lambda acc, x: acc + x, [], 0), 0)
+        self.assertIsNone(mlx.utils.tree_reduce(lambda acc, x: acc + x, {}))
+
+    def test_tree_reduce_is_leaf(self):
+        # is_leaf lets a container (here, a list) be treated as a leaf
+        # itself rather than recursed into.
+        tree = {"a": [1, 2, 3], "b": [4, 5]}
+        total = mlx.utils.tree_reduce(
+            lambda acc, x: acc + len(x),
+            tree,
+            0,
+            is_leaf=lambda x: isinstance(x, list),
+        )
+        self.assertEqual(total, 5)
+
     def test_tree_unflatten_integer_key_collision(self):
         # Non-canonical integer-like keys (e.g. "01") must not silently
         # collide with "1" and shift later values. Fall back to dict tree.
