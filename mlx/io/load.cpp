@@ -152,8 +152,8 @@ int64_t pread(int fd, void* buf, uint64_t size, uint64_t offset) {
 
 // Share delete access, so that a save can replace the file while it is open.
 int open_for_read(const std::string& file_path) {
-  HANDLE file = CreateFileA(
-      file_path.c_str(),
+  HANDLE file = CreateFileW(
+      io::utf8_path(file_path).c_str(),
       GENERIC_READ,
       FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
       nullptr,
@@ -514,9 +514,10 @@ void write_and_replace(
 void write_and_replace(
     const std::string& file,
     const std::function<void(const std::string&)>& write) {
-  write_and_replace(
-      std::filesystem::path(file),
-      [&](const std::filesystem::path& tmp) { write(tmp.string()); });
+  write_and_replace(utf8_path(file), [&](const std::filesystem::path& tmp) {
+    auto path = tmp.u8string();
+    write(std::string(path.begin(), path.end()));
+  });
 }
 
 ThreadPool& thread_pool() {

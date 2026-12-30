@@ -101,6 +101,17 @@ class TestLoad(mlx_tests.MLXTestCase):
             with self.assertRaises(RuntimeError):
                 mx.load(save_file)
 
+    def test_non_ascii_path(self):
+        expected = np.arange(4, dtype=np.float32)
+
+        save_file = os.path.join(self.test_dir, "mlx_中文.npy")
+        mx.save(save_file, mx.array(expected))
+        np.testing.assert_array_equal(np.load(save_file), expected)
+
+        save_file = os.path.join(self.test_dir, "npy_中文.npy")
+        np.save(save_file, expected)
+        np.testing.assert_array_equal(mx.load(save_file), expected)
+
     def test_load_npy_read_error(self):
         save_file = os.path.join(self.test_dir, "truncated.npy")
         expected = np.arange(16, dtype=np.float32)

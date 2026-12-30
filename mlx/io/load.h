@@ -36,6 +36,11 @@ namespace io {
 
 ThreadPool& thread_pool();
 
+// `path` is UTF-8, but Windows reads narrow strings as the ANSI code page.
+inline std::filesystem::path utf8_path(const std::string& path) {
+  return std::u8string(path.begin(), path.end());
+}
+
 // Calls `write` with a temporary path next to `file`, then renames that file
 // over `file`. If `write` throws, an existing `file` is left unchanged. A
 // symlink at `file` is followed, and the replaced file keeps its permissions.
@@ -170,8 +175,15 @@ class FileWriter : public Writer {
   // they may still read from the file.
   void open() override {
     if (fd_ < 0 && !file_path_.empty()) {
+#ifdef _WIN32
+      fd_ = ::_wopen(
+          utf8_path(file_path_).c_str(),
+          O_CREAT | O_WRONLY | O_TRUNC | O_BINARY,
+          0644);
+#else
       fd_ = ::open(
           file_path_.c_str(), O_CREAT | O_WRONLY | O_TRUNC | O_BINARY, 0644);
+#endif
     }
   }
 
