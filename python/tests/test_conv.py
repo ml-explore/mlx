@@ -1642,6 +1642,8 @@ class TestConv(mlx_tests.MLXTestCase):
         whole = 1 << 20
 
         def run(x, w, padding, env):
+            # A recycled buffer could still hold the expected output.
+            mx.clear_cache()
             with mx.config.scoped_update(**env):
                 y = mx.conv_general(x, w, padding=padding)
                 mx.eval(y)
@@ -1693,6 +1695,42 @@ class TestConv(mlx_tests.MLXTestCase):
         fallback = run(x, w, 1, {ws_key: budget, rows_key: whole})
         self.assertFalse(np.array_equal(untiled, fallback))
         self.assertTrue(np.allclose(untiled, fallback, atol=1e-3))
+
+        # Too small for even one step of rows: must fall back.
+        fallback = run(x, w, 1, {ws_key: 1, rows_key: 4})
+        self.assertFalse(np.array_equal(untiled, fallback))
+        self.assertTrue(np.allclose(untiled, fallback, atol=1e-3))
+
+        # One row of 2049 tiles is over the limit, so each step takes one row.
+        x, w = inputs((1, 12, 12294, 32), 224)
+        untiled = run(x, w, 1, {rows_key: whole})
+        self.assertTrue(np.array_equal(untiled, run(x, w, 1, {})))
+
+    @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
+    def test_conv2d_winograd_batch_tiling_default(self):
+        # One image has 1156 tiles, so a step fits one image but not three.
+        np.random.seed(0)
+        x = mx.array(np.random.normal(size=(3, 200, 200, 32)).astype(np.float32))
+        w = np.random.normal(size=(224, 3, 3, 32)) * 0.05
+        w = mx.array(w.astype(np.float32))
+        mx.eval(x, w)
+
+        def run(env):
+            # A recycled buffer could still hold the expected output.
+            mx.clear_cache()
+            with mx.config.scoped_update(**env):
+                mx.synchronize()
+                mx.reset_peak_memory()
+                held = mx.get_active_memory()
+                y = mx.conv2d(x, w, padding=1)
+                mx.eval(y)
+                mx.synchronize()
+                return np.array(y), mx.get_peak_memory() - held - y.nbytes
+
+        untiled, untiled_scratch = run({"MLX_CONV_WINOGRAD_TILE_BATCH": 3})
+        tiled, tiled_scratch = run({})
+        self.assertTrue(np.array_equal(untiled, tiled))
+        self.assertLess(tiled_scratch, untiled_scratch / 2)
 
     @unittest.skipIf(not mx.metal.is_available(), "requires Metal")
     def test_conv2d_winograd_disable(self):

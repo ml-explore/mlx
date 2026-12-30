@@ -58,16 +58,18 @@ inline auto winograd_padded_size(const MLXConvParams<2>& conv_params) {
   return std::make_tuple(padded_h, padded_w);
 }
 
-// Return how many rows of winograd tiles to compute per each step. One large
-// image needs several times its size as scratch space when done at once, and
-// the gemm is just as fast with this many tiles.
+// Limit of tiles per step. A large input needs several times its size as
+// scratch space when done at once, and the gemm is just as fast with this many
+// tiles.
+constexpr int winograd_max_tiles = 2048;
+
+// Return how many rows of winograd tiles to compute per each step.
 inline int winograd_row_step(const MLXConvParams<2>& conv_params) {
-  constexpr int max_tiles = 2048;
   int tiles_h = ceildiv(conv_params.oS[0], 6);
   int tiles_w = ceildiv(conv_params.oS[1], 6);
   int rows = config::get("MLX_CONV_WINOGRAD_TILE_ROWS", 0);
   if (rows <= 0) {
-    rows = std::max(max_tiles / tiles_w, 1);
+    rows = std::max(winograd_max_tiles / tiles_w, 1);
     // Make the steps even, a short last one would be slow.
     rows = ceildiv(tiles_h, ceildiv(tiles_h, rows));
   }
@@ -133,7 +135,11 @@ inline int winograd_batch_step(
   if ((safe_n < total_n) && (safe_n * tiles_per_n < min_rows_per_tile)) {
     return 0;
   }
-  return safe_n;
+
+  // Limit the tiles of the whole step, with even steps as for the rows.
+  int step_n = std::max(winograd_max_tiles / tiles_per_n, 1);
+  step_n = ceildiv(total_n, ceildiv(total_n, step_n));
+  return std::min(step_n, safe_n);
 }
 
 template <int N>
