@@ -1329,6 +1329,8 @@ void depthwise_conv_2D_gpu(
   const int ker_w = conv_params.wS[1];
   const int str_h = conv_params.str[0];
   const int str_w = conv_params.str[1];
+  const int dil_h = conv_params.kdil[0];
+  const int dil_w = conv_params.kdil[1];
   const bool do_flip = conv_params.flip;
   const int pairs = conv_params.C / 2;
 
@@ -1341,6 +1343,8 @@ void depthwise_conv_2D_gpu(
       {&ker_w, MTL::DataType::DataTypeInt, 01},
       {&str_h, MTL::DataType::DataTypeInt, 10},
       {&str_w, MTL::DataType::DataTypeInt, 11},
+      {&dil_h, MTL::DataType::DataTypeInt, 20},
+      {&dil_w, MTL::DataType::DataTypeInt, 21},
       {&weight_pairs, MTL::DataType::DataTypeInt, 100},
       {&do_flip, MTL::DataType::DataTypeBool, 200},
   };
@@ -1355,6 +1359,8 @@ void depthwise_conv_2D_gpu(
   "_ker_w_", ker_w,
   "_str_h_", str_h,
   "_str_w_", str_w,
+  "_dil_h_", dil_h,
+  "_dil_w_", dil_w,
   "_weight_pairs_", weight_pairs,
   "_do_flip_", do_flip ? 't' : 'n'); // clang-format on
 
@@ -1367,8 +1373,11 @@ void depthwise_conv_2D_gpu(
   compute_encoder.set_output_array(out, 2);
   compute_encoder.set_bytes(conv_params, 3);
 
-  // Each thread computes four adjacent columns for a pair of channels.
-  const int strips = ceildiv(conv_params.oS[1], 4);
+  // Each thread computes four columns, one dilation apart, for a pair of
+  // channels.
+  const int strips = std::min<int64_t>(
+      conv_params.oS[1],
+      ceildiv(conv_params.oS[1], int64_t(4) * dil_w) * dil_w);
   if (weight_pairs) {
     constexpr int strips_per_group = 8;
     const int threads = weight_pairs * strips_per_group;
@@ -1451,9 +1460,9 @@ void dispatch_conv_2D_gpu(
       return explicit_gemm_conv_group_ND_gpu(s, d, in, wt, out, conv_params);
     }
 
-    if (C_per_group == 1 && O_per_group == 1 && is_kdil_one &&
-        conv_params.wS[0] <= 7 && conv_params.wS[1] <= 7 &&
-        conv_params.str[0] <= 2 && conv_params.str[1] <= 2 &&
+    if (C_per_group == 1 && O_per_group == 1 && conv_params.wS[0] <= 7 &&
+        conv_params.wS[1] <= 7 && conv_params.str[0] <= 4 &&
+        conv_params.str[1] <= 4 &&
         conv_params.wt_strides[1] == conv_params.wS[1] &&
         conv_params.C % 8 == 0 && conv_params.C == conv_params.O) {
       return depthwise_conv_2D_gpu(s, d, in, wt, out, conv_params);

@@ -181,6 +181,8 @@ constant int ker_h [[function_constant(00)]];
 constant int ker_w [[function_constant(01)]];
 constant int str_h [[function_constant(10)]];
 constant int str_w [[function_constant(11)]];
+constant int dil_h [[function_constant(20)]];
+constant int dil_w [[function_constant(21)]];
 constant int weight_pairs [[function_constant(100)]];
 constant bool do_flip [[function_constant(200)]];
 
@@ -199,7 +201,10 @@ template <typename T, typename IdxT>
   constexpr int cols = 4;
   const int span = (cols - 1) * str_w + ker_w;
   const IdxT pairs = p.C / 2;
-  const uint strips = (uint(p.oS[1]) + cols - 1) / cols;
+  // Each strip holds outputs one dilation apart, so that their windows overlap.
+  const uint strip_span = cols * dil_w;
+  const uint strips = min(
+      uint(p.oS[1]), (uint(p.oS[1]) + strip_span - 1) / strip_span * dil_w);
   IdxT index = gid.x;
   uint oh = gid.y;
   if constexpr (sizeof(IdxT) == 8) {
@@ -239,7 +244,11 @@ template <typename T, typename IdxT>
     }
   }
 
-  const IdxT ow = strip % strips * cols;
+  const IdxT col_strip = strip % strips;
+  const IdxT ow = col_strip / dil_w * strip_span + col_strip % dil_w;
+  if (ow >= p.oS[1]) {
+    return;
+  }
   const IdxT ih = IdxT(oh) * str_h - p.pad[0];
   const IdxT iw = ow * str_w - p.pad[1];
 
@@ -247,16 +256,17 @@ template <typename T, typename IdxT>
   float2 acc[cols] = {};
 
   for (int h = 0; h < ker_h; ++h) {
-    if (ih + h < 0 || ih + h >= p.iS[0] || p.iS[1] == 0) {
+    const IdxT y = ih + h * dil_h;
+    if (y < 0 || y >= p.iS[0] || p.iS[1] == 0) {
       continue;
     }
-    const auto row = in + (IdxT(gid.z) * p.iS[0] + ih + h) * p.iS[1] * pairs + c;
+    const auto row = in + (IdxT(gid.z) * p.iS[0] + y) * p.iS[1] * pairs + c;
 
-    // The maximum horizontal stride is 2 and the maximum filter width is 7.
-    vec<T, 2> window[(cols - 1) * 2 + 7];
+    // The maximum horizontal stride is 4 and the maximum filter width is 7.
+    vec<T, 2> window[(cols - 1) * 4 + 7];
     MLX_MTL_PRAGMA_UNROLL
     for (int i = 0; i < span; ++i) {
-      const IdxT x = iw + i;
+      const IdxT x = iw + i * dil_w;
       const IdxT col = clamp(x, IdxT(0), IdxT(p.iS[1] - 1));
       const auto value = vec<T, 2>(row[col * pairs]);
       window[i] = x >= 0 && x < p.iS[1] ? value : vec<T, 2>(0);
@@ -276,8 +286,8 @@ template <typename T, typename IdxT>
 
   out += ((IdxT(gid.z) * p.oS[0] + oh) * p.oS[1] + ow) * pairs + c;
   for (int j = 0; j < cols; ++j) {
-    if (ow + j < p.oS[1]) {
-      out[j * pairs] = vec<T, 2>(acc[j]);
+    if (ow + j * dil_w < p.oS[1]) {
+      out[j * dil_w * pairs] = vec<T, 2>(acc[j]);
     }
   }
 }
