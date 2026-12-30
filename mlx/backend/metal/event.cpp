@@ -3,6 +3,18 @@
 #include "mlx/backend/metal/event.h"
 #include "mlx/scheduler.h"
 
+#if defined(__SANITIZE_THREAD__)
+#define MLX_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define MLX_TSAN 1
+#endif
+#endif
+
+#ifdef MLX_TSAN
+#include <sanitizer/tsan_interface.h>
+#endif
+
 namespace mlx::core {
 
 ///////////////////////////////////////////////////////////////////////////////
@@ -25,11 +37,18 @@ EventImpl::~EventImpl() {
   mtl_event_.reset();
 }
 
+// TSan cannot see the ordering that the Metal shared event gives.
 void EventImpl::wait(uint64_t value) {
   mtl_event_->waitUntilSignaledValue(value, -1); // never times out
+#ifdef MLX_TSAN
+  __tsan_acquire(this);
+#endif
 }
 
 void EventImpl::signal(uint64_t value) {
+#ifdef MLX_TSAN
+  __tsan_release(this);
+#endif
   mtl_event_->setSignaledValue(value);
 }
 
@@ -72,8 +91,14 @@ void Event::signal(Stream stream) {
 }
 
 bool Event::is_signaled() const {
-  auto* mtl_event = cast<metal::EventImpl>().mtl_event();
-  return mtl_event->signaledValue() >= value();
+  auto& impl = cast<metal::EventImpl>();
+  bool signaled = impl.mtl_event()->signaledValue() >= value();
+#ifdef MLX_TSAN
+  if (signaled) {
+    __tsan_acquire(&impl);
+  }
+#endif
+  return signaled;
 }
 
 std::atomic<Error*>& Event::error() {

@@ -4,7 +4,34 @@
 
 #include <atomic>
 #include <chrono>
+#include <numeric>
 #include <thread>
+
+#if defined(__SANITIZE_THREAD__)
+#define MLX_TEST_TSAN 1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define MLX_TEST_TSAN 1
+#endif
+#endif
+
+#ifdef MLX_TEST_TSAN
+#include <fcntl.h>
+#include <spawn.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include <climits>
+#include <cstdio>
+#include <filesystem>
+#include <fstream>
+#include <sstream>
+#include <string>
+#include <vector>
+#ifdef __APPLE__
+#include <mach-o/dyld.h>
+#endif
+extern char** environ;
+#endif
 
 #include "mlx/mlx.h"
 #include "mlx/scheduler.h"
@@ -389,3 +416,137 @@ TEST_CASE("test cross stream fence ordering") {
     }
   }
 }
+
+TEST_CASE("test read a cpu stream output after eval") {
+  // Small, so TSan still holds the stream thread's writes when it checks.
+  constexpr int n = 1 << 10;
+  auto expected = static_cast<int64_t>(n) * (n - 1) / 2;
+  auto sum = [](const array& x) {
+    auto* p = x.data<int32_t>();
+    return std::accumulate(p, p + x.size(), int64_t{0});
+  };
+  SUBCASE("same thread") {
+    auto s = new_stream(Device::cpu);
+    auto x = astype(arange(n, uint32, s), int32, s);
+    async_eval(x);
+    eval(x);
+    CHECK_EQ(sum(x), expected);
+  }
+  SUBCASE("another thread") {
+    auto s = new_stream(Device::cpu);
+    auto x = astype(arange(n, uint32, s), int32, s);
+    std::atomic<bool> go{false};
+    int64_t total = 0;
+    std::thread t([&] {
+      while (!go.load()) {
+        std::this_thread::yield();
+      }
+      while (!x.is_available()) {
+        std::this_thread::yield();
+      }
+      total = sum(x);
+    });
+    async_eval(x);
+    go = true;
+    t.join();
+    CHECK_EQ(total, expected);
+  }
+}
+
+// A read that does not wait races with the stream thread. Run on its own by
+// the TSan check below, never as part of the suite.
+TEST_CASE("test read cpu stream output without waiting" * doctest::skip()) {
+  auto s = new_stream(Device::cpu);
+  constexpr int n = 1 << 10;
+  auto x = astype(arange(n, uint32, s), int32, s);
+  // Relaxed, so the reader gets no ordering from this thread.
+  std::atomic<const int32_t*> data{nullptr};
+  int64_t total = 0;
+  std::thread t([&] {
+    const int32_t* p = nullptr;
+    while (!(p = data.load(std::memory_order_relaxed))) {
+      std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(200));
+    total = std::accumulate(p, p + n, int64_t{0});
+  });
+  async_eval(x);
+  data.store(x.data<int32_t>(), std::memory_order_relaxed);
+  t.join();
+  x.wait();
+  CHECK(total >= 0);
+}
+
+#ifdef MLX_TEST_TSAN
+namespace {
+
+std::string executable_path() {
+#ifdef __APPLE__
+  char path[PATH_MAX];
+  uint32_t size = sizeof(path);
+  return _NSGetExecutablePath(path, &size) == 0 ? path : "";
+#else
+  char path[PATH_MAX];
+  auto n = readlink("/proc/self/exe", path, sizeof(path) - 1);
+  return n > 0 ? std::string(path, n) : "";
+#endif
+}
+
+// Run this binary with |args| in a new process and return its stderr.
+std::string run_in_new_process(std::vector<std::string> args) {
+  auto exe = executable_path();
+  REQUIRE_FALSE(exe.empty());
+  auto log = (std::filesystem::temp_directory_path() / "mlx-tsan-test-XXXXXX")
+                 .string();
+  int fd = mkstemp(log.data());
+  REQUIRE(fd >= 0);
+  close(fd);
+
+  std::vector<char*> argv{exe.data()};
+  for (auto& a : args) {
+    argv.push_back(a.data());
+  }
+  argv.push_back(nullptr);
+  posix_spawn_file_actions_t actions;
+  posix_spawn_file_actions_init(&actions);
+  posix_spawn_file_actions_addopen(
+      &actions, STDOUT_FILENO, "/dev/null", O_WRONLY, 0);
+  posix_spawn_file_actions_addopen(
+      &actions, STDERR_FILENO, log.c_str(), O_WRONLY | O_TRUNC, 0);
+  pid_t pid = 0;
+  int spawned =
+      posix_spawn(&pid, exe.c_str(), &actions, nullptr, argv.data(), environ);
+  posix_spawn_file_actions_destroy(&actions);
+  REQUIRE(spawned == 0);
+  int status = 0;
+  REQUIRE(waitpid(pid, &status, 0) == pid);
+
+  std::ifstream in(log);
+  std::stringstream output;
+  output << in.rdbuf();
+  std::remove(log.c_str());
+  return output.str();
+}
+
+bool has_data_race(const std::string& output) {
+  return output.find("WARNING: ThreadSanitizer: data race") !=
+      std::string::npos;
+}
+
+} // namespace
+
+TEST_CASE("test tsan reports a read that does not wait") {
+  CHECK(has_data_race(run_in_new_process(
+      {"-tc=test read cpu stream output without waiting", "--no-skip=true"})));
+}
+
+// Earlier tests in this process can hide the race, so run it alone, a few
+// times.
+TEST_CASE("test tsan sees the cpu stream event ordering") {
+  for (int i = 0; i < 8; ++i) {
+    CAPTURE(i);
+    REQUIRE_FALSE(has_data_race(
+        run_in_new_process({"-tc=test read a cpu stream output after eval"})));
+  }
+}
+#endif
