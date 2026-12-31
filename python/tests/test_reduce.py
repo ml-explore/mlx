@@ -2,6 +2,7 @@
 
 import math
 import os
+import tempfile
 import unittest
 from itertools import combinations, permutations
 
@@ -504,6 +505,205 @@ class TestReduce(mlx_tests.MLXTestCase):
                     x = mx.tile(mx.array([1 + 2**-7, 1 - 2**-7], dtype), reps)
                     out = np.array(x.prod(axis=axes).astype(mx.float32))
                     self.assertTrue(np.allclose(out, expected, rtol=rtol))
+
+    def check_float16_mean(self, x, axis=None, keepdims=False):
+        out = mx.mean(x, axis=axis, keepdims=keepdims)
+        self.assertEqual(out.dtype, mx.float16)
+        x_np = np.array(x).astype(np.float64)
+        expected = np.mean(x_np, axis=axis, keepdims=keepdims)
+        self.assertEqual(out.shape, np.shape(expected))
+        self.assertTrue(np.allclose(np.array(out), expected, rtol=2e-3, equal_nan=True))
+
+    def skip_if_cuda(self):
+        if mx.cuda.is_available() and mx.default_device() == mx.gpu:
+            self.skipTest("Wide float16 mean is not supported on CUDA")
+
+    def test_float16_mean_overflow(self):
+        self.skip_if_cuda()
+        x = mx.array([40000, 40000], dtype=mx.float16)
+        out = mx.mean(x)
+        self.assertEqual(out.dtype, mx.float16)
+        self.assertEqual(out.item(), 40000)
+
+        x = mx.ones((70000,), dtype=mx.float16)
+        out = mx.mean(x)
+        self.assertEqual(out.dtype, mx.float16)
+        self.assertEqual(out.item(), 1)
+
+        rng = np.random.default_rng(0)
+        img = mx.array(rng.integers(0, 256, (224, 224, 3)).astype(np.float16))
+        self.check_float16_mean(img)
+
+    def test_float16_mean_layouts(self):
+        self.skip_if_cuda()
+        cases = [
+            ((4096,), None),
+            ((8192,), None),
+            ((8, 64), 1),
+            ((8, 128), 1),
+            ((64, 128), 1),
+            ((8, 16), 0),
+            ((64, 64), 0),
+            ((512, 64), 0),
+            ((1024, 16), 0),
+            ((2, 3, 4, 5, 8), (0, 2, 4)),
+            ((2, 2, 2, 2, 2, 2, 8), (0, 2, 4, 6)),
+            ((2, 3, 4, 5, 6), (1, 3)),
+            ((2, 2, 2, 2, 2, 8), (0, 2, 4)),
+            ((4, 8, 16), -1),
+            ((4, 8, 16), (-3, -1)),
+        ]
+        for shape, axis in cases:
+            x = mx.full(shape, 40000, dtype=mx.float16)
+            with self.subTest(shape=shape, axis=axis):
+                self.check_float16_mean(x, axis)
+        self.check_float16_mean(mx.full((8, 64), 40000, dtype=mx.float16), 1, True)
+
+        x = mx.full((16, 8, 12), 40000, dtype=mx.float16)
+        views = [
+            (x.transpose(2, 0, 1), 1),
+            (x.transpose(1, 0, 2), 1),
+            (x[::-1], 0),
+            (x[:, ::2, ::2], 0),
+            (mx.broadcast_to(x[:1], (16, 8, 12)), 0),
+        ]
+        for view, axis in views:
+            with self.subTest(shape=view.shape, axis=axis):
+                self.check_float16_mean(view, axis)
+
+    def test_float16_mean_edge_cases(self):
+        self.skip_if_cuda()
+        scalar = mx.array(3.0, dtype=mx.float16)
+        out = mx.mean(scalar)
+        self.assertEqual(out.dtype, mx.float16)
+        self.assertEqual(out.shape, ())
+        self.assertEqual(out.item(), 3.0)
+
+        x = mx.ones((4, 1), dtype=mx.float16)
+        for keepdims in (False, True):
+            self.check_float16_mean(x, 1, keepdims)
+            self.check_float16_mean(x, -1, keepdims)
+
+        out = mx.mean(mx.zeros((0,), dtype=mx.float16))
+        self.assertEqual(out.dtype, mx.float16)
+        self.assertTrue(math.isnan(out.item()))
+
+        out = mx.mean(mx.zeros((3, 0), dtype=mx.float16), axis=1)
+        self.assertEqual(out.dtype, mx.float16)
+        self.assertEqual(out.shape, (3,))
+        self.assertTrue(mx.all(mx.isnan(out)).item())
+
+        out = mx.mean(mx.zeros((0, 3), dtype=mx.float16), axis=1)
+        self.assertEqual(out.dtype, mx.float16)
+        self.assertEqual(out.shape, (0,))
+
+        out = mx.mean(mx.zeros((3, 0), dtype=mx.float16), axis=1, keepdims=True)
+        self.assertEqual(out.shape, (3, 1))
+        self.assertTrue(mx.all(mx.isnan(out)).item())
+
+        nan = mx.array([1.0, float("nan"), 3.0], dtype=mx.float16)
+        self.assertTrue(math.isnan(mx.mean(nan).item()))
+
+        inf = mx.array([1.0, float("inf"), 3.0], dtype=mx.float16)
+        self.assertTrue(math.isinf(mx.mean(inf).item()))
+        self.assertGreater(mx.mean(inf).item(), 0)
+
+        mixed = mx.array([float("inf"), float("-inf")], dtype=mx.float16)
+        self.assertTrue(math.isnan(mx.mean(mixed).item()))
+
+        with self.assertRaises(IndexError):
+            mx.mean(x, axis=2)
+
+    def test_float16_mean_transforms(self):
+        self.skip_if_cuda()
+        x = mx.full((4, 8), 40000, dtype=mx.float16)
+
+        g = mx.grad(lambda a: mx.mean(a))(x)
+        self.assertEqual(g.dtype, mx.float16)
+        self.assertEqual(g.shape, x.shape)
+        self.assertTrue(mx.allclose(g, mx.full(x.shape, 1 / 32, mx.float16)))
+
+        g = mx.grad(lambda a: mx.sum(mx.mean(a, axis=1)))(x)
+        self.assertEqual(g.dtype, mx.float16)
+        self.assertTrue(mx.allclose(g, mx.full(x.shape, 1 / 8, mx.float16)))
+
+        (out,), (dout,) = mx.jvp(lambda a: mx.mean(a, axis=1), [x], [x])
+        self.assertEqual(out.dtype, mx.float16)
+        self.assertEqual(dout.dtype, mx.float16)
+        self.assertEqual(dout.tolist(), [40000] * 4)
+
+        for dtype in (mx.float16, mx.float32, mx.bfloat16):
+            with self.subTest(tangent_dtype=dtype):
+                t = mx.ones(x.shape, dtype=dtype)
+                _, (dout,) = mx.jvp(lambda a: mx.mean(a, axis=1), [x], [t])
+                self.assertEqual(dout.dtype, mx.float16)
+                self.assertEqual(dout.tolist(), [1.0] * 4)
+
+        out = mx.vmap(mx.mean)(x)
+        self.assertEqual(out.dtype, mx.float16)
+        self.assertEqual(out.tolist(), [40000] * 4)
+
+        y = x.reshape(2, 2, 8)
+        out = mx.vmap(lambda a: mx.mean(a, axis=0, keepdims=True))(y)
+        self.assertEqual(out.dtype, mx.float16)
+        self.assertEqual(out.shape, (2, 1, 8))
+        self.assertTrue(mx.all(out == 40000).item())
+
+        z = mx.full((2, 3, 4, 8), 40000, dtype=mx.float16)
+        out = mx.vmap(mx.vmap(mx.mean))(z)
+        self.assertEqual(out.dtype, mx.float16)
+        self.assertEqual(out.shape, (2, 3))
+        self.assertTrue(mx.all(out == 40000).item())
+
+        out = mx.compile(lambda a: mx.mean(a, axis=1))(x)
+        self.assertEqual(out.dtype, mx.float16)
+        self.assertEqual(out.tolist(), [40000] * 4)
+
+        # CSE must keep the wide sum apart from the generic sum.
+        def both(a):
+            return mx.sum(a, axis=1, keepdims=True) + 0, mx.mean(a, axis=1)
+
+        total, avg = mx.compile(both)(x)
+        self.assertEqual(total.dtype, mx.float16)
+        self.assertTrue(mx.all(mx.isinf(total)).item())
+        self.assertEqual(avg.dtype, mx.float16)
+        self.assertEqual(avg.tolist(), [40000] * 4)
+
+        cfun = mx.compile(lambda a: mx.mean(a, axis=0), shapeless=True)
+        for n in (1, 4, 1):
+            out = cfun(mx.full((n, 8), 40000, dtype=mx.float16))
+            self.assertEqual(out.dtype, mx.float16)
+            self.assertEqual(out.tolist(), [40000] * 8)
+
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "mean.mlxfn")
+            mx.export_function(path, lambda a: mx.mean(a, axis=1), x)
+            (out,) = mx.import_function(path)(x)
+            self.assertEqual(out.dtype, mx.float16)
+            self.assertEqual(out.tolist(), [40000] * 4)
+
+    def test_float16_sum_var_std_unchanged(self):
+        x = mx.array([40000, 40000], dtype=mx.float16)
+        out = mx.sum(x)
+        self.assertEqual(out.dtype, mx.float16)
+        self.assertEqual(out.item(), float("inf"))
+
+        rng = np.random.default_rng(0)
+        inputs = [
+            x,
+            mx.array(rng.standard_normal((8, 16)).astype(np.float16)),
+        ]
+        for x in inputs:
+            axis = x.ndim - 1
+            n = x.shape[axis]
+            scale = mx.array(1.0 / n, dtype=mx.float16)
+            mu = mx.sum(x, axis=axis, keepdims=True) * scale
+            sq = mx.square(x - mu)
+            expected = mx.sum(sq, axis=axis) * scale
+            for op, ref in ((mx.var, expected), (mx.std, mx.sqrt(expected))):
+                out = op(x, axis=axis)
+                self.assertEqual(out.dtype, mx.float16)
+                self.assertTrue(mx.array_equal(out, ref, equal_nan=True))
 
 
 if __name__ == "__main__":

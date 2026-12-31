@@ -4336,6 +4336,9 @@ std::vector<array> Reduce::vjp(
   auto& cotan = cotangents[0];
   if (reduce_type_ == Reduce::Sum) {
     return {broadcast_arrays({cotan, in}, stream())[0]};
+  } else if (reduce_type_ == Reduce::WideSum) {
+    auto s = stream();
+    return {broadcast_arrays({astype(cotan, in.dtype(), s), in}, s)[0]};
   } else if (reduce_type_ == Reduce::Prod) {
     auto s = stream();
     auto prod_grad_single_axis =
@@ -4435,6 +4438,11 @@ std::vector<array> Reduce::jvp(
   auto tan = tangents[0];
   if (reduce_type_ == Reduce::Sum) {
     return {sum(tan, axes_, true, s)};
+  } else if (reduce_type_ == Reduce::WideSum) {
+    if (tan.dtype() == float16) {
+      return {wide_sum(tan, axes_, true, s)};
+    }
+    return {sum(tan, axes_, true, float32, s)};
   } else {
     if (axes_.size() > 1) {
       std::vector<int> transpose_to;
@@ -4497,6 +4505,9 @@ std::pair<std::vector<array>, std::vector<int>> Reduce::vmap(
       break;
     case Reduce::Max:
       out.push_back(max(in, reduce_axes, true, stream()));
+      break;
+    case Reduce::WideSum:
+      out.push_back(wide_sum(in, reduce_axes, true, stream()));
       break;
   }
   return {out, axes};

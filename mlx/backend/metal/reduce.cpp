@@ -245,7 +245,9 @@ inline auto output_grid_for_col_reduce(
 std::pair<Dtype, Dtype> remap_reduce_types(
     const array& in,
     const std::string& op_name) {
-  if (op_name == "sum" || op_name == "prod") {
+  if (op_name == "widesum") {
+    return {float16, float32};
+  } else if (op_name == "sum" || op_name == "prod") {
     if (issubdtype(in.dtype(), integer)) {
       switch (in.dtype()) {
         case uint8:
@@ -302,6 +304,10 @@ std::pair<Dtype, Dtype> remap_reduce_types(
     }
   }
   return {in.dtype(), in.dtype()};
+}
+
+inline std::string final_reduce_op(const std::string& op_name) {
+  return op_name == "widesum" ? "sum" : op_name;
 }
 
 void init_reduce(
@@ -393,9 +399,16 @@ void all_reduce_dispatch(
 
     // 2nd pass
     std::string kname_2nd_pass = func_name;
-    concatenate(kname_2nd_pass, "_", op_name, type_to_name(intermediate));
+    auto op_2nd_pass = final_reduce_op(op_name);
+    concatenate(kname_2nd_pass, "_", op_2nd_pass, type_to_name(intermediate));
     auto kernel_2nd_pass = get_reduce_kernel(
-        d, kname_2nd_pass, func_name, op_name, out_type, out_type, "int64_t");
+        d,
+        kname_2nd_pass,
+        func_name,
+        op_2nd_pass,
+        out_type,
+        out_type,
+        "int64_t");
     compute_encoder.set_compute_pipeline_state(kernel_2nd_pass);
     size_t intermediate_size = n_rows;
     grid_dims = MTL::Size(threadgroup_2nd_pass, 1, 1);
@@ -722,12 +735,14 @@ void strided_reduce_longcolumn(
   if (large) {
     kname += "_large";
   }
-  concatenate(kname, "_1_32_32_reduce_", op_name, type_to_name(intermediate));
+  auto op_2nd_pass = final_reduce_op(op_name);
+  concatenate(
+      kname, "_1_32_32_reduce_", op_2nd_pass, type_to_name(intermediate));
   kernel = get_reduce_kernel(
       d,
       kname,
       func_name,
-      op_name,
+      op_2nd_pass,
       intermediate.dtype(),
       out_type,
       large ? "int64_t" : "int",
@@ -907,12 +922,14 @@ void strided_reduce_2pass(
   if (large) {
     kname += "_large";
   }
-  concatenate(kname, "_1_32_32_reduce_", op_name, type_to_name(intermediate));
+  auto op_2nd_pass = final_reduce_op(op_name);
+  concatenate(
+      kname, "_1_32_32_reduce_", op_2nd_pass, type_to_name(intermediate));
   kernel = get_reduce_kernel(
       d,
       kname,
       func_name,
-      op_name,
+      op_2nd_pass,
       intermediate.dtype(),
       out_type,
       large ? "int64_t" : "int",
@@ -997,6 +1014,9 @@ void Reduce::eval_gpu(const std::vector<array>& inputs, array& out) {
     case Reduce::Sum:
       op_name = "sum";
       break;
+    case Reduce::WideSum:
+      op_name = "widesum";
+      break;
     case Reduce::Prod:
       op_name = "prod";
       break;
@@ -1054,7 +1074,7 @@ void Reduce::eval_gpu(const std::vector<array>& inputs, array& out) {
 
   // Nothing to reduce just initialize the output
   else {
-    init_reduce(out, op_name, compute_encoder, d, s);
+    init_reduce(out, final_reduce_op(op_name), compute_encoder, d, s);
   }
 }
 

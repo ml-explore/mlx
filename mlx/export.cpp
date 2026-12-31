@@ -435,7 +435,15 @@ struct PrimitiveFactory {
       SERIALIZE_PRIMITIVE(Real),
       SERIALIZE_PRIMITIVE(Remainder),
       SERIALIZE_PRIMITIVE(Reshape),
-      SERIALIZE_PRIMITIVE(Reduce, "And", "Or", "Sum", "Prod", "Min", "Max"),
+      SERIALIZE_PRIMITIVE(
+          Reduce,
+          "And",
+          "Or",
+          "Sum",
+          "Prod",
+          "Min",
+          "Max",
+          "WideSum"),
       SERIALIZE_PRIMITIVE(Round),
       SERIALIZE_PRIMITIVE(
           Scan,

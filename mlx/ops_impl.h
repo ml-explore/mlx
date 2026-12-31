@@ -20,4 +20,10 @@ array softmax(
     bool zero_if_all_neg_inf,
     StreamOrDevice s);
 
+array wide_sum(
+    const array& a,
+    const std::vector<int>& axes,
+    bool keepdims,
+    StreamOrDevice s);
+
 } // namespace mlx::core
