@@ -543,8 +543,8 @@ MTL::ComputePipelineState* get_reduce_kernel(
     int bm /* = -1 */,
     int bn /* = -1 */) {
   auto lib = d.get_library(kernel_name, [&]() {
-    std::string op_type = op_name;
-    op_type[0] = std::toupper(op_name[0]);
+    std::string op_type = op_name == "widesum" ? "sum" : op_name;
+    op_type[0] = std::toupper(op_type[0]);
     auto in_t = get_type_string(in_type);
     auto out_t = get_type_string(out_type);
     std::string op = op_type + "<" + out_t + ">";

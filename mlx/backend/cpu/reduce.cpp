@@ -94,7 +94,7 @@ void strided_reduce(
     auto s = stride;
     while (s >= N) {
       auto acc = simd::load<U, N>(moving_accumulator);
-      auto v = simd::Simd<U, N>(simd::load<T, N>(x));
+      simd::Simd<U, N> v = simd::load<T, N>(x);
       simd::store<U, N>(moving_accumulator, op(acc, v));
       moving_accumulator += N;
       x += N;
@@ -118,7 +118,8 @@ void contiguous_reduce(
   constexpr int N = std::min(simd::max_size<T>, simd::max_size<U>);
   simd::Simd<U, N> accumulator_v(init);
   while (size >= N) {
-    accumulator_v = op(accumulator_v, simd::Simd<U, N>(simd::load<T, N>(x)));
+    simd::Simd<U, N> v = simd::load<T, N>(x);
+    accumulator_v = op(accumulator_v, v);
     x += N;
     size -= N;
   }
@@ -510,6 +511,9 @@ void Reduce::eval_cpu(const std::vector<array>& inputs, array& out) {
                     reduce_type_ = reduce_type_,
                     axes_ = axes_]() mutable {
     switch (reduce_type_) {
+      case Reduce::WideSum:
+        reduction_op<float16_t, float, SumReduce>(in, out, axes_, 0.0f);
+        break;
       case Reduce::And:
       case Reduce::Or: {
         // Integers can be reduced as whatever type has the same width, since

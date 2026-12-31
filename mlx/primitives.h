@@ -1878,7 +1878,8 @@ class Reshape : public UnaryPrimitive {
 
 class MLX_API Reduce : public UnaryPrimitive {
  public:
-  enum ReduceType { And, Or, Sum, Prod, Min, Max };
+  // WideSum reduces float16 input into a float32 output.
+  enum ReduceType { And, Or, Sum, Prod, Min, Max, WideSum };
 
   explicit Reduce(
       Stream stream,
@@ -1908,6 +1909,8 @@ class MLX_API Reduce : public UnaryPrimitive {
         return "Min";
       case Max:
         return "Max";
+      case WideSum:
+        return "WideSum";
     }
     return "<unknwon Reduce>";
   }

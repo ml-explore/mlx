@@ -156,6 +156,7 @@ instantiate_and_or(or, Or)
 
 instantiate_sum_prod(sum, Sum)
 instantiate_sum_prod(prod, Prod)
+instantiate_reduce_functions(widesum, float16, float16_t, float, Sum)
 
 #define instantiate_min_max(name, op)                                        \
   instantiate_reduce_functions(name, int8, int8_t, int8_t, op)               \

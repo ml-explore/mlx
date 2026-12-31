@@ -2384,7 +2384,50 @@ array sum_or_prod(
   return dtype && out.dtype() != *dtype ? astype(out, *dtype, s) : out;
 }
 
+void check_mean_axes(const array& a, const std::vector<int>& axes) {
+  int ndim = a.ndim();
+  for (int axis : axes) {
+    if (axis < -ndim || axis >= ndim) {
+      std::ostringstream msg;
+      msg << "[mean] axis " << axis << " is out of bounds for array with "
+          << ndim << " dimensions.";
+      throw std::out_of_range(msg.str());
+    }
+  }
+}
+
+array mean_impl(
+    const array& a,
+    const std::vector<int>& axes,
+    bool keepdims,
+    StreamOrDevice s) {
+  check_mean_axes(a, axes);
+  auto dtype = at_least_float(a.dtype());
+  auto normalizer = number_of_elements(a, axes, true, dtype, s);
+  return multiply(sum(a, axes, keepdims, s), normalizer, s);
+}
+
 } // namespace
+
+array wide_sum(
+    const array& a,
+    const std::vector<int>& axes,
+    bool keepdims,
+    StreamOrDevice s) {
+  auto [out_shape, sorted_axes, is_noop] =
+      compute_reduce_shape(axes, a.shape());
+  auto out = is_noop ? astype(a, float32, s)
+                     : array(
+                           std::move(out_shape),
+                           float32,
+                           std::make_shared<Reduce>(
+                               to_stream(s), Reduce::WideSum, sorted_axes),
+                           {a});
+  if (!keepdims) {
+    out = squeeze(out, sorted_axes, s);
+  }
+  return out;
+}
 
 array sum(const array& a, bool keepdims, StreamOrDevice s /* = {}*/) {
   std::vector<int> axes(a.ndim());
@@ -2454,18 +2497,17 @@ array mean(
     const std::vector<int>& axes,
     bool keepdims /* = false */,
     StreamOrDevice s /* = {}*/) {
-  int ndim = a.ndim();
-  for (int axis : axes) {
-    if (axis < -ndim || axis >= ndim) {
-      std::ostringstream msg;
-      msg << "[mean] axis " << axis << " is out of bounds for array with "
-          << ndim << " dimensions.";
-      throw std::out_of_range(msg.str());
+  if (a.dtype() == float16 &&
+      (to_stream(s).device == Device::cpu || metal::is_available())) {
+    check_mean_axes(a, axes);
+    auto [_, __, is_noop] = compute_reduce_shape(axes, a.shape());
+    if (!is_noop) {
+      auto total = wide_sum(a, axes, keepdims, s);
+      auto normalizer = number_of_elements(a, axes, true, float32, s);
+      return astype(multiply(total, normalizer, s), float16, s);
     }
   }
-  auto dtype = at_least_float(a.dtype());
-  auto normalizer = number_of_elements(a, axes, true, dtype, s);
-  return multiply(sum(a, axes, keepdims, s), normalizer, s);
+  return mean_impl(a, axes, keepdims, s);
 }
 
 array mean(
@@ -2584,7 +2626,7 @@ array var(
     int ddof /* = 0*/,
     StreamOrDevice s /* = {}*/) {
   auto dtype = at_least_float(a.dtype());
-  auto mu = mean(a, axes, /* keepdims= */ true, s);
+  auto mu = mean_impl(a, axes, /* keepdims= */ true, s);
   auto d = subtract(a, mu, s);
   // The variance of complex values is the mean squared magnitude. Squaring the
   // deviations directly gives a complex result which can even be negative, so
