@@ -18,6 +18,8 @@ static MTL_CONST constexpr int threadgroup_alignment = 16;
 static MTL_CONST constexpr unsigned max_sweeps = 64;
 // A square FP32 matrix that fits in 32 KiB has at most 90 columns.
 static MTL_CONST constexpr int max_columns = 90;
+// Above max_columns, pinv uses QR first only for matrices at least this long.
+static MTL_CONST constexpr int pinv_qr_min_length = 4096;
 
 // Target 64 MiB of padded inputs or left factors per chunk.
 static MTL_CONST constexpr int chunk_elements = (64 << 20) / sizeof(float);

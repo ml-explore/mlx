@@ -2569,6 +2569,7 @@ class QRF : public Primitive {
   void eval_gpu(const std::vector<array>& inputs, std::vector<array>& outputs)
       override;
 
+  DEFINE_VMAP()
   DEFINE_NAME(QRF)
 };
 

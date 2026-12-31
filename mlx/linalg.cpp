@@ -1,9 +1,11 @@
 // Copyright © 2023 Apple Inc.
 
 #include <numeric>
+#include <optional>
 #include <ostream>
 #include <vector>
 
+#include "mlx/backend/metal/kernels/svd.h"
 #include "mlx/backend/metal/metal.h"
 #include "mlx/linalg.h"
 #include "mlx/ops_impl.h"
@@ -482,24 +484,49 @@ array pinv(const array& a, StreamOrDevice s /* = {} */) {
   int m = a.shape(-2);
   int n = a.shape(-1);
   int k = std::min(m, n);
-  auto outs = linalg::svd(a, true, s);
+
+  // The full SVD of a tall matrix builds an m x m U but only n columns are
+  // used. QR reduces it to the SVD of an n x n matrix when that is faster.
+  // Wide matrices use pinv(A) = pinv(A^T)^T.
+  const int longest = std::max(m, n);
+  bool use_qr = longest >= 2 * k;
+  if (to_stream(s).device == Device::gpu) {
+    // The Metal SVD is slow when only the short side is below max_columns. When
+    // both sides are larger, QR pays off for long matrices only.
+    use_qr = k < mlx::svd::max_columns
+        ? longest > mlx::svd::max_columns
+        : use_qr && longest >= mlx::svd::pinv_qr_min_length;
+  }
+  const bool wide = use_qr && m < n;
+  array x = wide ? swapaxes(a, -1, -2, s) : a;
+  std::optional<array> Q;
+  if (use_qr) {
+    auto [q, r] = linalg::qr(x, s);
+    Q = q;
+    x = r;
+  }
+
+  auto outs = linalg::svd(x, true, s);
   array U = outs[0];
   array S = outs[1];
   array V = outs[2];
 
-  Shape starts(a.ndim(), 0);
-  auto ends = a.shape();
-  int i = a.ndim() - 2;
-  int j = a.ndim() - 1;
+  Shape starts(x.ndim(), 0);
+  auto ends = x.shape();
+  int i = x.ndim() - 2;
+  int j = x.ndim() - 1;
 
   // Prepare U
-  ends[i] = m;
   ends[j] = k;
-  U = swapaxes(slice(U, starts, ends, s), -1, -2, s);
+  U = slice(U, starts, ends, s);
+  if (Q) {
+    U = matmul(*Q, U, /* allow_tf32 = */ false, s);
+  }
+  U = swapaxes(U, -1, -2, s);
 
   // Prepare V
   ends[i] = k;
-  ends[j] = n;
+  ends[j] = x.shape(-1);
   V = swapaxes(slice(V, starts, ends, s), -1, -2, s);
 
   // Prepare S
@@ -510,7 +537,8 @@ array pinv(const array& a, StreamOrDevice s /* = {} */) {
   auto rS =
       where(greater(S, cutoff, s), reciprocal(S, s), array(0.0f, a.dtype()), s);
 
-  return matmul(multiply(V, rS, s), U, /* allow_tf32 = */ false, s);
+  auto out = matmul(multiply(V, rS, s), U, /* allow_tf32 = */ false, s);
+  return wide ? swapaxes(out, -1, -2, s) : out;
 }
 
 array matrix_rank(
