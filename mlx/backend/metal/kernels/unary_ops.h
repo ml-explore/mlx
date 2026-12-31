@@ -310,9 +310,13 @@ struct Real {
 
 struct Round {
   template <typename T>
-  T operator()(T x) thread {
+  metal::enable_if_t<metal::is_integral_v<T>, T> operator()(T x) thread {
+    return x;
+  }
+  template <typename T>
+  metal::enable_if_t<!metal::is_integral_v<T>, T> operator()(T x) thread {
     return metal::rint(x);
-  };
+  }
   complex64_t operator()(complex64_t x) thread {
     return {metal::rint(x.real), metal::rint(x.imag)};
   };

@@ -105,6 +105,28 @@ class TestCompile(mlx_tests.MLXTestCase):
         self.assertTrue(mx.array_equal(f1(x), mx.array([24.0, 25.0, 26.0])))
         self.assertTrue(mx.array_equal(f2(x), mx.array([15.0, 27.0, 39.0])))
 
+    def test_compile_round_integers(self):
+        def fun(x):
+            # The extra op makes the compiler fuse round into one kernel
+            return mx.round(mx.maximum(x, x))
+
+        dtypes = [
+            mx.bool_,
+            mx.uint8,
+            mx.uint16,
+            mx.uint32,
+            mx.uint64,
+            mx.int8,
+            mx.int16,
+            mx.int32,
+            mx.int64,
+        ]
+        for dtype in dtypes:
+            x = mx.array([0, 1, 5], dtype=dtype)
+            out = mx.compile(fun)(x)
+            self.assertEqual(out.dtype, dtype)
+            self.assertTrue(mx.array_equal(out, x))
+
     def test_compile_tuple_output_in_thread(self):
         @mx.compile
         def fun(x):
