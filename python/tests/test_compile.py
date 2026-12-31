@@ -557,6 +557,67 @@ class TestCompile(mlx_tests.MLXTestCase):
         test_state(mx.array(1))
         self.assertEqual(state["y"].item(), 2)
 
+    def test_compile_restores_captured_inputs(self):
+        x = mx.zeros(1)
+        state = {"a": x, "b": x}
+
+        @partial(mx.compile, inputs=state)
+        def read():
+            return state["a"] + state["b"]
+
+        self.assertEqual(read().item(), 0)
+        self.assertIs(state["a"], x)
+        self.assertIs(state["b"], x)
+        state["a"][0] = 4
+        self.assertEqual(read().item(), 8)
+
+    def test_compile_repeated_capture_container(self):
+        x = mx.ones(1)
+        state = [x]
+        other = [mx.zeros(1)]
+
+        @partial(mx.compile, inputs=[state, state, other])
+        def inner():
+            other[0] = state[0]
+            return state[0]
+
+        @partial(mx.compile, inputs=[state, other])
+        def outer():
+            return inner()
+
+        self.assertEqual(outer().item(), 1)
+        self.assertIs(state[0], x)
+        self.assertIs(other[0], x)
+
+    def test_compile_captured_input_copy(self):
+        x = mx.zeros(1)
+        state = [x, x]
+
+        @partial(mx.compile, inputs=state)
+        def copy_input():
+            state[1] = state[0][...]
+            return state[1]
+
+        copy_input()
+        self.assertIs(state[0], x)
+        self.assertIsNot(state[1], x)
+        x[0] = 4
+        self.assertEqual(state[1].item(), 0)
+
+    def test_compile_nested_capture_update(self):
+        state = [mx.zeros(1)]
+
+        @partial(mx.compile, inputs=state)
+        def inner(x):
+            state[0] += x
+
+        @partial(mx.compile, inputs=state, outputs=state)
+        def outer(x):
+            inner(x)
+
+        outer(mx.array(4.0))
+        self.assertEqual(state[0].item(), 4)
+
     def test_compile_rng(self):
         @partial(mx.compile, inputs=mx.random.state, outputs=mx.random.state)
         def fun():

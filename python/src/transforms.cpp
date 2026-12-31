@@ -13,6 +13,7 @@
 #include <mutex>
 #include <numeric>
 #include <sstream>
+#include <unordered_map>
 #include <unordered_set>
 
 #include "mlx/array.h"
@@ -614,18 +615,36 @@ struct PyCompiledFun {
     recurse(args);
     int num_args = inputs.size();
     recurse(kwargs);
-    auto compile_fun = [this, &args, &kwargs, num_args](
+    auto compile_fun = [&, capture_start = inputs.size()](
                            const std::vector<mx::array>& a) {
       caches.add(mx::detail::compile_cache());
 
-      // Put tracers into captured inputs
-      std::vector<mx::array> flat_in_captures;
-      std::vector<mx::array> trace_captures;
+      struct Capture {
+        nb::object original;
+        // Keep the map key alive if the capture is reassigned.
+        nb::object tracer;
+        uintptr_t tracer_id;
+      };
+      std::unordered_map<PyObject*, Capture> captures;
+      std::unordered_map<uintptr_t, mx::array> by_id;
       if (!captured_inputs.is_none()) {
-        flat_in_captures = tree_flatten(captured_inputs, false);
-        trace_captures.insert(
-            trace_captures.end(), a.end() - flat_in_captures.size(), a.end());
-        tree_fill(captured_inputs, trace_captures);
+        const auto count = a.size() - capture_start;
+        captures.reserve(count);
+        by_id.reserve(count);
+        size_t i = capture_start;
+        tree_visit_update(captured_inputs, [&](nb::handle node) {
+          auto tracer = nb::cast(a[i]);
+          // A shared container may already hold a tracer from this traversal.
+          auto it = captures.find(node.ptr());
+          auto original = it == captures.end() ? nb::borrow<nb::object>(node)
+                                               : it->second.original;
+          captures.emplace(tracer.ptr(), Capture{original, tracer, a[i].id()});
+          if (a[i].id() != inputs[i].id()) {
+            by_id.emplace(a[i].id(), inputs[i]);
+          }
+          ++i;
+          return tracer;
+        });
       }
 
       auto tree_outputs =
@@ -644,9 +663,20 @@ struct PyCompiledFun {
             std::make_move_iterator(flat_out_captures.end()));
       }
 
-      // Replace tracers with originals in captured inputs
       if (!captured_inputs.is_none()) {
-        tree_replace(captured_inputs, trace_captures, flat_in_captures);
+        tree_visit_update(captured_inputs, [&](nb::handle node) {
+          // In-place updates change the descriptor but keep the Python object.
+          auto id = nb::cast<const mx::array&>(node).id();
+          if (auto it = captures.find(node.ptr());
+              it != captures.end() && it->second.tracer_id == id) {
+            return it->second.original;
+          }
+          // A copy of a tracer needs the original value in its own wrapper.
+          if (auto it = by_id.find(id); it != by_id.end()) {
+            return nb::cast(it->second);
+          }
+          return nb::borrow<nb::object>(node);
+        });
       }
       return mx::detail::ArraysAndExtra{outputs, extra_data};
     };
