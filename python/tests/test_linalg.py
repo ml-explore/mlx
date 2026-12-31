@@ -1,5 +1,6 @@
 # Copyright © 2023 Apple Inc.
 
+import io
 import itertools
 import math
 import unittest
@@ -871,11 +872,25 @@ class TestLinalg(mlx_tests.MLXTestCase):
             mx.eval(A_plus)
             self.assertEqual(A_plus.shape, np.linalg.pinv(A_np).shape)
 
+    def assert_uses_qr(self, out, expected):
+        # Look for the QR primitive in the graph of an array not yet evaluated.
+        buf = io.StringIO()
+        mx.export_to_dot(buf, out)
+        self.assertEqual("QRF" in buf.getvalue(), expected)
+
     def test_pseudo_inverse_tall_wide(self):
         # Shapes on both sides of the switch to QR on the CPU and the GPU.
         mx.random.seed(0)
-        stream = mx.gpu if mx.metal.is_available() else mx.cpu
-        for m, n in [(16, 8), (96, 64), (200, 8), (200, 96), (4096, 96)]:
+        gpu = mx.metal.is_available()
+        stream = mx.gpu if gpu else mx.cpu
+        for m, n, cpu_qr, gpu_qr in [
+            (16, 8, True, False),
+            (96, 64, False, True),
+            (200, 8, True, True),
+            (200, 96, True, False),
+            (4096, 96, True, True),
+        ]:
+            uses_qr = gpu_qr if gpu else cpu_qr
             low_rank = mx.random.normal((m, 3)) @ mx.random.normal((3, n))
             a = mx.stack([mx.random.normal((m, n)), low_rank, mx.zeros((m, n))])
             for x in (a, a.swapaxes(-1, -2)):
@@ -883,8 +898,10 @@ class TestLinalg(mlx_tests.MLXTestCase):
                     rcond = 10 * max(m, n) * np.finfo(np.float32).eps
                     expected = np.linalg.pinv(np.asarray(x, np.float64), rcond)
                     out = mx.linalg.pinv(x, stream=stream)
+                    self.assert_uses_qr(out, uses_qr)
                     assert_allclose(out, expected, atol=1e-4)
                     out = mx.vmap(lambda y: mx.linalg.pinv(y, stream=stream))(x)
+                    self.assert_uses_qr(out, uses_qr)
                     assert_allclose(out, expected, atol=1e-4)
 
     def test_pseudo_inverse_memory(self):
@@ -895,7 +912,9 @@ class TestLinalg(mlx_tests.MLXTestCase):
         mx.synchronize()
         mx.reset_peak_memory()
         base = mx.get_active_memory()
-        mx.eval(mx.linalg.pinv(a, stream=stream))
+        out = mx.linalg.pinv(a, stream=stream)
+        self.assert_uses_qr(out, True)
+        mx.eval(out)
         self.assertLess(mx.get_peak_memory() - base, 16e6)
 
     def test_qr_vmap(self):

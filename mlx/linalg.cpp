@@ -5,6 +5,7 @@
 #include <ostream>
 #include <vector>
 
+#include "mlx/backend/metal/kernels/svd.h"
 #include "mlx/backend/metal/metal.h"
 #include "mlx/linalg.h"
 #include "mlx/ops_impl.h"
@@ -479,9 +480,11 @@ array pinv(const array& a, StreamOrDevice s /* = {} */) {
   const int longest = std::max(m, n);
   bool use_qr = longest >= 2 * k;
   if (to_stream(s).device == Device::gpu) {
-    // The Metal SVD is slow when only the short side is below 90. When both
-    // sides are larger, QR pays off for long matrices only.
-    use_qr = k < 90 ? longest > 90 : use_qr && longest >= 4096;
+    // The Metal SVD is slow when only the short side is below max_columns. When
+    // both sides are larger, QR pays off for long matrices only.
+    use_qr = k < mlx::svd::max_columns
+        ? longest > mlx::svd::max_columns
+        : use_qr && longest >= mlx::svd::pinv_qr_min_length;
   }
   const bool wide = use_qr && m < n;
   array x = wide ? swapaxes(a, -1, -2, s) : a;
