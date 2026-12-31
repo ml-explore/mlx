@@ -214,7 +214,21 @@ def tree_unflatten(tree: Union[List[Tuple[str, Any]], Dict[str, Any]]) -> Any:
     Returns:
         A Python tree.
     """
-    items = tree.items() if isinstance(tree, dict) else tree
+    items = list(tree.items()) if isinstance(tree, dict) else list(tree)
+
+    paths = [key for key, _ in items]
+    seen = set()
+    for path in paths:
+        if path in seen:
+            raise ValueError(f"Duplicate path: '{path}'")
+        seen.add(path)
+
+    for i, path in enumerate(paths):
+        for other in paths[i + 1 :]:
+            if path == "" or other == "":
+                raise ValueError(f"Conflicting paths: '{path}' and '{other}'")
+            if path.startswith(other + ".") or other.startswith(path + "."):
+                raise ValueError(f"Conflicting paths: '{path}' and '{other}'")
 
     # Special case when we have just one element in the tree ie not a tree
     if len(items) == 1:

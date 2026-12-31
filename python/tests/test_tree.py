@@ -189,6 +189,26 @@ class TestTreeUtils(mlx_tests.MLXTestCase):
         flat = mlx.utils.tree_flatten({"-1": "a", "0": "b"})
         self.assertEqual(mlx.utils.tree_unflatten(flat), {"-1": "a", "0": "b"})
 
+    def test_tree_unflatten_duplicate_paths(self):
+        with self.assertRaisesRegex(ValueError, "Duplicate path: 'model.weight'"):
+            mlx.utils.tree_unflatten([("model.weight", "a"), ("model.weight", "b")])
+
+    def test_tree_unflatten_leaf_subtree_conflicts(self):
+        for items in (
+            [("model.weight", "a"), ("model.weight.scale", "b")],
+            [("model.weight.scale", "b"), ("model.weight", "a")],
+            [("", "a"), ("model.weight", "b")],
+        ):
+            with self.assertRaisesRegex(ValueError, "Conflicting paths"):
+                mlx.utils.tree_unflatten(items)
+
+    def test_tree_unflatten_valid_nested_paths(self):
+        flat = [("model.weight", "a"), ("model.bias", "b")]
+        self.assertEqual(
+            mlx.utils.tree_unflatten(flat),
+            {"model": {"weight": "a", "bias": "b"}},
+        )
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()
