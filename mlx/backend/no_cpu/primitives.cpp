@@ -1,6 +1,7 @@
 // Copyright © 2024 Apple Inc.
 
 #include "mlx/primitives.h"
+#include "mlx/backend/common/variance.h"
 #include "mlx/distributed/primitives.h"
 #include "mlx/fast_primitives.h"
 
@@ -134,6 +135,7 @@ NO_CPU(Tanh)
 NO_CPU(Transpose)
 NO_CPU(Unflatten)
 NO_CPU(Inverse)
+NO_CPU(Variance)
 NO_CPU(View)
 
 namespace fast {

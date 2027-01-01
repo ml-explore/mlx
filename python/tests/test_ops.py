@@ -1185,6 +1185,18 @@ class TestOps(mlx_tests.MLXTestCase):
         self.assertTrue(np.allclose(mx.median(x, axis=1), np.median(x, axis=1)))
         self.assertEqual(mx.median(mx.array([0, 1, 2, 3, 4])).item(), 2)
 
+    def test_float16_var_overflow(self):
+        x = mx.array([[40000, 40000], [-200, 200]], dtype=mx.float16)
+        out = mx.var(x, axis=-1)
+        self.assertEqual(out.dtype, mx.float16)
+        self.assertEqual(out.tolist(), [0, 40000])
+
+        x = mx.array([0, 0, 0, 400], dtype=mx.float16)
+        self.assertEqual(mx.var(x, ddof=1).item(), 40000)
+
+        x = mx.full((1000003,), 65504, dtype=mx.float16)
+        self.assertEqual(mx.var(x).item(), 0)
+
     def test_var(self):
         x = mx.array(
             [

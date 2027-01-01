@@ -1,6 +1,7 @@
 // Copyright © 2023-2026 Apple Inc.
 
 #include "mlx/primitives.h"
+#include "mlx/backend/common/variance.h"
 #include "mlx/distributed/primitives.h"
 #include "mlx/fast_primitives.h"
 
@@ -188,6 +189,7 @@ NO_GPU(Tanh)
 NO_GPU(Transpose)
 NO_GPU(Unflatten)
 NO_GPU(Inverse)
+NO_GPU(Variance)
 NO_GPU(Cholesky)
 NO_GPU_MULTI(Eigh)
 NO_GPU_MULTI(Eig)

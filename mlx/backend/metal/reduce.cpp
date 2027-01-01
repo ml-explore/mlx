@@ -3,8 +3,10 @@
 #include <algorithm>
 #include <cassert>
 
+#include "mlx/backend/common/variance.h"
 #include "mlx/backend/gpu/copy.h"
 #include "mlx/backend/metal/device.h"
+#include "mlx/backend/metal/jit/includes.h"
 #include "mlx/backend/metal/kernels.h"
 #include "mlx/backend/metal/kernels/defines.h"
 #include "mlx/backend/metal/reduce.h"
@@ -1056,6 +1058,24 @@ void Reduce::eval_gpu(const std::vector<array>& inputs, array& out) {
   else {
     init_reduce(out, op_name, compute_encoder, d, s);
   }
+}
+
+void Variance::eval_gpu(const std::vector<array>& inputs, array& out) {
+  auto& d = metal::device(stream().device);
+  auto& enc = metal::get_command_encoder(stream());
+  auto lib = d.get_library("variance_f16", metal::variance);
+  auto kernel = d.get_kernel("variance_f16", lib);
+  uint32_t n = inputs[0].size() / out.size();
+  uint32_t threads = std::min<uint32_t>(
+      kernel->maxTotalThreadsPerThreadgroup(), ((n + 127) / 128) * 32);
+  out.set_data(enc.malloc(out.nbytes()));
+  enc.set_compute_pipeline_state(kernel);
+  enc.set_input_array(inputs[0], 0);
+  enc.set_output_array(out, 1);
+  enc.set_bytes(n, 2);
+  enc.set_bytes(float(int64_t(n) - ddof_), 3);
+  enc.dispatch_threadgroups(
+      MTL::Size(out.size(), 1, 1), MTL::Size(threads, 1, 1));
 }
 
 } // namespace mlx::core

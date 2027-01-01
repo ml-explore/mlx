@@ -34,6 +34,7 @@ make_jit_source(indexing/gather_front kernels/indexing/indexing.h)
 make_jit_source(indexing/gather_axis kernels/indexing/indexing.h)
 make_jit_source(indexing/scatter_axis kernels/indexing/indexing.h)
 make_jit_source(hadamard)
+make_jit_source(variance)
 
 if(MLX_METAL_VERSION GREATER_EQUAL 400
    AND MACOS_SDK_VERSION VERSION_GREATER_EQUAL 26.2
