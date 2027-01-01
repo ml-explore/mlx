@@ -5,6 +5,7 @@
 #include <limits>
 
 #include "mlx/backend/common/reduce.h"
+#include "mlx/backend/common/variance.h"
 #include "mlx/backend/cpu/copy.h"
 #include "mlx/backend/cpu/encoder.h"
 #include "mlx/backend/cpu/simd/simd.h"
@@ -645,6 +646,54 @@ void Reduce::eval_cpu(const std::vector<array>& inputs, array& out) {
         }
         break;
       }
+    }
+  });
+}
+
+void Variance::eval_cpu(const std::vector<array>& inputs, array& out) {
+  out.set_data(allocator::malloc(out.nbytes()));
+  const auto& in = inputs[0];
+  auto& encoder = cpu::get_command_encoder(stream());
+  encoder.set_input_array(in);
+  encoder.set_output_array(out);
+  encoder.dispatch([x = in.data<float16_t>(),
+                    y = out.data<float16_t>(),
+                    rows = out.size(),
+                    n = in.size() / out.size(),
+                    ddof = ddof_]() {
+    constexpr int N =
+        std::min(simd::max_size<float16_t>, simd::max_size<float>);
+    using V = simd::Simd<float, N>;
+    for (size_t row = 0; row < rows; ++row) {
+      auto p = x + row * n;
+      double total = 0;
+      for (size_t start = 0; start < n; start += 4096) {
+        float partial = 0;
+        contiguous_reduce(
+            p + start,
+            &partial,
+            std::min<size_t>(4096, n - start),
+            SumReduce{},
+            0.f);
+        total += partial;
+      }
+      float mu = total / n;
+      double squares = 0;
+      for (size_t start = 0; start < n; start += 4096) {
+        V acc(0.f);
+        auto end = std::min(start + 4096, n);
+        size_t i = start;
+        for (; i + N <= end; i += N) {
+          auto d = V(simd::load<float16_t, N>(p + i)) - V(mu);
+          acc = acc + d * d;
+        }
+        squares += simd::sum(acc);
+        for (; i < end; ++i) {
+          float d = float(p[i]) - mu;
+          squares += d * d;
+        }
+      }
+      y[row] = squares / (int64_t(n) - ddof);
     }
   });
 }

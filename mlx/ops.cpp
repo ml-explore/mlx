@@ -9,6 +9,7 @@
 #include <set>
 #include <sstream>
 
+#include "mlx/backend/common/variance.h"
 #include "mlx/backend/cuda/cuda.h"
 #include "mlx/backend/metal/metal.h"
 #include "mlx/fast_primitives.h"
@@ -2583,6 +2584,35 @@ array var(
     bool keepdims /* = false */,
     int ddof /* = 0*/,
     StreamOrDevice s /* = {}*/) {
+  if (a.dtype() == float16) {
+    auto stream = to_stream(s);
+    if (!detail::in_tracing() && a.size() > 0 && a.size() <= INT_MAX &&
+        (stream.device == Device::cpu || metal::is_available())) {
+      auto [shape, sorted, is_noop] = compute_reduce_shape(axes, a.shape());
+      int n = 1;
+      for (int ax : sorted) {
+        n *= a.shape(ax);
+      }
+      if (!is_noop && n > ddof) {
+        std::vector<int> perm;
+        for (int ax = 0; ax < a.ndim(); ++ax) {
+          if (!std::binary_search(sorted.begin(), sorted.end(), ax)) {
+            perm.push_back(ax);
+          }
+        }
+        perm.insert(perm.end(), sorted.begin(), sorted.end());
+        auto x = contiguous(transpose(a, perm, stream), false, stream);
+        auto out = array(
+            std::move(shape),
+            float16,
+            std::make_shared<Variance>(stream, ddof),
+            {x});
+        return keepdims ? out : squeeze(out, sorted, stream);
+      }
+    }
+    return astype(
+        var(astype(a, float32, s), axes, keepdims, ddof, s), float16, s);
+  }
   auto dtype = at_least_float(a.dtype());
   auto mu = mean(a, axes, /* keepdims= */ true, s);
   auto d = subtract(a, mu, s);
