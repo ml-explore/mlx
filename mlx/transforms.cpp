@@ -100,6 +100,33 @@ auto get_inputs(auto& a) {
   return std::views::take(a.inputs(), count);
 }
 
+// Clear the tracer flags set by vjp or jvp. In a nested transform, do not
+// change arrays from an enclosing transform.
+void release_tracer(array& a, SmallUnorderedSet<std::uintptr_t>& traced) {
+  if (!detail::InTracing::in_nested_tracing()) {
+    a.set_tracer(false);
+    for (auto& s : a.siblings()) {
+      s.set_tracer(false);
+    }
+    return;
+  }
+  bool depends = traced.contains(a.id());
+  bool is_tracer = false;
+  for (auto& in : get_inputs(a)) {
+    depends |= traced.contains(in.id());
+    is_tracer |= in.is_tracer();
+  }
+  if (!depends) {
+    return;
+  }
+  a.set_tracer(is_tracer);
+  traced.insert(a.id());
+  for (auto& s : a.siblings()) {
+    s.set_tracer(is_tracer);
+    traced.insert(s.id());
+  }
+}
+
 } // namespace
 
 /* This class is only meant to be used in eval
@@ -506,9 +533,11 @@ std::pair<std::vector<array>, std::vector<array>> vjp(
   // to the tape which need a gradient.
   SmallUnorderedSet<std::uintptr_t> cache;
   SmallUnorderedSet<std::uintptr_t> calc_grad;
+  SmallUnorderedSet<std::uintptr_t> traced;
   for (int i = 0, j = 0; i < primals_.size(); ++i) {
     auto& primal = primals_[i];
-    primal.set_tracer(false);
+    traced.insert(primal.id());
+    release_tracer(primal, traced);
     cache.insert(primal.id());
     if (j < argnums.size() && argnums[j] == i) {
       j++;
@@ -524,13 +553,12 @@ std::pair<std::vector<array>, std::vector<array>> vjp(
     if (auto inserted = cache.insert(a.id()); !inserted.second) {
       return;
     }
-    a.set_tracer(false);
     for (auto& s : a.siblings()) {
-      s.set_tracer(false);
       cache.insert(s.id());
     }
 
     std::ranges::for_each(get_inputs(a), recurse);
+    release_tracer(a, traced);
 
     // Stop grad
     if (a.has_primitive()) {
@@ -680,8 +708,10 @@ std::pair<std::vector<array>, std::vector<array>> jvp(
   // in the tape if a gradient is needed.
   SmallUnorderedSet<std::uintptr_t> cache;
   SmallUnorderedSet<std::uintptr_t> calc_grad;
+  SmallUnorderedSet<std::uintptr_t> traced;
   for (auto& primal : primals_) {
-    primal.set_tracer(false);
+    traced.insert(primal.id());
+    release_tracer(primal, traced);
     calc_grad.insert(primal.id());
     cache.insert(primal.id());
   }
@@ -694,13 +724,12 @@ std::pair<std::vector<array>, std::vector<array>> jvp(
     if (auto inserted = cache.insert(a.id()); !inserted.second) {
       return;
     }
-    a.set_tracer(false);
     for (auto& s : a.siblings()) {
-      s.set_tracer(false);
       cache.insert(s.id());
     }
 
     std::ranges::for_each(get_inputs(a), recurse);
+    release_tracer(a, traced);
 
     // Stop grad
     if (a.has_primitive()) {

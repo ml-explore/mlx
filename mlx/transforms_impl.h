@@ -42,6 +42,9 @@ struct InTracing {
   static bool in_grad_tracing() {
     return grad_counter() > 0;
   }
+  static bool in_nested_tracing() {
+    return trace_stack().size() > 1;
+  }
 
  private:
   static int& grad_counter();

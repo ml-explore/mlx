@@ -2049,6 +2049,47 @@ class TestAutograd(mlx_tests.MLXTestCase):
         _, (jvp,) = mx.jvp(lambda y: mx.where(cond, x, y), [y], [nan])
         self.assertTrue(mx.array_equal(jvp, expected[::-1], equal_nan=True))
 
+    def test_nested_transforms_keep_outer_gradient(self):
+        one = mx.array([1.0])
+        nested = {
+            "jvp": lambda f, x: mx.jvp(f, [x], [one])[1][0],
+            "vjp": lambda f, x: mx.vjp(f, [x], [one])[1][0],
+            "grad": lambda f, x: mx.grad(lambda y: f(y).sum())(x),
+        }
+        for name, d in nested.items():
+            with self.subTest(transform=name):
+                # Eval after a nested transform that captures x
+                def captured(x):
+                    d(lambda y: y * x, one)
+                    z = 3 * x
+                    mx.eval(z)
+                    return z.sum()
+
+                self.assertEqual(mx.grad(captured)(mx.array([2.0])).item(), 3.0)
+
+                # x is captured first and is then a primal
+                def reused(x):
+                    d(lambda y: y * x, one)
+                    return d(lambda y: y**3, x).sum()
+
+                self.assertEqual(mx.grad(reused)(mx.array([2.0])).item(), 12.0)
+
+                # Eval of a result that depends on both transforms
+                def mixed(x):
+                    z = d(lambda y: y**2 * x, x)
+                    mx.eval(z)
+                    return z.sum()
+
+                self.assertEqual(mx.grad(mixed)(mx.array([2.0])).item(), 8.0)
+
+        # Eval of the outputs of a nested transform
+        def output(x):
+            (z,), _ = mx.jvp(lambda y: y * x, [x], [one])
+            mx.eval(z)
+            return z.sum()
+
+        self.assertEqual(mx.grad(output)(mx.array([2.0])).item(), 4.0)
+
 
 if __name__ == "__main__":
     mlx_tests.MLXTestRunner()
