@@ -147,3 +147,63 @@ TEST_CASE("test segmented_mm float16 and bfloat16") {
     CHECK(allclose(actual, expected, 1e-2, 1e-2).item<bool>());
   }
 }
+
+TEST_CASE("test segmented_mm empty dimensions") {
+  auto segs = array({0u, 2u, 2u, 4u}, {2, 2}, uint32);
+  auto empty_segs = zeros({0, 2}, uint32);
+  auto zero_segs = array({0u, 0u}, {1, 2}, uint32);
+
+  for (auto dt : {float32, float16, bfloat16}) {
+    // M == 0 (contiguous and transposed)
+    auto out_m0 = segmented_mm(zeros({0, 4}, dt), zeros({4, 3}, dt), segs);
+    CHECK_EQ(out_m0.shape(), Shape{2, 0, 3});
+    CHECK_EQ(out_m0.dtype(), dt);
+    eval(out_m0);
+
+    auto out_m0_t =
+        segmented_mm(transpose(zeros({4, 0}, dt)), zeros({4, 3}, dt), segs);
+    CHECK_EQ(out_m0_t.shape(), Shape{2, 0, 3});
+    eval(out_m0_t);
+
+    // N == 0 (contiguous and transposed)
+    auto out_n0 = segmented_mm(zeros({3, 4}, dt), zeros({4, 0}, dt), segs);
+    CHECK_EQ(out_n0.shape(), Shape{2, 3, 0});
+    eval(out_n0);
+
+    auto out_n0_t =
+        segmented_mm(zeros({3, 4}, dt), transpose(zeros({0, 4}, dt)), segs);
+    CHECK_EQ(out_n0_t.shape(), Shape{2, 3, 0});
+    eval(out_n0_t);
+
+    // K == 0 (both inputs and single empty inner dim) with empty and non-empty
+    // segment ranges
+    for (const auto& s : {zero_segs, segs}) {
+      auto out_k0 = segmented_mm(zeros({3, 0}, dt), zeros({0, 4}, dt), s);
+      CHECK_EQ(out_k0.shape(), Shape{s.shape(0), 3, 4});
+      CHECK(array_equal(out_k0, zeros(out_k0.shape(), dt)).item<bool>());
+    }
+    auto out_ka0 = segmented_mm(zeros({3, 0}, dt), zeros({4, 5}, dt), segs);
+    CHECK_EQ(out_ka0.shape(), Shape{2, 3, 5});
+    CHECK(array_equal(out_ka0, zeros({2, 3, 5}, dt)).item<bool>());
+
+    auto out_kb0 = segmented_mm(ones({3, 4}, dt), zeros({0, 5}, dt), segs);
+    CHECK_EQ(out_kb0.shape(), Shape{2, 3, 5});
+    CHECK(array_equal(out_kb0, zeros({2, 3, 5}, dt)).item<bool>());
+
+    auto out_kb0_t =
+        segmented_mm(ones({3, 4}, dt), transpose(zeros({5, 0}, dt)), segs);
+    CHECK_EQ(out_kb0_t.shape(), Shape{2, 3, 5});
+    CHECK(array_equal(out_kb0_t, zeros({2, 3, 5}, dt)).item<bool>());
+
+    // Zero segments (2D and 3D)
+    auto out_s0 =
+        segmented_mm(zeros({3, 4}, dt), zeros({4, 5}, dt), empty_segs);
+    CHECK_EQ(out_s0.shape(), Shape{0, 3, 5});
+    eval(out_s0);
+
+    auto out_s0_3d = segmented_mm(
+        zeros({3, 4}, dt), zeros({4, 5}, dt), zeros({2, 0, 2}, uint32));
+    CHECK_EQ(out_s0_3d.shape(), Shape{2, 0, 3, 5});
+    eval(out_s0_3d);
+  }
+}

@@ -500,9 +500,19 @@ void GatherMM::eval_cpu(const std::vector<array>& inputs, array& out) {
 
 void SegmentedMM::eval_cpu(const std::vector<array>& inputs, array& out) {
   out.set_data(allocator::malloc(out.nbytes()));
+  if (out.size() == 0) {
+    return;
+  }
 
   auto& s = stream();
-  auto& encoder = cpu::get_command_encoder(stream());
+  auto& encoder = cpu::get_command_encoder(s);
+  if (inputs[0].shape(-1) == 0 || inputs[1].shape(-2) == 0) {
+    encoder.set_output_array(out);
+    encoder.dispatch([out_ptr = out.data<void>(), nbytes = out.nbytes()]() {
+      std::memset(out_ptr, 0, nbytes);
+    });
+    return;
+  }
   auto check_transpose = [&s, &encoder](const array& x) {
     auto stx = x.strides()[x.ndim() - 2];
     auto sty = x.strides()[x.ndim() - 1];
