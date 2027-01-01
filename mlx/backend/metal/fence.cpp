@@ -63,6 +63,7 @@ void Fence::wait(Stream stream, const array& x, uint32_t value) {
     return;
   }
 
+  auto pool = metal::new_scoped_memory_pool();
   auto& d = metal::device(stream.device);
   auto& compute_encoder = metal::get_command_encoder(stream);
   auto kernel = d.get_kernel("fence_wait");
@@ -103,6 +104,7 @@ uint32_t Fence::update(Stream stream, const array& x, bool cross_device) {
     return f.count;
   }
 
+  auto pool = metal::new_scoped_memory_pool();
   auto& d = metal::device(stream.device);
   auto& compute_encoder = metal::get_command_encoder(stream);
 

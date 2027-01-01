@@ -3,9 +3,15 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <future>
 #include <limits>
 #include <vector>
+
+#if defined(__APPLE__) && !__has_feature(address_sanitizer) && \
+    !__has_feature(thread_sanitizer)
+#include <malloc/malloc.h>
+#endif
 
 #include "doctest/doctest.h"
 #include "mlx/config.h"
@@ -1132,3 +1138,41 @@ TEST_CASE("test int8 qmm edge cases") {
     CHECK(rel_err < 1e-2f);
   }
 }
+
+#if defined(__APPLE__) && !__has_feature(address_sanitizer) && \
+    !__has_feature(thread_sanitizer)
+TEST_CASE("test metal fast synch no leak") {
+  auto fast = config::scoped_update({{"MLX_METAL_FAST_SYNCH", 1}});
+  auto step = [](array x) {
+    for (int i = 0; i < 50; ++i) {
+      x = add(x, array(1.0f), Device::gpu);
+      x = multiply(x, array(1.0f), Device::cpu);
+    }
+    eval(x);
+    return x;
+  };
+
+  auto x = zeros({8}, float32);
+  for (int i = 0; i < 50; ++i) {
+    x = step(x);
+  }
+  synchronize(default_stream(Device::gpu));
+  synchronize(default_stream(Device::cpu));
+
+  malloc_statistics_t before{};
+  malloc_zone_statistics(nullptr, &before);
+
+  for (int i = 0; i < 400; ++i) {
+    x = step(x);
+  }
+  synchronize(default_stream(Device::gpu));
+  synchronize(default_stream(Device::cpu));
+
+  malloc_statistics_t after{};
+  malloc_zone_statistics(nullptr, &after);
+
+  std::ptrdiff_t leaked_bytes = static_cast<std::ptrdiff_t>(after.size_in_use) -
+      static_cast<std::ptrdiff_t>(before.size_in_use);
+  CHECK_LT(leaked_bytes, 1024 * 1024);
+}
+#endif
