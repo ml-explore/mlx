@@ -2013,6 +2013,48 @@ class TestBlas(mlx_tests.MLXTestCase):
         c = mx.segmented_mm(a, a.T, s)
         self.assertEqual(c.shape, (2, 2, 4, 10, 10))
 
+        # Empty dimensions (M=0, N=0, K=0, num_segments=0) across dtypes
+        segs = mx.array([[0, 2], [2, 4]], dtype=mx.uint32)
+        zero_segs = mx.array([[0, 0]], dtype=mx.uint32)
+        empty_segs = mx.zeros((0, 2), dtype=mx.uint32)
+        for dtype in (mx.float32, mx.float16, mx.bfloat16):
+            for a_arr, b_arr, s_arr, expected_shape in (
+                (mx.zeros((0, 4), dtype), mx.zeros((4, 3), dtype), segs, (2, 0, 3)),
+                (mx.zeros((4, 0), dtype).T, mx.zeros((4, 3), dtype), segs, (2, 0, 3)),
+                (mx.zeros((3, 4), dtype), mx.zeros((4, 0), dtype), segs, (2, 3, 0)),
+                (mx.zeros((3, 4), dtype), mx.zeros((0, 4), dtype).T, segs, (2, 3, 0)),
+                (
+                    mx.zeros((3, 4), dtype),
+                    mx.zeros((4, 5), dtype),
+                    empty_segs,
+                    (0, 3, 5),
+                ),
+                (
+                    mx.zeros((3, 4), dtype),
+                    mx.zeros((4, 5), dtype),
+                    mx.zeros((2, 0, 2), dtype=mx.uint32),
+                    (2, 0, 3, 5),
+                ),
+            ):
+                out = mx.segmented_mm(a_arr, b_arr, s_arr)
+                mx.eval(out)
+                self.assertEqual(out.shape, expected_shape)
+                self.assertEqual(out.dtype, dtype)
+
+            for a_arr, b_arr, s_arr in (
+                (mx.zeros((3, 0), dtype), mx.zeros((0, 4), dtype), zero_segs),
+                (mx.zeros((3, 0), dtype), mx.zeros((0, 4), dtype), segs),
+                (mx.zeros((3, 0), dtype), mx.zeros((4, 5), dtype), segs),
+                (mx.ones((3, 4), dtype), mx.zeros((0, 5), dtype), segs),
+                (mx.ones((3, 4), dtype), mx.zeros((5, 0), dtype).T, segs),
+            ):
+                out = mx.segmented_mm(a_arr, b_arr, s_arr)
+                mx.eval(out)
+                self.assertEqual(
+                    out.shape, (s_arr.shape[0], a_arr.shape[0], b_arr.shape[1])
+                )
+                self.assertTrue(mx.array_equal(out, mx.zeros(out.shape, dtype)))
+
     @unittest.skipIf(
         not mx.cuda.is_available() or "CI" in os.environ,
         "only implemented in CUDA backend",
