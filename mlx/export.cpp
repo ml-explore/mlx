@@ -861,28 +861,41 @@ void FunctionExporter::export_function(const Args& args, const Kwargs& kwargs) {
   os.seek(pos);
   serialize(os, kwarg_keys);
 
-  auto arrays_to_ids = [](const std::vector<array>& arrs) {
-    std::vector<uint64_t> ids;
-    for (auto& arr : arrs) {
-      ids.push_back(arr.id());
+  // Number arrays in the order they are written, so the file does not
+  // depend on addresses. Constants keep their number across functions.
+  std::unordered_map<std::uintptr_t, uint64_t> ids;
+  auto to_id = [&](const array& arr) {
+    if (auto it = constant_ids.find(arr.id()); it != constant_ids.end()) {
+      return it->second;
     }
-    return ids;
+    auto [it, inserted] = ids.try_emplace(arr.id(), next_id);
+    next_id += inserted;
+    return it->second;
+  };
+  auto arrays_to_ids = [&](const std::vector<array>& arrs) {
+    std::vector<uint64_t> out;
+    out.reserve(arrs.size());
+    for (auto& arr : arrs) {
+      out.push_back(to_id(arr));
+    }
+    return out;
   };
 
   // Inputs and outputs
-  auto trace_input_ids = arrays_to_ids(trace_inputs);
-  serialize(os, trace_input_ids);
+  serialize(os, arrays_to_ids(trace_inputs));
   serialize(os, trace_inputs);
   serialize(os, arrays_to_ids(trace_outputs));
 
-  SmallUnorderedSet<std::uintptr_t> input_set(
-      trace_input_ids.begin(), trace_input_ids.end());
+  SmallUnorderedSet<std::uintptr_t> input_set;
+  for (auto& in : trace_inputs) {
+    input_set.insert(in.id());
+  }
 
   // Tape
   auto factory = PrimitiveFactory();
   serialize(os, static_cast<uint64_t>(tape.size()));
   for (auto& arr : tape) {
-    serialize(os, static_cast<uint64_t>(arr.id()));
+    serialize(os, to_id(arr));
     if (arr.has_primitive()) {
       serialize(os, true);
       serialize(os, arrays_to_ids(arr.inputs()));
@@ -910,6 +923,7 @@ void FunctionExporter::export_function(const Args& args, const Kwargs& kwargs) {
         serialize(os, true);
         // Save constant data if not already saved
         if (constants.insert({arr.id(), arr}).second) {
+          constant_ids.emplace(arr.id(), to_id(arr));
           serialize(os, arr.shape());
           serialize(os, arr.dtype());
           if (arr.flags().row_contiguous) {
