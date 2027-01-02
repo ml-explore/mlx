@@ -78,6 +78,8 @@ struct MLX_API FunctionExporter {
       const std::vector<array>& tape,
       const std::vector<std::string>& kwarg_keys);
   std::unordered_map<std::uintptr_t, array> constants;
+  std::unordered_map<std::uintptr_t, uint64_t> constant_ids;
+  uint64_t next_id{0};
   int count{0};
   bool closed{false};
   std::shared_ptr<FunctionTable> ftable;

@@ -1,6 +1,8 @@
 // Copyright © 2024 Apple Inc.
 
 #include <filesystem>
+#include <fstream>
+#include <iterator>
 #include <stdexcept>
 #include <thread>
 #include <vector>
@@ -213,4 +215,43 @@ TEST_CASE("test export import with metadata") {
     fn_exporter({array({0, 1, 2})});
   }
   CHECK(import_function(file_path).metadata() == metadata);
+}
+
+TEST_CASE("test export is deterministic") {
+  auto c = array({1.0f, 2.0f, 3.0f, 4.0f});
+  auto fun = [&c](const Args& x) -> std::vector<array> {
+    auto parts = split(exp(x[0] * 2.0f + c), 2, -1);
+    return {parts[0] + parts[1], parts[0]};
+  };
+  auto read = [](const std::string& path) {
+    std::ifstream in(path, std::ios::binary);
+    return std::string(std::istreambuf_iterator<char>(in), {});
+  };
+
+  std::vector<array> inputs{
+      array({0.0f, 1.0f, 2.0f, 3.0f}),
+      array({0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f}, {2, 4})};
+  auto export_all = [&inputs](FunctionExporter& e) {
+    for (auto& x : inputs) {
+      e({x});
+    }
+  };
+
+  auto path_a = get_temp_file("deterministic_a.mlxfn");
+  auto path_b = get_temp_file("deterministic_b.mlxfn");
+  {
+    auto a = exporter(path_a, fun);
+    auto b = exporter(path_b, fun);
+    export_all(a);
+    export_all(b);
+  }
+  CHECK(read(path_a) == read(path_b));
+
+  auto imported = import_function(path_a);
+  for (auto& x : inputs) {
+    auto expected = fun({x});
+    auto out = imported({x});
+    CHECK(array_equal(expected[0], out[0]).item<bool>());
+    CHECK(array_equal(expected[1], out[1]).item<bool>());
+  }
 }
