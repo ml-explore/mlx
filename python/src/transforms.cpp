@@ -959,12 +959,12 @@ class PyCustomFunction {
       int arr_index = 0;
       auto new_axes = nb::cast<nb::tuple>(
           tree_map(args, [&](nb::handle element) -> nb::object {
-            int axis = axes[arr_index++];
-            if (nb::isinstance<mx::array>(element) && axis >= 0) {
-              return nb::cast(axis);
-            } else {
-              return nb::none();
+            if (nb::isinstance<mx::array>(element)) {
+              if (int axis = axes[arr_index++]; axis >= 0) {
+                return nb::cast(axis);
+              }
             }
+            return nb::none();
           }));
 
       nb::object result;

@@ -1358,6 +1358,43 @@ class TestAutograd(mlx_tests.MLXTestCase):
         self.assertTrue(mx.allclose(out1[0], out2[0]))
         self.assertTrue(mx.allclose(dout1[0] + 1, dout2[0]))
 
+    def test_custom_function_vmap_non_array_args(self):
+        seen = []
+
+        @mx.custom_function
+        def f(x, s, y):
+            return x * s + y
+
+        @f.vmap
+        def f_vmap(args, axes):
+            seen.append(axes)
+            x, s, y = args
+            ax, _, ay = axes
+            x = x if ax is None else mx.moveaxis(x, ax, 0)
+            y = y if ay is None else mx.moveaxis(y, ay, 0)
+            return x * s + y, 0
+
+        @mx.custom_function
+        def g(s, x):
+            return s * x
+
+        @g.vmap
+        def g_vmap(args, axes):
+            seen.append(axes)
+            s, x = args
+            return s * x, axes[1]
+
+        x = mx.arange(12.0).reshape(3, 4)
+        y = mx.arange(12.0).reshape(4, 3)
+
+        out = mx.vmap(lambda x: g(2, x), in_axes=1)(x)
+        self.assertEqual(seen.pop(), (None, 1))
+        self.assertTrue(mx.array_equal(out, 2 * x.T))
+
+        out = mx.vmap(lambda x, y: f(x, 2, y), in_axes=(0, 1))(x, y)
+        self.assertEqual(seen.pop(), (0, None, 1))
+        self.assertTrue(mx.array_equal(out, 2 * x + y.T))
+
     def test_complex_vjps(self):
         def fun(x):
             return (2.0 * mx.real(x)).sum()
